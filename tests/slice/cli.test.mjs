@@ -1,0 +1,879 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { SliceError } from '../../scripts/slice/errors.mjs';
+import { getGitCommonDir } from '../../scripts/slice/git.mjs';
+import {
+  resolveStatePaths,
+  writeSandbox,
+  writeSlice,
+} from '../../scripts/slice/state.mjs';
+import { main, runCli } from '../../scripts/slice.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'slice.mjs');
+const PORT_PROXY_DIR = path.join(REPO_ROOT, 'scripts', 'portproxy');
+
+const makeTempDir = (t, prefix) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() =>
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+  return dir;
+};
+
+const runGit = (cwd, args, { allowFailure = false } = {}) => {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0 && !allowFailure) {
+    throw new Error(`git ${args.join(' ')} failed (${result.status}): ${result.stderr}`);
+  }
+  return result;
+};
+
+const initRepo = (t) => {
+  const repo = makeTempDir(t, 'sowa-cli-repo-');
+  runGit(repo, ['init', '-b', 'main']);
+  runGit(repo, ['config', 'user.name', 'SOWA CLI Test']);
+  runGit(repo, ['config', 'user.email', 'sowa-cli-test@example.com']);
+  runGit(repo, ['config', 'commit.gpgsign', 'false']);
+  runGit(repo, ['config', 'core.autocrlf', 'false']);
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.worktrees/\n');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'fixture\n');
+  runGit(repo, ['add', '.gitignore', 'README.md']);
+  runGit(repo, ['commit', '-m', 'init']);
+  return repo;
+};
+
+const isolatedEnv = (t) => {
+  const base = makeTempDir(t, 'sowa-cli-env-');
+  const stateHome = path.join(base, 'state');
+  const localAppData = path.join(base, 'local');
+  const programData = path.join(base, 'programdata');
+  return {
+    stateHome,
+    env: {
+      ...process.env,
+      SOWA_STATE_HOME: stateHome,
+      LOCALAPPDATA: localAppData,
+      LocalAppData: localAppData,
+      ProgramData: programData,
+      PROGRAMDATA: programData,
+    },
+  };
+};
+
+const captureCli = async (argv, options = {}) => {
+  const out = [];
+  const err = [];
+  const code = await runCli(argv, {
+    ...options,
+    stdout: (text) => out.push(String(text)),
+    stderr: (text) => err.push(String(text)),
+  });
+  return { code, stdout: out.join(''), stderr: err.join('') };
+};
+
+const normalizePath = (value) => {
+  let resolved = path.resolve(value);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    resolved = path.resolve(value);
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
+
+const makeSliceRecord = (mainRoot, sliceId, overrides = {}) => ({
+  schemaVersion: 1,
+  sliceId,
+  specPath: `docs/superpowers/specs/${sliceId}-design.md`,
+  planPath: `docs/superpowers/plans/${sliceId}.md`,
+  worktreePath: path.join(mainRoot, '.worktrees', sliceId),
+  branch: `feat/${sliceId}`,
+  integrationBranch: 'main',
+  mainRoot,
+  integrationBaseSha: '1'.repeat(40),
+  sliceBaseSha: '2'.repeat(40),
+  phase: 'active',
+  pendingMove: null,
+  sessionId: null,
+  config: {
+    worktree: { enabled: true, copy: [] },
+    sandbox: {
+      enabled: true,
+      runtime: 'wsl-podman',
+      wslDistro: null,
+      composeFile: 'docker-compose.yml',
+      healthService: null,
+      healthTimeout: 60,
+      env: { DEMO_URL: 'http://{ip}:8080/{project}' },
+      teardown: { onVerifiedClosed: 'volumes', onFailed: 'containers' },
+    },
+  },
+  sandboxEnabled: true,
+  mergedSha: null,
+  cleanup: {},
+  createdAt: '2026-12-20T10:00:00.000Z',
+  updatedAt: '2026-12-20T10:00:00.000Z',
+  ...overrides,
+});
+
+const makeSandboxRecord = (sliceId, overrides = {}) => ({
+  schemaVersion: 1,
+  sliceId,
+  branch: `feat/${sliceId}`,
+  projectName: `sowa-${sliceId}-abcd1234`,
+  ip: '127.0.0.7',
+  portMap: { 5432: 15432 },
+  composeFile: 'docker-compose.yml',
+  stackStatus: 'running',
+  startedAt: '2026-12-20T10:00:00.000Z',
+  ...overrides,
+});
+
+const setupExecFixture = (t, { sliceId = 'cli-exec', env: templateEnv } = {}) => {
+  const repo = initRepo(t);
+  const commonDir = getGitCommonDir(repo);
+  const paths = resolveStatePaths(repo, { commonDir });
+  const worktreePath = path.join(repo, '.worktrees', sliceId);
+  fs.mkdirSync(worktreePath, { recursive: true });
+  fs.writeFileSync(path.join(worktreePath, 'package.json'), '{"name":"cli-fixture"}\n');
+  const record = makeSliceRecord(repo, sliceId, {
+    config: {
+      worktree: { enabled: true, copy: [] },
+      sandbox: {
+        enabled: true,
+        runtime: 'wsl-podman',
+        wslDistro: null,
+        composeFile: 'docker-compose.yml',
+        healthService: null,
+        healthTimeout: 60,
+        env: templateEnv ?? {
+          DEMO_URL: 'http://{ip}:8080/{project}',
+          DEMO_TOKEN: '${CLI_DEMO_TOKEN}',
+        },
+        teardown: { onVerifiedClosed: 'volumes', onFailed: 'containers' },
+      },
+    },
+  });
+  writeSlice(paths, sliceId, record);
+  writeSandbox(
+    paths,
+    sliceId,
+    makeSandboxRecord(sliceId, {
+      projectName: `sowa-${sliceId}-abcd1234`,
+      ip: '127.0.0.9',
+      portMap: { 5432: 15432 },
+    }),
+  );
+  return { repo, commonDir, paths, worktreePath, sliceId };
+};
+
+const makeDispatchHarness = (overrides = {}) => {
+  const root = path.resolve(os.tmpdir(), 'sowa-cli-dispatch-repo');
+  const stateHome = path.resolve(os.tmpdir(), 'sowa-cli-dispatch-state');
+  const calls = { git: {}, lifecycle: {} };
+  const env = { SOWA_CLI_TEST: 'dispatch' };
+  const base = {
+    cwd: path.join(root, 'subdir'),
+    env,
+    stateHome,
+    resolveMainRoot: (cwd) => {
+      calls.git.resolveMainRoot = cwd;
+      return root;
+    },
+    getGitCommonDir: (mainRoot) => {
+      calls.git.getGitCommonDir = mainRoot;
+      return path.join(root, '.git');
+    },
+    isHelperInstalled: () => ({ installed: true, versionMatches: true }),
+    helperInstallHint: () => 'install hint',
+  };
+  const recordLifecycle = (name, result) => async (options) => {
+    calls.lifecycle[name] = options;
+    return typeof result === 'function' ? result(options) : result;
+  };
+  const defaults = {
+    startSlice: recordLifecycle('startSlice', {
+      sliceId: 'alpha',
+      phase: 'active',
+      worktreePath: path.join(root, '.worktrees', 'alpha'),
+      branch: 'feat/alpha',
+    }),
+    resumeSlice: recordLifecycle('resumeSlice', { sliceId: 'alpha', phase: 'active' }),
+    closeSlice: recordLifecycle('closeSlice', { deleted: true }),
+    abortSlice: recordLifecycle('abortSlice', { sliceId: 'alpha', phase: 'aborted' }),
+    discardSlice: recordLifecycle('discardSlice', { deleted: true }),
+    recoverSlice: recordLifecycle('recoverSlice', { sliceId: 'alpha', phase: 'active' }),
+    teardownSlice: recordLifecycle('teardownSlice', {
+      sliceId: 'alpha',
+      phase: 'closed_pending_teardown',
+    }),
+    listStatus: recordLifecycle('listStatus', []),
+  };
+  const options = { ...base, ...defaults, ...overrides };
+  return { options, calls, root, stateHome, env };
+};
+
+test('CLI usage errors exit 2 with message and usage on stderr', async () => {
+  const noGit = {
+    resolveMainRoot: () => {
+      throw new Error('git must not be called for usage errors');
+    },
+    getGitCommonDir: () => {
+      throw new Error('git must not be called for usage errors');
+    },
+  };
+  const cases = [
+    { argv: [], pattern: /Missing command/i },
+    { argv: ['bogus', 'action'], pattern: /Unknown command/i },
+    { argv: ['slice'], pattern: /Missing slice action/i },
+    { argv: ['slice', 'nope'], pattern: /Unknown slice action/i },
+    { argv: ['slice', 'start'], pattern: /Missing required option "--spec"/ },
+    {
+      argv: ['slice', 'start', '--spec', 'a.md'],
+      pattern: /Missing required option "--plan"/,
+    },
+    {
+      argv: ['slice', 'start', '--spec', 'a.md', '--plan', 'b.md', '--unknown'],
+      pattern: /Unknown option "--unknown"/,
+    },
+    {
+      argv: ['slice', 'status', '--json', '--bogus'],
+      pattern: /Unknown option "--bogus"/,
+    },
+    { argv: ['slice', 'status', '--slice'], pattern: /requires a value/ },
+    { argv: ['slice', 'status', '--slice', '--json'], pattern: /requires a value/ },
+    { argv: ['slice', 'resume'], pattern: /Missing required option "--slice"/ },
+    { argv: ['slice', 'close'], pattern: /Missing required option "--slice"/ },
+    { argv: ['slice', 'abort'], pattern: /Missing required option "--slice"/ },
+    { argv: ['slice', 'discard'], pattern: /Missing required option "--slice"/ },
+    { argv: ['slice', 'recover'], pattern: /Missing required option "--slice"/ },
+    { argv: ['slice', 'teardown'], pattern: /Missing required option "--slice"/ },
+    {
+      argv: ['slice', 'discard', '--slice', 'alpha', '--force=yes'],
+      pattern: /does not take a value/,
+    },
+    { argv: ['slice', 'exec', '--'], pattern: /command after "--"/ },
+    {
+      argv: ['slice', 'exec', '--slice', 'alpha'],
+      pattern: /"--" followed by a command/,
+    },
+    {
+      argv: ['slice', 'exec', '--bogus', '--', 'node'],
+      pattern: /Unknown option "--bogus"/,
+    },
+    {
+      argv: ['slice', 'exec', 'node', '-e', 'x'],
+      pattern: /Unexpected argument "node"/,
+    },
+    { argv: ['portproxy'], pattern: /Missing portproxy action/i },
+    { argv: ['portproxy', 'bogus'], pattern: /Unknown portproxy action/i },
+    { argv: ['portproxy', 'status', '--json'], pattern: /Unknown option "--json"/ },
+    {
+      argv: ['portproxy', 'install', 'extra'],
+      pattern: /Unexpected argument "extra"/,
+    },
+  ];
+
+  for (const { argv, pattern } of cases) {
+    const result = await captureCli(argv, {
+      ...noGit,
+      cwd: path.resolve('.'),
+      env: { ...process.env },
+    });
+    assert.equal(
+      result.code,
+      2,
+      `expected exit 2 for ${JSON.stringify(argv)}, stderr=${result.stderr}`,
+    );
+    assert.match(result.stderr, pattern);
+    assert.match(result.stderr, /Usage:/);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('unknown slice id exits 1 with message on stderr', async (t) => {
+  const repo = initRepo(t);
+  const { env } = isolatedEnv(t);
+
+  const closeResult = await captureCli(['slice', 'close', '--slice', 'missing-slice'], {
+    cwd: repo,
+    env,
+  });
+  assert.equal(closeResult.code, 1);
+  assert.equal(closeResult.stdout, '');
+  assert.match(closeResult.stderr, /missing-slice/);
+  assert.match(closeResult.stderr, /does not exist/i);
+  assert.doesNotMatch(closeResult.stderr, /Usage:/);
+
+  const injected = await captureCli(['slice', 'abort', '--slice', 'missing-slice'], {
+    cwd: repo,
+    env,
+    resolveMainRoot: () => repo,
+    getGitCommonDir: () => path.join(repo, '.git'),
+    abortSlice: async () => {
+      throw new SliceError('Slice "missing-slice" does not exist', {
+        code: 'SLICE_NOT_FOUND',
+        details: { sliceId: 'missing-slice' },
+      });
+    },
+  });
+  assert.equal(injected.code, 1);
+  assert.equal(injected.stdout, '');
+  assert.match(injected.stderr, /does not exist/);
+  assert.doesNotMatch(injected.stderr, /Usage:/);
+});
+
+test('slice start dispatches to startSlice without a session and prints worktree path', async () => {
+  const harness = makeDispatchHarness();
+  const result = await captureCli(
+    ['slice', 'start', '--spec', 'docs/spec.md', '--plan', 'docs/plan.md', '--slice', 'Alpha'],
+    harness.options,
+  );
+  assert.equal(result.code, 0);
+  assert.equal(result.stderr, '');
+  const options = harness.calls.lifecycle.startSlice;
+  assert.deepEqual(options, {
+    mainRoot: harness.root,
+    specPath: 'docs/spec.md',
+    planPath: 'docs/plan.md',
+    sliceId: 'Alpha',
+    env: harness.env,
+    stateHome: harness.stateHome,
+  });
+  assert.equal('session' in options, false);
+  assert.equal('sessionId' in options, false);
+  assert.equal(harness.calls.git.resolveMainRoot, harness.options.cwd);
+  assert.equal(harness.calls.git.getGitCommonDir, harness.root);
+  assert.match(result.stdout, /alpha/);
+  assert.match(result.stdout, /Phase: active/);
+  assert.match(result.stdout, /worktrees/);
+  assert.match(result.stdout, /feat\/alpha/);
+});
+
+test('slice start omits sliceId when not supplied', async () => {
+  const harness = makeDispatchHarness();
+  const result = await captureCli(
+    ['slice', 'start', '--spec', 'spec.md', '--plan', 'plan.md'],
+    harness.options,
+  );
+  assert.equal(result.code, 0);
+  assert.equal(result.stderr, '');
+  const options = harness.calls.lifecycle.startSlice;
+  assert.equal(options.sliceId, undefined);
+  assert.equal(options.specPath, 'spec.md');
+  assert.equal(options.planPath, 'plan.md');
+  assert.equal('session' in options, false);
+});
+
+test('slice lifecycle commands pass mainRoot, sliceId, and flags to lifecycle functions', async () => {
+  const cases = [
+    {
+      argv: ['slice', 'resume', '--slice', 'alpha'],
+      fn: 'resumeSlice',
+      result: { sliceId: 'alpha', phase: 'active' },
+      outPattern: /phase active/,
+    },
+    {
+      argv: ['slice', 'close', '--slice', 'alpha'],
+      fn: 'closeSlice',
+      result: { deleted: true },
+      outPattern: /removed/,
+    },
+    {
+      argv: ['slice', 'abort', '--slice', 'alpha'],
+      fn: 'abortSlice',
+      result: { sliceId: 'alpha', phase: 'aborted' },
+      outPattern: /phase aborted/,
+    },
+    {
+      argv: ['slice', 'discard', '--slice', 'alpha'],
+      fn: 'discardSlice',
+      result: { deleted: true },
+      outPattern: /removed/,
+      extra: { force: false },
+    },
+    {
+      argv: ['slice', 'discard', '--slice', 'alpha', '--force'],
+      fn: 'discardSlice',
+      result: { deleted: true },
+      outPattern: /removed/,
+      extra: { force: true },
+    },
+    {
+      argv: ['slice', 'recover', '--slice', 'alpha'],
+      fn: 'recoverSlice',
+      result: { sliceId: 'alpha', phase: 'rolling_back' },
+      outPattern: /phase rolling_back/,
+    },
+    {
+      argv: ['slice', 'teardown', '--slice', 'alpha'],
+      fn: 'teardownSlice',
+      result: { sliceId: 'alpha', phase: 'closed_pending_teardown' },
+      outPattern: /closed_pending_teardown/,
+      extra: { volumes: false },
+    },
+    {
+      argv: ['slice', 'teardown', '--slice', 'alpha', '--volumes'],
+      fn: 'teardownSlice',
+      result: { deleted: true },
+      outPattern: /removed/,
+      extra: { volumes: true },
+    },
+  ];
+
+  for (const entry of cases) {
+    const harness = makeDispatchHarness();
+    harness.options[entry.fn] = async (options) => {
+      harness.calls.lifecycle[entry.fn] = options;
+      return entry.result;
+    };
+    const result = await captureCli(entry.argv, harness.options);
+    assert.equal(result.code, 0, `${JSON.stringify(entry.argv)}: ${result.stderr}`);
+    assert.equal(result.stderr, '');
+    assert.deepEqual(Object.keys(harness.calls.lifecycle), [entry.fn]);
+    const options = harness.calls.lifecycle[entry.fn];
+    assert.equal(options.mainRoot, harness.root);
+    assert.equal(options.sliceId, 'alpha');
+    assert.equal(options.env, harness.env);
+    assert.equal(options.stateHome, harness.stateHome);
+    assert.equal('session' in options, false);
+    assert.equal('sessionId' in options, false);
+    if (entry.extra) {
+      for (const [key, value] of Object.entries(entry.extra)) {
+        assert.equal(options[key], value);
+      }
+    }
+    assert.match(result.stdout, entry.outPattern);
+  }
+});
+
+test('slice status dispatches listStatus for list and detail output', async () => {
+  const rows = [
+    {
+      sliceId: 'alpha',
+      phase: 'active',
+      pendingMove: null,
+      worktreePath: '/worktrees/alpha',
+      branch: 'feat/alpha',
+      integrationBaseSha: 'a'.repeat(40),
+      sliceBaseSha: 'b'.repeat(40),
+      sandbox: { ip: '127.0.0.7', portMap: { 5432: 15432 }, stackStatus: 'running' },
+    },
+    {
+      sliceId: 'beta',
+      phase: 'aborted',
+      pendingMove: { sessionId: 's-1', targetDirectory: '/repo', reason: 'rollback' },
+      worktreePath: '/worktrees/beta',
+      branch: 'feat/beta',
+      integrationBaseSha: 'c'.repeat(40),
+      sliceBaseSha: 'd'.repeat(40),
+      sandbox: null,
+    },
+  ];
+
+  const listHarness = makeDispatchHarness();
+  listHarness.options.listStatus = async (options) => {
+    listHarness.calls.lifecycle.listStatus = options;
+    return rows;
+  };
+  const listed = await captureCli(['slice', 'status', '--json'], listHarness.options);
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.equal(listed.stderr, '');
+  assert.deepEqual(listHarness.calls.lifecycle.listStatus, {
+    mainRoot: listHarness.root,
+    sliceId: undefined,
+    env: listHarness.env,
+    stateHome: listHarness.stateHome,
+  });
+  const payload = JSON.parse(listed.stdout);
+  assert.ok(Array.isArray(payload));
+  assert.equal(payload.length, 2);
+  assert.equal(payload[0].sliceId, 'alpha');
+  assert.equal(payload[0].phase, 'active');
+  assert.equal(payload[0].pendingMove, null);
+  assert.equal(payload[0].worktreePath, '/worktrees/alpha');
+  assert.equal(payload[0].branch, 'feat/alpha');
+  assert.equal(payload[0].integrationBaseSha, 'a'.repeat(40));
+  assert.equal(payload[0].sliceBaseSha, 'b'.repeat(40));
+  assert.deepEqual(payload[0].sandbox, rows[0].sandbox);
+  assert.deepEqual(payload[0].helper, { installed: true, versionMatches: true });
+  assert.equal(payload[1].sliceId, 'beta');
+  assert.equal(payload[1].sandbox, null);
+  assert.equal(payload[1].pendingMove.reason, 'rollback');
+
+  const detailHarness = makeDispatchHarness();
+  detailHarness.options.listStatus = async (options) => {
+    detailHarness.calls.lifecycle.listStatus = options;
+    return rows;
+  };
+  const detail = await captureCli(
+    ['slice', 'status', '--slice', 'alpha', '--json'],
+    detailHarness.options,
+  );
+  assert.equal(detail.code, 0, detail.stderr);
+  assert.equal(detailHarness.calls.lifecycle.listStatus.sliceId, 'alpha');
+  const detailPayload = JSON.parse(detail.stdout);
+  assert.equal(Array.isArray(detailPayload), false);
+  assert.equal(detailPayload.sliceId, 'alpha');
+  assert.equal(detailPayload.phase, 'active');
+
+  const missingHarness = makeDispatchHarness({
+    listStatus: async () => [],
+  });
+  const missing = await captureCli(
+    ['slice', 'status', '--slice', 'missing', '--json'],
+    missingHarness.options,
+  );
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /does not exist/);
+  assert.equal(missing.stdout, '');
+
+  const humanHarness = makeDispatchHarness();
+  humanHarness.options.listStatus = async () => rows;
+  const human = await captureCli(['slice', 'status'], humanHarness.options);
+  assert.equal(human.code, 0, human.stderr);
+  assert.match(human.stdout, /Slice: alpha/);
+  assert.match(human.stdout, /Phase: active/);
+  assert.match(human.stdout, /Worktree: \/worktrees\/alpha/);
+  assert.match(human.stdout, /Pending move: rollback -> \/repo \(session s-1\)/);
+  assert.match(human.stdout, /Helper: installed \(version matches\)/);
+});
+
+test('slice status outputs JSON and human summary from real state fixtures', async (t) => {
+  const repo = initRepo(t);
+  const commonDir = getGitCommonDir(repo);
+  const paths = resolveStatePaths(repo, { commonDir });
+  const alpha = makeSliceRecord(repo, 'alpha');
+  const beta = makeSliceRecord(repo, 'beta', {
+    phase: 'aborted',
+    sandboxEnabled: false,
+    integrationBaseSha: '3'.repeat(40),
+    sliceBaseSha: null,
+  });
+  writeSlice(paths, 'alpha', alpha);
+  writeSlice(paths, 'beta', beta);
+  writeSandbox(paths, 'alpha', makeSandboxRecord('alpha'));
+  const { env } = isolatedEnv(t);
+
+  const jsonList = await captureCli(['slice', 'status', '--json'], { cwd: repo, env });
+  assert.equal(jsonList.code, 0, jsonList.stderr);
+  assert.equal(jsonList.stderr, '');
+  const rows = JSON.parse(jsonList.stdout);
+  assert.ok(Array.isArray(rows));
+  assert.deepEqual(
+    rows.map((row) => row.sliceId),
+    ['alpha', 'beta'],
+  );
+  const alphaRow = rows.find((row) => row.sliceId === 'alpha');
+  assert.equal(alphaRow.phase, 'active');
+  assert.equal(alphaRow.pendingMove, null);
+  assert.equal(alphaRow.worktreePath, path.join(repo, '.worktrees', 'alpha'));
+  assert.equal(alphaRow.branch, 'feat/alpha');
+  assert.equal(alphaRow.integrationBranch, 'main');
+  assert.equal(alphaRow.integrationBaseSha, alpha.integrationBaseSha);
+  assert.equal(alphaRow.sliceBaseSha, alpha.sliceBaseSha);
+  assert.deepEqual(alphaRow.sandbox, {
+    ip: '127.0.0.7',
+    portMap: { 5432: 15432 },
+    stackStatus: 'running',
+  });
+  assert.equal(alphaRow.helper.installed, false);
+  assert.equal(alphaRow.helper.versionMatches, false);
+  assert.equal(typeof alphaRow.helper.reason, 'string');
+  const betaRow = rows.find((row) => row.sliceId === 'beta');
+  assert.equal(betaRow.phase, 'aborted');
+  assert.equal(betaRow.sandbox, null);
+  assert.equal(betaRow.integrationBaseSha, '3'.repeat(40));
+
+  const jsonDetail = await captureCli(['slice', 'status', '--slice', 'alpha', '--json'], {
+    cwd: repo,
+    env,
+  });
+  assert.equal(jsonDetail.code, 0, jsonDetail.stderr);
+  assert.equal(jsonDetail.stderr, '');
+  const detail = JSON.parse(jsonDetail.stdout);
+  assert.equal(Array.isArray(detail), false);
+  assert.equal(detail.sliceId, 'alpha');
+  assert.equal(detail.phase, 'active');
+  assert.equal(detail.integrationBranch, 'main');
+  assert.ok(detail.helper);
+
+  const human = await captureCli(['slice', 'status'], { cwd: repo, env });
+  assert.equal(human.code, 0, human.stderr);
+  assert.equal(human.stderr, '');
+  assert.match(human.stdout, /alpha/);
+  assert.match(human.stdout, /active/);
+  assert.ok(human.stdout.includes(path.join(repo, '.worktrees', 'alpha')));
+  assert.match(human.stdout, /feat\/alpha/);
+  assert.match(human.stdout, /Integration branch: main/);
+  assert.match(human.stdout, /127\.0\.0\.7/);
+  assert.match(human.stdout, /5432->15432/);
+  assert.match(human.stdout, /beta/);
+  assert.match(human.stdout, /aborted/);
+  assert.match(human.stdout, /Helper: not installed/);
+
+  const humanDetail = await captureCli(['slice', 'status', '--slice', 'alpha'], {
+    cwd: repo,
+    env,
+  });
+  assert.equal(humanDetail.code, 0, humanDetail.stderr);
+  assert.match(humanDetail.stdout, /Slice: alpha/);
+  assert.doesNotMatch(humanDetail.stdout, /Slice: beta/);
+
+  const missing = await captureCli(['slice', 'status', '--slice', 'missing', '--json'], {
+    cwd: repo,
+    env,
+  });
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /missing/);
+  assert.equal(missing.stdout, '');
+
+  const child = spawnSync(process.execPath, [CLI_PATH, 'slice', 'status', '--json'], {
+    cwd: repo,
+    env,
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(child.error, undefined);
+  assert.equal(child.status, 0, child.stderr);
+  const childRows = JSON.parse(child.stdout);
+  assert.equal(childRows.length, 2);
+  assert.equal(childRows[0].sliceId, 'alpha');
+});
+
+test('portproxy install and uninstall spawn elevated PowerShell with checkout scripts', async () => {
+  for (const action of ['install', 'uninstall']) {
+    const calls = [];
+    let helperCalled = false;
+    let gitCalled = false;
+    const result = await captureCli(['portproxy', action], {
+      cwd: os.tmpdir(),
+      env: { ...process.env },
+      resolveMainRoot: () => {
+        gitCalled = true;
+        throw new Error('git should not be called');
+      },
+      getGitCommonDir: () => {
+        gitCalled = true;
+        throw new Error('git should not be called');
+      },
+      isHelperInstalled: () => {
+        helperCalled = true;
+        return { installed: false, versionMatches: false };
+      },
+      spawnElevated: async (request) => {
+        calls.push(request);
+        return 0;
+      },
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.equal(gitCalled, false);
+    assert.equal(helperCalled, false);
+    assert.equal(calls.length, 1);
+    const request = calls[0];
+    const expectedScript = path.join(PORT_PROXY_DIR, `${action}.ps1`);
+    assert.equal(request.action, action);
+    assert.equal(request.scriptPath, expectedScript);
+    assert.equal(request.file, 'powershell.exe');
+    assert.equal(request.powershellPath, 'powershell.exe');
+    assert.deepEqual(request.powershellArgs, [
+      '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      expectedScript,
+    ]);
+    assert.ok(request.args.includes('-NoProfile'));
+    assert.ok(request.args.includes('-Command'));
+    assert.match(request.command, /Start-Process/);
+    assert.match(request.command, /-Verb RunAs/);
+    assert.match(request.command, /-Wait/);
+    assert.match(request.command, /-PassThru/);
+    assert.match(request.command, /-ArgumentList/);
+    assert.ok(request.command.includes(expectedScript));
+    assert.match(result.stdout, action === 'install' ? /installed/i : /uninstalled/i);
+  }
+});
+
+test('portproxy install reports elevation failure with exit 1', async () => {
+  const result = await captureCli(['portproxy', 'install'], {
+    cwd: os.tmpdir(),
+    env: {},
+    spawnElevated: async () => ({ status: 5 }),
+  });
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /exit code 5/);
+  assert.doesNotMatch(result.stderr, /Usage:/);
+});
+
+test('portproxy status reports helper state unelevated', async () => {
+  const root = path.resolve(os.tmpdir(), 'sowa-cli-portproxy-status');
+  const stateHome = path.join(root, 'state');
+  let sawOptions = null;
+  let elevatedCalled = false;
+  const installed = await captureCli(['portproxy', 'status'], {
+    cwd: root,
+    env: { SOWA_CLI_PROBE: '1' },
+    stateHome,
+    resolveMainRoot: () => {
+      throw new Error('git should not be called');
+    },
+    getGitCommonDir: () => {
+      throw new Error('git should not be called');
+    },
+    spawnElevated: () => {
+      elevatedCalled = true;
+      return 0;
+    },
+    isHelperInstalled: (options) => {
+      sawOptions = options;
+      return { installed: true, versionMatches: true };
+    },
+    helperInstallHint: () => 'HINT: run install',
+  });
+  assert.equal(installed.code, 0, installed.stderr);
+  assert.equal(installed.stderr, '');
+  assert.equal(elevatedCalled, false);
+  assert.deepEqual(sawOptions, { stateHome, env: { SOWA_CLI_PROBE: '1' } });
+  assert.match(installed.stdout, /installed/i);
+  assert.match(installed.stdout, /Version matches: yes/);
+
+  let sawMissingOptions = null;
+  const missing = await captureCli(['portproxy', 'status'], {
+    cwd: root,
+    env: { SOWA_CLI_PROBE: '2' },
+    stateHome,
+    spawnElevated: () => {
+      elevatedCalled = true;
+      return 0;
+    },
+    isHelperInstalled: (options) => {
+      sawMissingOptions = options;
+      return { installed: false, versionMatches: false, reason: 'helper missing' };
+    },
+    helperInstallHint: () => 'HINT: run install',
+  });
+  assert.equal(missing.code, 0, missing.stderr);
+  assert.equal(elevatedCalled, false);
+  assert.deepEqual(sawMissingOptions, { stateHome, env: { SOWA_CLI_PROBE: '2' } });
+  assert.match(missing.stdout, /not installed/);
+  assert.match(missing.stdout, /Version matches: no/);
+  assert.match(missing.stdout, /helper missing/);
+  assert.match(missing.stdout, /HINT: run install/);
+});
+
+test('CLI slice exec runs in worktree with rendered environment and propagates exit code', async (t) => {
+  const { repo, worktreePath, sliceId } = setupExecFixture(t);
+  const { env } = isolatedEnv(t);
+  const childEnv = { ...env, CLI_DEMO_TOKEN: 'token-from-env' };
+  const script = [
+    'console.log(JSON.stringify({',
+    'cwd: process.cwd(),',
+    'loopback: process.env.LOOPBACK_IP,',
+    'url: process.env.DEMO_URL,',
+    'token: process.env.DEMO_TOKEN,',
+    'project: process.env.COMPOSE_PROJECT_NAME,',
+    '}));',
+    'process.exit(3);',
+  ].join(' ');
+
+  const result = spawnSync(
+    process.execPath,
+    [CLI_PATH, 'slice', 'exec', '--slice', sliceId, '--', process.execPath, '-e', script],
+    {
+      cwd: repo,
+      env: childEnv,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 3, `stderr: ${result.stderr}`);
+  assert.equal(result.stderr, '');
+  const parsed = JSON.parse(result.stdout.trim());
+  assert.equal(normalizePath(parsed.cwd), normalizePath(worktreePath));
+  assert.equal(parsed.loopback, '127.0.0.9');
+  assert.equal(parsed.url, 'http://127.0.0.9:8080/sowa-cli-exec-abcd1234');
+  assert.equal(parsed.token, 'token-from-env');
+  assert.equal(parsed.project, 'sowa-cli-exec-abcd1234');
+
+  const missing = await captureCli(
+    ['slice', 'exec', '--slice', 'missing', '--', process.execPath, '-e', 'process.exit(0)'],
+    { cwd: repo, env: childEnv },
+  );
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /missing/);
+  assert.match(missing.stderr, /does not exist/i);
+});
+
+test('CLI slice exec resolves slice from cwd inside worktree without --slice', (t) => {
+  const { repo, worktreePath } = setupExecFixture(t);
+  const { env } = isolatedEnv(t);
+  const childEnv = { ...env, CLI_DEMO_TOKEN: 'token-from-env' };
+  const script =
+    "console.log(JSON.stringify({ cwd: process.cwd(), loopback: process.env.LOOPBACK_IP }));";
+
+  const result = spawnSync(
+    process.execPath,
+    [CLI_PATH, 'slice', 'exec', '--', process.execPath, '-e', script],
+    {
+      cwd: worktreePath,
+      env: childEnv,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, `stderr: ${result.stderr}`);
+  assert.equal(result.stderr, '');
+  const parsed = JSON.parse(result.stdout.trim());
+  assert.equal(normalizePath(parsed.cwd), normalizePath(worktreePath));
+  assert.equal(parsed.loopback, '127.0.0.9');
+});
+
+test('CLI slice exec fails closed when a template variable is missing', (t) => {
+  const { repo, sliceId } = setupExecFixture(t, {
+    env: { DEMO_TOKEN: '${SOWA_CLI_MISSING_VAR_XYZ}' },
+  });
+  const { env } = isolatedEnv(t);
+  const childEnv = { ...env };
+  delete childEnv.SOWA_CLI_MISSING_VAR_XYZ;
+
+  const result = spawnSync(
+    process.execPath,
+    [CLI_PATH, 'slice', 'exec', '--slice', sliceId, '--', process.execPath, '-e', 'process.exit(0)'],
+    {
+      cwd: repo,
+      env: childEnv,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 1, `stderr: ${result.stderr}`);
+  assert.match(result.stderr, /SOWA_CLI_MISSING_VAR_XYZ/);
+  assert.equal(result.stdout, '');
+});
+
+test('CLI module exports runCli and main', () => {
+  assert.equal(typeof runCli, 'function');
+  assert.equal(typeof main, 'function');
+});
