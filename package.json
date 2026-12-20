@@ -4,6 +4,9 @@
   "description": "SOWA (Superpowers OpenCode Workflow Agents) — strict delivery gates and independent checks for OpenCode V2.",
   "type": "module",
   "main": "index.js",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node --test",
     "check": "node scripts/check-contracts.mjs"
