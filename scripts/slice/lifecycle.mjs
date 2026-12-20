@@ -1836,3 +1836,1851 @@ export async function recoverStartPhases(options = {}) {
     });
   }
 }
+
+const TEARDOWN_MODES = new Set(['volumes', 'containers', 'none']);
+const CLOSING_PHASES = new Set([
+  'closing_merged',
+  'closing_cleanup',
+  'closing_return_session',
+  'closing_remove_worktree',
+]);
+
+const withCloseCheckpoint = (record, patch) => {
+  const cleanup = cloneCleanup(record.cleanup);
+  const close = isPlainObject(cleanup.close) ? cleanup.close : {};
+  cleanup.close = { ...close, ...patch };
+  return { ...record, cleanup };
+};
+
+const withTeardownCheckpoint = (record, patch) => {
+  const cleanup = cloneCleanup(record.cleanup);
+  const teardown = isPlainObject(cleanup.teardown) ? cleanup.teardown : {};
+  cleanup.teardown = { ...teardown, ...patch };
+  return { ...record, cleanup };
+};
+
+const closeModeForRecord = (record) => {
+  if (!isPlainObject(record)) {
+    throw new SliceError('Slice record is invalid', { code: 'SLICE_RECORD_INVALID' });
+  }
+  if (record.sandboxEnabled !== true) return 'volumes';
+  const stored = isPlainObject(record.cleanup) && isPlainObject(record.cleanup.close)
+    ? record.cleanup.close.mode
+    : undefined;
+  const configured =
+    record.config?.sandbox?.teardown?.onVerifiedClosed ??
+    record.config?.sandbox?.teardown?.on_verified_closed;
+  const mode = stored !== undefined ? stored : configured !== undefined ? configured : 'volumes';
+  if (typeof mode !== 'string' || !TEARDOWN_MODES.has(mode)) {
+    throw new SliceError(
+      `Slice "${record.sliceId}" has invalid verified-close teardown mode "${String(mode)}"`,
+      {
+        code: 'CONFIG_INVALID',
+        details: { sliceId: record.sliceId, mode },
+      },
+    );
+  }
+  return mode;
+};
+
+const hasBoundSessionAdapter = (ctx) =>
+  Boolean(
+    ctx.session &&
+      typeof ctx.session === 'object' &&
+      typeof ctx.session.getDirectory === 'function' &&
+      typeof ctx.session.move === 'function',
+  );
+
+const assertBoundSessionAdapter = (ctx, sliceId, record, actionLabel) => {
+  if (!isBoundSessionId(record.sessionId)) return;
+  if (hasBoundSessionAdapter(ctx)) return;
+  throw new SliceError(
+    `Cannot ${actionLabel} slice "${sliceId}": slice is bound to session "${record.sessionId}" and requires a session adapter with move and getDirectory capabilities`,
+    {
+      code: 'SESSION_ADAPTER_REQUIRED',
+      details: { sliceId, sessionId: record.sessionId },
+    },
+  );
+};
+
+const resolveLifecycleTarget = async (ctx, options, label) => {
+  if (
+    typeof options.mainRoot !== 'string' ||
+    options.mainRoot.trim().length === 0 ||
+    options.mainRoot.includes('\0')
+  ) {
+    throw new SliceError(`${label} requires a repository root path`, {
+      code: 'LIFECYCLE_INVALID_ARGS',
+    });
+  }
+  if (
+    typeof options.sliceId !== 'string' ||
+    options.sliceId.trim().length === 0 ||
+    options.sliceId.includes('\0')
+  ) {
+    throw new SliceError(`${label} requires a slice id`, {
+      code: 'LIFECYCLE_INVALID_ARGS',
+    });
+  }
+  const sliceId = ctx.config.canonicalSliceId(options.sliceId);
+  if (typeof sliceId !== 'string' || !SLICE_ID_PATTERN.test(sliceId)) {
+    throw new SliceError(`Invalid slice id "${String(options.sliceId)}"`, {
+      code: 'INVALID_SLICE_ID',
+      details: { sliceId: options.sliceId },
+    });
+  }
+  const resolvedMainRaw = await Promise.resolve(
+    ctx.git.resolveMainRoot(path.resolve(options.mainRoot)),
+  );
+  if (typeof resolvedMainRaw !== 'string' || resolvedMainRaw.trim().length === 0) {
+    throw new SliceError('Git returned an invalid main worktree path', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  const mainRoot = path.resolve(resolvedMainRaw);
+  const commonDir = await Promise.resolve(ctx.git.getGitCommonDir(mainRoot));
+  const paths = ctx.state.resolveStatePaths(mainRoot, { commonDir });
+  return { mainRoot, paths, sliceId };
+};
+
+const getSliceRecordOrThrow = (ctx, paths, sliceId) => {
+  const record = ctx.state.readSlice(paths, sliceId, null);
+  if (!record) {
+    throw new SliceError(`Slice record "${sliceId}" does not exist`, {
+      code: 'SLICE_NOT_FOUND',
+      details: { sliceId },
+    });
+  }
+  return record;
+};
+
+const setCloseCheckpointLocked = (ctx, paths, sliceId, patch) =>
+  updateSliceUnderLock(ctx, paths, sliceId, (record) => withCloseCheckpoint(record, patch));
+
+const reconcileOwnerPortproxyAfterStop = async (ctx, { mainRoot, paths, sliceId }) => {
+  const remainingRules = collectOwnerRules(ctx, paths, { excludeSliceId: sliceId });
+  if (remainingRules.length > 0) {
+    const syncResult = await Promise.resolve(
+      ctx.portproxy.syncPortproxy({
+        mainRoot,
+        rules: remainingRules,
+        stateHome: ctx.stateHome,
+        env: ctx.env,
+        deps: ctx.portproxyDeps,
+      }),
+    );
+    if (!isPlainObject(syncResult) || syncResult.ok !== true) {
+      throw new SliceError(
+        `Portproxy sync did not confirm remaining rules for slice "${sliceId}"`,
+        { code: 'PORTROXY_SYNC_FAILED', details: { sliceId } },
+      );
+    }
+    return;
+  }
+  const clearResult = await Promise.resolve(
+    ctx.portproxy.clearPortproxyRules({
+      mainRoot,
+      stateHome: ctx.stateHome,
+      env: ctx.env,
+      deps: ctx.portproxyDeps,
+    }),
+  );
+  assertPortproxyClear(clearResult, sliceId);
+};
+
+const hasSandboxWrapperOverride = (ctx) => {
+  const deps = ctx.deps;
+  if (!isPlainObject(deps)) return false;
+  if (deps.sandbox !== undefined) return true;
+  if (isPlainObject(deps.modules) && deps.modules.sandbox !== undefined) return true;
+  for (const key of [
+    'allocateSandbox',
+    'startSandbox',
+    'waitForHealth',
+    'stopSandbox',
+    'releaseSandboxAllocation',
+    'buildManagedComposeEnv',
+    'wslPath',
+    'buildComposeCommand',
+  ]) {
+    if (typeof deps[key] === 'function') return true;
+  }
+  return false;
+};
+
+const hasExplicitWaitForHealth = (ctx) => {
+  const deps = ctx.deps;
+  if (!isPlainObject(deps)) return false;
+  if (typeof deps.waitForHealth === 'function') return true;
+  if (isPlainObject(deps.sandbox) && typeof deps.sandbox.waitForHealth === 'function') {
+    return true;
+  }
+  if (
+    isPlainObject(deps.modules) &&
+    isPlainObject(deps.modules.sandbox) &&
+    typeof deps.modules.sandbox.waitForHealth === 'function'
+  ) {
+    return true;
+  }
+  return false;
+};
+
+const shouldRunCloseHealthCheck = (ctx) =>
+  hasExplicitWaitForHealth(ctx) || !hasSandboxWrapperOverride(ctx);
+
+const verifyClosingConsistency = async (ctx, { mainRoot, record }) => {
+  const sliceId = record.sliceId;
+  if (
+    typeof record.mergedSha !== 'string' ||
+    record.mergedSha.trim().length === 0 ||
+    typeof record.integrationBaseSha !== 'string' ||
+    record.integrationBaseSha.trim().length === 0 ||
+    typeof record.integrationBranch !== 'string' ||
+    record.integrationBranch.trim().length === 0
+  ) {
+    throw new SliceError(
+      `Slice "${sliceId}" is in phase "${record.phase}" without a consistent recorded merge state`,
+      {
+        code: 'SLICE_STATE_INVALID',
+        details: { sliceId, phase: record.phase },
+      },
+    );
+  }
+  let branch;
+  try {
+    branch = await Promise.resolve(ctx.git.getCurrentBranch(mainRoot));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Cannot continue closing slice "${sliceId}": main checkout "${mainRoot}" is not on integration branch "${record.integrationBranch}" (${detail})`,
+      {
+        code: 'MAIN_BRANCH_CHANGED',
+        details: { sliceId, integrationBranch: record.integrationBranch },
+      },
+    );
+  }
+  if (branch !== record.integrationBranch) {
+    throw new SliceError(
+      `Cannot continue closing slice "${sliceId}": main checkout is on branch "${branch}" instead of integration branch "${record.integrationBranch}"`,
+      {
+        code: 'MAIN_BRANCH_CHANGED',
+        details: { sliceId, branch, integrationBranch: record.integrationBranch },
+      },
+    );
+  }
+  const head = await Promise.resolve(ctx.git.getHead(mainRoot));
+  if (head !== record.mergedSha) {
+    throw new SliceError(
+      `Cannot continue closing slice "${sliceId}": main HEAD ${String(head)} does not match recorded merged commit ${record.mergedSha}`,
+      {
+        code: 'MAIN_STATE_CHANGED',
+        details: { sliceId, head, mergedSha: record.mergedSha },
+      },
+    );
+  }
+  const ancestor = await Promise.resolve(
+    ctx.git.isAncestor(mainRoot, record.integrationBaseSha, record.mergedSha),
+  );
+  if (ancestor !== true) {
+    throw new SliceError(
+      `Cannot continue closing slice "${sliceId}": recorded merged commit ${record.mergedSha} does not descend from integration_base_sha ${record.integrationBaseSha}`,
+      {
+        code: 'MAIN_DIVERGED',
+        details: { sliceId, mergedSha: record.mergedSha, integrationBaseSha: record.integrationBaseSha },
+      },
+    );
+  }
+};
+
+const prepareActiveCloseLocked = async (ctx, { mainRoot, paths, sliceId, record }) => {
+  const worktreePath = recordWorktreePath(record, mainRoot, sliceId);
+  for (const [field, label] of [
+    ['integrationBaseSha', 'integration_base_sha'],
+    ['sliceBaseSha', 'slice_base_sha'],
+    ['integrationBranch', 'integration branch'],
+    ['branch', 'slice branch'],
+  ]) {
+    if (typeof record[field] !== 'string' || record[field].trim().length === 0) {
+      throw new SliceError(`Slice "${sliceId}" record is missing ${label}`, {
+        code: 'SLICE_RECORD_INVALID',
+        details: { sliceId, field },
+      });
+    }
+  }
+
+  let worktreeDirty;
+  try {
+    worktreeDirty = await Promise.resolve(ctx.git.getDirty(worktreePath));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": worktree "${worktreePath}" is unavailable: ${detail}`,
+      {
+        code: 'WORKTREE_UNAVAILABLE',
+        details: { sliceId, worktreePath },
+      },
+    );
+  }
+  if (!Array.isArray(worktreeDirty)) {
+    throw new SliceError('Git status returned an invalid result', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  if (worktreeDirty.length > 0) {
+    const dirtyPaths = worktreeDirty.map((entry) =>
+      isPlainObject(entry) ? entry.path : String(entry),
+    );
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": worktree "${worktreePath}" is not clean (${formatDirtyList(worktreeDirty)}). Commit, stash, or remove those changes before closing.`,
+      {
+        code: 'WORKTREE_DIRTY',
+        details: { sliceId, worktreePath, paths: dirtyPaths },
+      },
+    );
+  }
+
+  const mainDirty = await Promise.resolve(ctx.git.getDirty(mainRoot));
+  if (!Array.isArray(mainDirty)) {
+    throw new SliceError('Git status returned an invalid result', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  if (mainDirty.length > 0) {
+    const dirtyPaths = mainDirty.map((entry) =>
+      isPlainObject(entry) ? entry.path : String(entry),
+    );
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": main working tree "${mainRoot}" is not clean (${formatDirtyList(mainDirty)}). Commit, stash, or remove those changes before closing.`,
+      {
+        code: 'MAIN_WORKTREE_DIRTY',
+        details: { sliceId, mainRoot, paths: dirtyPaths },
+      },
+    );
+  }
+
+  let mainBranch;
+  try {
+    mainBranch = await Promise.resolve(ctx.git.getCurrentBranch(mainRoot));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": main checkout is not on integration branch "${record.integrationBranch}" (${detail})`,
+      {
+        code: 'MAIN_BRANCH_CHANGED',
+        details: { sliceId, integrationBranch: record.integrationBranch },
+      },
+    );
+  }
+  if (mainBranch !== record.integrationBranch) {
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": main checkout is on branch "${mainBranch}" instead of integration branch "${record.integrationBranch}"`,
+      {
+        code: 'MAIN_BRANCH_CHANGED',
+        details: { sliceId, mainBranch, integrationBranch: record.integrationBranch },
+      },
+    );
+  }
+
+  let sliceTip;
+  try {
+    sliceTip = await Promise.resolve(ctx.git.getBranchTip(mainRoot, record.branch));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": slice branch "${record.branch}" is unavailable: ${detail}`,
+      {
+        code: 'SLICE_BRANCH_MISSING',
+        details: { sliceId, branch: record.branch },
+      },
+    );
+  }
+  if (typeof sliceTip !== 'string' || sliceTip.trim().length === 0) {
+    throw new SliceError('Git returned an invalid slice branch tip', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  if (sliceTip === record.sliceBaseSha) {
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": branch "${record.branch}" has no commits beyond the docs commit ${record.sliceBaseSha}`,
+      {
+        code: 'SLICE_NO_COMMITS',
+        details: { sliceId, branch: record.branch, sliceBaseSha: record.sliceBaseSha },
+      },
+    );
+  }
+  const sliceDescends = await Promise.resolve(
+    ctx.git.isAncestor(mainRoot, record.sliceBaseSha, sliceTip),
+  );
+  if (sliceDescends !== true) {
+    throw new SliceError(
+      `Cannot close slice "${sliceId}": branch "${record.branch}" does not descend from docs commit ${record.sliceBaseSha}`,
+      {
+        code: 'SLICE_BRANCH_DIVERGED',
+        details: { sliceId, branch: record.branch, sliceBaseSha: record.sliceBaseSha, sliceTip },
+      },
+    );
+  }
+
+  const mainHead = await Promise.resolve(ctx.git.getHead(mainRoot));
+  if (typeof mainHead !== 'string' || mainHead.trim().length === 0) {
+    throw new SliceError('Git returned an invalid main HEAD', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  let completedMergeSha = null;
+  if (mainHead !== record.integrationBaseSha) {
+    const detected = await Promise.resolve(
+      ctx.git.detectCompletedMerge({
+        mainRoot,
+        integrationBranch: record.integrationBranch,
+        integrationBaseSha: record.integrationBaseSha,
+        sliceBranch: record.branch,
+      }),
+    );
+    if (!isPlainObject(detected)) {
+      throw new SliceError('Git merge detection returned an invalid result', {
+        code: 'GIT_INVALID_OUTPUT',
+      });
+    }
+    if (detected.state === 'merged' && detected.tip === mainHead && mainHead === sliceTip) {
+      const baseAncestor = await Promise.resolve(
+        ctx.git.isAncestor(mainRoot, record.integrationBaseSha, mainHead),
+      );
+      if (baseAncestor !== true) {
+        throw new SliceError(
+          `Cannot close slice "${sliceId}": completed merge HEAD ${mainHead} does not descend from integration_base_sha ${record.integrationBaseSha}`,
+          {
+            code: 'MAIN_DIVERGED',
+            details: { sliceId, mainHead, integrationBaseSha: record.integrationBaseSha },
+          },
+        );
+      }
+      completedMergeSha = mainHead;
+    } else {
+      throw new SliceError(
+        `Cannot close slice "${sliceId}": main checkout HEAD ${mainHead} does not match integration_base_sha ${record.integrationBaseSha} and is not a completed fast-forward merge of "${record.branch}". Worktree, branch, stack, and state were left unchanged.`,
+        {
+          code: 'MAIN_DIVERGED',
+          details: {
+            sliceId,
+            mainHead,
+            integrationBaseSha: record.integrationBaseSha,
+            sliceTip,
+            detectedState: detected.state,
+          },
+        },
+      );
+    }
+  }
+
+  if (record.sandboxEnabled === true) {
+    const sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+    if (!isPlainObject(sandboxRecord)) {
+      throw new SliceError(
+        `Cannot close slice "${sliceId}": sandbox record is missing; the sandbox is not healthy`,
+        {
+          code: 'SANDBOX_UNHEALTHY',
+          details: { sliceId },
+        },
+      );
+    }
+    if (sandboxRecord.stackStatus !== 'running') {
+      throw new SliceError(
+        `Cannot close slice "${sliceId}": sandbox stack is unhealthy (status "${String(sandboxRecord.stackStatus)}")`,
+        {
+          code: 'SANDBOX_UNHEALTHY',
+          details: { sliceId, status: sandboxRecord.stackStatus },
+        },
+      );
+    }
+    if (shouldRunCloseHealthCheck(ctx)) {
+      try {
+        const health = await Promise.resolve(
+          ctx.sandbox.waitForHealth({
+            sandboxRecord,
+            config: record.config,
+            worktreePath,
+            deps: ctx.sandboxDeps,
+          }),
+        );
+        if (
+          isPlainObject(health) &&
+          typeof health.stackStatus === 'string' &&
+          health.stackStatus !== 'running'
+        ) {
+          throw new Error(`stack status is "${health.stackStatus}"`);
+        }
+      } catch (err) {
+        if (err instanceof SliceError && err.code === 'SANDBOX_UNHEALTHY') throw err;
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new SliceError(
+          `Cannot close slice "${sliceId}": sandbox health check failed: ${detail}`,
+          {
+            code: 'SANDBOX_UNHEALTHY',
+            details: { sliceId, error: detail },
+          },
+        );
+      }
+    }
+  }
+
+  assertBoundSessionAdapter(ctx, sliceId, record, 'close');
+  const mode = closeModeForRecord(record);
+  let mergedSha;
+  if (completedMergeSha !== null) {
+    mergedSha = completedMergeSha;
+  } else {
+    let merged;
+    try {
+      merged = await Promise.resolve(
+        ctx.git.mergeFastForward({
+          mainRoot,
+          integrationBranch: record.integrationBranch,
+          sliceBranch: record.branch,
+          expectedBaseHead: record.integrationBaseSha,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof SliceError) throw err;
+      throw toSliceError(
+        err,
+        'MERGE_FAILED',
+        `Failed to fast-forward merge branch "${record.branch}" for slice "${sliceId}"`,
+      );
+    }
+    if (
+      !isPlainObject(merged) ||
+      typeof merged.sha !== 'string' ||
+      merged.sha.trim().length === 0
+    ) {
+      throw new SliceError('Git fast-forward merge returned an invalid commit id', {
+        code: 'GIT_INVALID_OUTPUT',
+      });
+    }
+    mergedSha = merged.sha;
+  }
+
+  return await updateSliceUnderLock(ctx, paths, sliceId, (current) => {
+    if (current.phase !== 'active') {
+      throw new SliceError(
+        `Slice "${sliceId}" changed phase to "${current.phase}" while closing`,
+        {
+          code: 'SLICE_STATE_CHANGED',
+          details: { sliceId, phase: current.phase },
+        },
+      );
+    }
+    const cleanup = cloneCleanup(current.cleanup);
+    cleanup.close = {
+      mode,
+      step: 'merged',
+      ...(completedMergeSha !== null ? { detectedCompletedMerge: true } : {}),
+    };
+    return {
+      ...current,
+      phase: 'closing_merged',
+      pendingMove: null,
+      mergedSha,
+      cleanup,
+    };
+  });
+};
+
+const advanceCleanupLocked = async (ctx, { mainRoot, paths, sliceId }) => {
+  let current = ctx.state.readSlice(paths, sliceId, null);
+  if (!current) {
+    throw new SliceError(`Slice record "${sliceId}" does not exist`, {
+      code: 'SLICE_NOT_FOUND',
+      details: { sliceId },
+    });
+  }
+  if (current.phase !== 'closing_merged' && current.phase !== 'closing_cleanup') {
+    return current;
+  }
+  await verifyClosingConsistency(ctx, { mainRoot, record: current });
+  assertBoundSessionAdapter(ctx, sliceId, current, 'continue closing');
+
+  if (current.phase === 'closing_merged') {
+    const mode = closeModeForRecord(current);
+    current = await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+      ...withCloseCheckpoint(record, { mode, step: 'cleanup' }),
+      phase: 'closing_cleanup',
+    }));
+  } else {
+    const mode = closeModeForRecord(current);
+    if (current.cleanup?.close?.mode !== mode) {
+      current = await setCloseCheckpointLocked(ctx, paths, sliceId, { mode });
+    }
+  }
+
+  const mode = closeModeForRecord(current);
+  const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+  const checkpoint = () =>
+    isPlainObject(current.cleanup?.close) ? current.cleanup.close : {};
+  const update = async (patch) => {
+    current = await setCloseCheckpointLocked(ctx, paths, sliceId, patch);
+    return current;
+  };
+
+  let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+  if (current.sandboxEnabled === true) {
+    if (mode === 'volumes') {
+      if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
+        await update({ step: 'stop_sandbox', stopMode: 'volumes' });
+        let stopped;
+        try {
+          stopped = await Promise.resolve(
+            ctx.sandbox.stopSandbox({
+              sandboxRecord,
+              config: current.config,
+              worktreePath,
+              mode: 'volumes',
+              deps: ctx.sandboxDeps,
+            }),
+          );
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'SANDBOX_STOP_FAILED',
+            `Failed to stop sandbox with volumes for slice "${sliceId}" during close`,
+          );
+        }
+        const destroyed = isPlainObject(stopped)
+          ? { ...stopped, stackStatus: 'destroyed' }
+          : { ...sandboxRecord, stackStatus: 'destroyed' };
+        ctx.state.writeSandbox(paths, sliceId, destroyed);
+        sandboxRecord = destroyed;
+        await update({ sandboxStopped: true, stopMode: 'volumes' });
+      }
+      if (checkpoint().portproxyCleared !== true) {
+        await update({ step: 'portproxy' });
+        try {
+          await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'PORTROXY_SYNC_FAILED',
+            `Failed to clear portproxy rules for slice "${sliceId}" during close`,
+          );
+        }
+        await update({ portproxyCleared: true });
+      }
+      if (checkpoint().sandboxRecordDeleted !== true) {
+        await update({ step: 'delete_sandbox' });
+        ctx.state.deleteSandbox(paths, sliceId);
+        await update({ sandboxRecordDeleted: true });
+      }
+      if (checkpoint().allocationReleased !== true) {
+        await update({ step: 'release_allocation' });
+        try {
+          await Promise.resolve(
+            ctx.sandbox.releaseSandboxAllocation({
+              mainRoot,
+              sliceId,
+              stateHome: ctx.stateHome,
+            }),
+          );
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'SANDBOX_RELEASE_FAILED',
+            `Failed to release sandbox allocation for slice "${sliceId}" during close`,
+          );
+        }
+        await update({ allocationReleased: true });
+      }
+    } else if (mode === 'containers') {
+      if (!isPlainObject(sandboxRecord)) {
+        throw new SliceError(
+          `Cannot continue closing slice "${sliceId}": sandbox record is missing while volumes are still retained`,
+          {
+            code: 'SANDBOX_RECORD_MISSING',
+            details: { sliceId },
+          },
+        );
+      }
+      if (sandboxRecord.stackStatus !== 'stopped') {
+        await update({ step: 'stop_sandbox', stopMode: 'containers' });
+        let stopped;
+        try {
+          stopped = await Promise.resolve(
+            ctx.sandbox.stopSandbox({
+              sandboxRecord,
+              config: current.config,
+              worktreePath,
+              mode: 'containers',
+              deps: ctx.sandboxDeps,
+            }),
+          );
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'SANDBOX_STOP_FAILED',
+            `Failed to stop sandbox containers for slice "${sliceId}" during close`,
+          );
+        }
+        const stoppedRecord = isPlainObject(stopped)
+          ? { ...stopped, stackStatus: 'stopped' }
+          : { ...sandboxRecord, stackStatus: 'stopped' };
+        ctx.state.writeSandbox(paths, sliceId, stoppedRecord);
+        sandboxRecord = stoppedRecord;
+        await update({ sandboxStopped: true, stopMode: 'containers' });
+      }
+      if (checkpoint().portproxyCleared !== true) {
+        await update({ step: 'portproxy' });
+        try {
+          await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'PORTROXY_SYNC_FAILED',
+            `Failed to clear portproxy rules for slice "${sliceId}" during close`,
+          );
+        }
+        await update({ portproxyCleared: true });
+      }
+      await update({
+        stackRetained: true,
+        volumesRetained: true,
+        sandboxRecordRetained: true,
+        allocationRetained: true,
+      });
+    } else if (mode === 'none') {
+      if (!isPlainObject(sandboxRecord)) {
+        throw new SliceError(
+          `Cannot continue closing slice "${sliceId}": sandbox record is missing while the stack is retained`,
+          {
+            code: 'SANDBOX_RECORD_MISSING',
+            details: { sliceId },
+          },
+        );
+      }
+      await update({
+        step: 'retain_stack',
+        stackRetained: true,
+        portproxyRetained: true,
+      });
+    } else {
+      throw new SliceError(
+        `Slice "${sliceId}" has invalid verified-close teardown mode "${String(mode)}"`,
+        {
+          code: 'CONFIG_INVALID',
+          details: { sliceId, mode },
+        },
+      );
+    }
+  }
+
+  current = await update({ cleanupComplete: true, step: 'cleanup_complete' });
+  const boundSessionId = isBoundSessionId(current.sessionId) ? current.sessionId : null;
+  if (boundSessionId) {
+    return await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+      ...withCloseCheckpoint(record, { step: 'return_session' }),
+      phase: 'closing_return_session',
+      pendingMove: {
+        sessionId: boundSessionId,
+        targetDirectory: mainRoot,
+        reason: 'close',
+      },
+    }));
+  }
+  if (mode === 'volumes') {
+    return await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+      ...withCloseCheckpoint(record, {
+        step: 'remove_worktree',
+        sessionConfirmed: true,
+      }),
+      phase: 'closing_remove_worktree',
+      pendingMove: null,
+      sessionId: null,
+    }));
+  }
+  return await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+    ...withCloseCheckpoint(record, {
+      step: 'closed_pending_teardown',
+      sessionConfirmed: true,
+    }),
+    phase: 'closed_pending_teardown',
+    pendingMove: null,
+    sessionId: null,
+  }));
+};
+
+const resolveReturnSessionId = (record) => {
+  if (isBoundSessionId(record.sessionId)) return record.sessionId;
+  if (isPlainObject(record.pendingMove) && isBoundSessionId(record.pendingMove.sessionId)) {
+    return record.pendingMove.sessionId;
+  }
+  return null;
+};
+
+const requestSessionToMain = async ({ session, sessionId, mainRoot }) => {
+  const before = await getSessionDirectoryResult(session, sessionId);
+  if (before.ok && sameDirectory(before.directory, mainRoot)) {
+    return { confirmed: true, already: true, reason: null };
+  }
+  if (!session || typeof session.move !== 'function') {
+    return {
+      confirmed: false,
+      already: false,
+      reason: before.ok
+        ? `session directory is "${String(before.directory)}" and session.move is unavailable`
+        : before.reason,
+    };
+  }
+  let moveError = null;
+  try {
+    await Promise.resolve(session.move(sessionId, mainRoot));
+  } catch (err) {
+    moveError = err instanceof Error ? err.message : String(err);
+  }
+  const after = await getSessionDirectoryResult(session, sessionId);
+  if (after.ok && sameDirectory(after.directory, mainRoot)) {
+    return { confirmed: true, already: false, reason: null };
+  }
+  if (!after.ok) {
+    return {
+      confirmed: false,
+      already: false,
+      reason: moveError
+        ? `session.move to main failed: ${moveError}; ${after.reason}`
+        : after.reason,
+    };
+  }
+  return {
+    confirmed: false,
+    already: false,
+    reason: moveError
+      ? `session.move to main failed: ${moveError}; session directory is "${String(after.directory)}" instead of "${mainRoot}"`
+      : `session directory is "${String(after.directory)}" instead of "${mainRoot}"`,
+  };
+};
+
+const finalizeCloseRemovalLocked = async (ctx, { mainRoot, paths, sliceId }) => {
+  let current = ctx.state.readSlice(paths, sliceId, null);
+  if (!current) return { deleted: true };
+  if (current.phase !== 'closing_remove_worktree') {
+    throw new SliceError(
+      `Slice "${sliceId}" is in phase "${current.phase}"; expected closing_remove_worktree`,
+      {
+        code: 'SLICE_STATE_CHANGED',
+        details: { sliceId, phase: current.phase },
+      },
+    );
+  }
+  await verifyClosingConsistency(ctx, { mainRoot, record: current });
+  const sessionConfirmed =
+    current.cleanup?.close?.sessionConfirmed === true ||
+    !isBoundSessionId(current.sessionId);
+  if (!sessionConfirmed) {
+    throw new SliceError(
+      `Cannot remove worktree for slice "${sliceId}" before session "${current.sessionId}" return to main is confirmed`,
+      {
+        code: 'SESSION_CONFIRMATION_REQUIRED',
+        details: { sliceId, sessionId: current.sessionId },
+      },
+    );
+  }
+  if (isPlainObject(current.pendingMove) && current.pendingMove.reason === 'close') {
+    throw new SliceError(
+      `Cannot remove worktree for slice "${sliceId}" while a close session move is still pending`,
+      {
+        code: 'SESSION_CONFIRMATION_REQUIRED',
+        details: { sliceId },
+      },
+    );
+  }
+
+  if (current.cleanup?.close?.step !== 'remove_worktree') {
+    current = await setCloseCheckpointLocked(ctx, paths, sliceId, { step: 'remove_worktree' });
+  }
+  if (current.cleanup?.close?.worktreeRemoved !== true) {
+    try {
+      await Promise.resolve(ctx.git.removeWorktree(mainRoot, sliceId, { force: true }));
+    } catch (err) {
+      throw toSliceError(
+        err,
+        'WORKTREE_REMOVE_FAILED',
+        `Failed to remove worktree for slice "${sliceId}" during close`,
+      );
+    }
+    current = await setCloseCheckpointLocked(ctx, paths, sliceId, { worktreeRemoved: true });
+  }
+
+  current = await setCloseCheckpointLocked(ctx, paths, sliceId, {
+    step: 'delete_docs_backup',
+  });
+  try {
+    await Promise.resolve(ctx.git.deleteDocsBackup(paths.docsBackupDir(sliceId)));
+  } catch (err) {
+    throw toSliceError(
+      err,
+      'DOCS_BACKUP_DELETE_FAILED',
+      `Failed to delete docs backup for slice "${sliceId}" during close`,
+    );
+  }
+  removeEmptySliceStateDir(paths, sliceId);
+  await setCloseCheckpointLocked(ctx, paths, sliceId, { docsBackupDeleted: true });
+  ctx.state.deleteSlice(paths, sliceId);
+  return { deleted: true };
+};
+
+const runClosingFlow = async (ctx, { mainRoot, paths, sliceId }) => {
+  for (let iteration = 0; iteration < 32; iteration += 1) {
+    const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+      ctx.state.readSlice(paths, sliceId, null),
+    );
+    if (!snapshot) return { kind: 'deleted' };
+
+    if (snapshot.phase === 'closed_pending_teardown') {
+      await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = ctx.state.readSlice(paths, sliceId, null);
+        if (!current || current.phase !== 'closed_pending_teardown') return;
+        await verifyClosingConsistency(ctx, { mainRoot, record: current });
+      });
+      const latest = await invokeWithLock(ctx, paths, sliceId, async () =>
+        ctx.state.readSlice(paths, sliceId, null),
+      );
+      if (!latest) return { kind: 'deleted' };
+      return { kind: 'record', record: latest };
+    }
+
+    if (snapshot.phase === 'closing_merged' || snapshot.phase === 'closing_cleanup') {
+      await invokeWithLock(ctx, paths, sliceId, async () =>
+        advanceCleanupLocked(ctx, { mainRoot, paths, sliceId }),
+      );
+      continue;
+    }
+
+    if (snapshot.phase === 'closing_return_session') {
+      const prepared = await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = ctx.state.readSlice(paths, sliceId, null);
+        if (!current) return { kind: 'deleted' };
+        if (current.phase !== 'closing_return_session') return { kind: 'changed' };
+        await verifyClosingConsistency(ctx, { mainRoot, record: current });
+        const sessionId = resolveReturnSessionId(current);
+        if (!sessionId) {
+          throw new SliceError(
+            `Slice "${sliceId}" is in phase closing_return_session without a bound session`,
+            {
+              code: 'SLICE_STATE_INVALID',
+              details: { sliceId },
+            },
+          );
+        }
+        if (!hasBoundSessionAdapter(ctx)) {
+          throw new SliceError(
+            `Cannot continue closing slice "${sliceId}": session "${sessionId}" is bound and must be confirmed in the main checkout; provide a session adapter with getDirectory and move`,
+            {
+              code: 'SESSION_ADAPTER_REQUIRED',
+              details: { sliceId, sessionId },
+            },
+          );
+        }
+        if (isPlainObject(current.pendingMove)) {
+          const pending = current.pendingMove;
+          if (
+            pending.sessionId !== sessionId ||
+            !sameDirectory(pending.targetDirectory, mainRoot) ||
+            pending.reason !== 'close'
+          ) {
+            throw new SliceError(
+              `Slice "${sliceId}" has an inconsistent pending move in phase closing_return_session`,
+              {
+                code: 'SLICE_STATE_INVALID',
+                details: { sliceId, pendingMove: pending },
+              },
+            );
+          }
+        } else {
+          await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+            ...withCloseCheckpoint(record, { step: 'return_session' }),
+            pendingMove: {
+              sessionId,
+              targetDirectory: mainRoot,
+              reason: 'close',
+            },
+          }));
+        }
+        return { kind: 'ready', sessionId };
+      });
+      if (prepared.kind === 'deleted') return { kind: 'deleted' };
+      if (prepared.kind === 'changed') continue;
+
+      const outcome = await requestSessionToMain({
+        session: ctx.session,
+        sessionId: prepared.sessionId,
+        mainRoot,
+      });
+      if (!outcome.confirmed) {
+        const latest = await invokeWithLock(ctx, paths, sliceId, async () =>
+          ctx.state.readSlice(paths, sliceId, null),
+        );
+        if (!latest) return { kind: 'deleted' };
+        return {
+          kind: 'session_pending',
+          record: latest,
+          sessionId: prepared.sessionId,
+          reason: outcome.reason,
+        };
+      }
+
+      const finalized = await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = ctx.state.readSlice(paths, sliceId, null);
+        if (!current) return { kind: 'deleted' };
+        if (current.phase !== 'closing_return_session') return { kind: 'changed' };
+        await verifyClosingConsistency(ctx, { mainRoot, record: current });
+        const mode = closeModeForRecord(current);
+        if (mode === 'volumes') {
+          const updated = await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+            ...withCloseCheckpoint(record, {
+              sessionConfirmed: true,
+              step: 'remove_worktree',
+              cleanupComplete: true,
+            }),
+            phase: 'closing_remove_worktree',
+            pendingMove: null,
+            sessionId: null,
+          }));
+          return { kind: 'transitioned', record: updated };
+        }
+        const updated = await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+          ...withCloseCheckpoint(record, {
+            sessionConfirmed: true,
+            step: 'closed_pending_teardown',
+            cleanupComplete: true,
+          }),
+          phase: 'closed_pending_teardown',
+          pendingMove: null,
+          sessionId: null,
+        }));
+        return { kind: 'transitioned', record: updated };
+      });
+      if (finalized.kind === 'deleted') return { kind: 'deleted' };
+      continue;
+    }
+
+    if (snapshot.phase === 'closing_remove_worktree') {
+      const result = await invokeWithLock(ctx, paths, sliceId, async () =>
+        finalizeCloseRemovalLocked(ctx, { mainRoot, paths, sliceId }),
+      );
+      return { kind: 'deleted', result };
+    }
+
+    throw new SliceError(
+      `Slice "${sliceId}" is in phase "${snapshot.phase}"; expected a closing phase`,
+      {
+        code: 'SLICE_PHASE_UNSUPPORTED',
+        details: { sliceId, phase: snapshot.phase },
+      },
+    );
+  }
+  throw new SliceError(
+    `Slice "${sliceId}" closing did not reach a stable phase`,
+    {
+      code: 'SLICE_CLOSE_NOT_CONVERGED',
+      details: { sliceId },
+    },
+  );
+};
+
+export async function closeSlice(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('closeSlice options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'closeSlice',
+    );
+    await invokeWithLock(ctx, paths, sliceId, async () => {
+      const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+      if (current.phase === 'active') {
+        await prepareActiveCloseLocked(ctx, { mainRoot, paths, sliceId, record: current });
+        return current;
+      }
+      if (CLOSING_PHASES.has(current.phase) || current.phase === 'closed_pending_teardown') {
+        return current;
+      }
+      throw new SliceError(
+        `Slice "${sliceId}" is in phase "${current.phase}"; close handles active, closing, and closed_pending_teardown slices only`,
+        {
+          code: 'SLICE_PHASE_UNSUPPORTED',
+          details: { sliceId, phase: current.phase },
+        },
+      );
+    });
+    const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
+    if (outcome.kind === 'deleted') return { deleted: true };
+    return outcome.record;
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice close failed: ${detail}`, {
+      code: 'SLICE_CLOSE_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+export async function reconcileClosing(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('reconcileClosing options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'reconcileClosing',
+    );
+    await invokeWithLock(ctx, paths, sliceId, async () => {
+      const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+      if (current.phase === 'active') {
+        await reconcileActiveCompletedMergeLocked(ctx, { mainRoot, paths, sliceId });
+        return current;
+      }
+      if (CLOSING_PHASES.has(current.phase) || current.phase === 'closed_pending_teardown') {
+        return current;
+      }
+      throw new SliceError(
+        `Slice "${sliceId}" is in phase "${current.phase}"; reconcileClosing handles active post-merge and closing phases only`,
+        {
+          code: 'SLICE_PHASE_UNSUPPORTED',
+          details: { sliceId, phase: current.phase },
+        },
+      );
+    });
+    const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
+    if (outcome.kind === 'deleted') return { deleted: true };
+    return outcome.record;
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice closing reconciliation failed: ${detail}`, {
+      code: 'SLICE_RECOVERY_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+const reconcileActiveCompletedMergeLocked = async (ctx, { mainRoot, paths, sliceId }) => {
+  const current = ctx.state.readSlice(paths, sliceId, null);
+  if (!current) {
+    throw new SliceError(`Slice record "${sliceId}" does not exist`, {
+      code: 'SLICE_NOT_FOUND',
+      details: { sliceId },
+    });
+  }
+  if (current.phase !== 'active') return current;
+  assertBoundSessionAdapter(ctx, sliceId, current, 'reconcile closing');
+
+  let detected;
+  try {
+    detected = await Promise.resolve(
+      ctx.git.detectCompletedMerge({
+        mainRoot,
+        integrationBranch: current.integrationBranch,
+        integrationBaseSha: current.integrationBaseSha,
+        sliceBranch: current.branch,
+      }),
+    );
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    throw toSliceError(
+      err,
+      'GIT_COMMAND_FAILED',
+      `Failed to detect a completed merge for slice "${sliceId}"`,
+    );
+  }
+  if (!isPlainObject(detected)) {
+    throw new SliceError('Git merge detection returned an invalid result', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  if (detected.state === 'diverged') {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": main checkout diverged from integration_base_sha ${current.integrationBaseSha} or a completed merge of "${current.branch}"`,
+      {
+        code: 'MAIN_DIVERGED',
+        details: { sliceId },
+      },
+    );
+  }
+  if (detected.state !== 'merged') {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": no completed fast-forward merge of "${current.branch}" was detected`,
+      {
+        code: 'MERGE_NOT_COMPLETED',
+        details: { sliceId },
+      },
+    );
+  }
+  const mergedSha = detected.tip;
+  if (typeof mergedSha !== 'string' || mergedSha.trim().length === 0) {
+    throw new SliceError('Git merge detection returned an invalid commit id', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  let sliceTip;
+  try {
+    sliceTip = await Promise.resolve(ctx.git.getBranchTip(mainRoot, current.branch));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": slice branch "${current.branch}" is unavailable: ${detail}`,
+      {
+        code: 'SLICE_BRANCH_MISSING',
+        details: { sliceId, branch: current.branch },
+      },
+    );
+  }
+  if (sliceTip !== mergedSha) {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": main HEAD ${mergedSha} does not match slice branch tip ${String(sliceTip)}`,
+      {
+        code: 'MAIN_DIVERGED',
+        details: { sliceId, mergedSha, sliceTip },
+      },
+    );
+  }
+  if (sliceTip === current.sliceBaseSha) {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": branch "${current.branch}" has no commits beyond the docs commit ${current.sliceBaseSha}`,
+      {
+        code: 'SLICE_NO_COMMITS',
+        details: { sliceId },
+      },
+    );
+  }
+  const descends = await Promise.resolve(
+    ctx.git.isAncestor(mainRoot, current.sliceBaseSha, sliceTip),
+  );
+  if (descends !== true) {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": branch "${current.branch}" does not descend from docs commit ${current.sliceBaseSha}`,
+      {
+        code: 'SLICE_BRANCH_DIVERGED',
+        details: { sliceId },
+      },
+    );
+  }
+  const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+  let worktreeDirty;
+  try {
+    worktreeDirty = await Promise.resolve(ctx.git.getDirty(worktreePath));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": worktree "${worktreePath}" is unavailable: ${detail}`,
+      {
+        code: 'WORKTREE_UNAVAILABLE',
+        details: { sliceId, worktreePath },
+      },
+    );
+  }
+  if (!Array.isArray(worktreeDirty)) {
+    throw new SliceError('Git status returned an invalid result', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  if (worktreeDirty.length > 0) {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": worktree "${worktreePath}" is not clean (${formatDirtyList(worktreeDirty)})`,
+      {
+        code: 'WORKTREE_DIRTY',
+        details: { sliceId, worktreePath },
+      },
+    );
+  }
+  const mainDirty = await Promise.resolve(ctx.git.getDirty(mainRoot));
+  if (!Array.isArray(mainDirty)) {
+    throw new SliceError('Git status returned an invalid result', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  if (mainDirty.length > 0) {
+    throw new SliceError(
+      `Cannot reconcile closing for slice "${sliceId}": main working tree is not clean (${formatDirtyList(mainDirty)})`,
+      {
+        code: 'MAIN_WORKTREE_DIRTY',
+        details: { sliceId },
+      },
+    );
+  }
+
+  const mode = closeModeForRecord(current);
+  return await updateSliceUnderLock(ctx, paths, sliceId, (record) => {
+    if (record.phase !== 'active') {
+      throw new SliceError(
+        `Slice "${sliceId}" changed phase to "${record.phase}" during closing reconciliation`,
+        {
+          code: 'SLICE_STATE_CHANGED',
+          details: { sliceId, phase: record.phase },
+        },
+      );
+    }
+    const cleanup = cloneCleanup(record.cleanup);
+    cleanup.close = { mode, step: 'merged', detectedCompletedMerge: true };
+    return {
+      ...record,
+      phase: 'closing_merged',
+      pendingMove: null,
+      mergedSha,
+      cleanup,
+    };
+  });
+};
+
+const teardownStackLocked = async (
+  ctx,
+  { mainRoot, paths, sliceId, volumes, allowedPhases },
+) => {
+  let current = ctx.state.readSlice(paths, sliceId, null);
+  if (!current) {
+    throw new SliceError(`Slice record "${sliceId}" does not exist`, {
+      code: 'SLICE_NOT_FOUND',
+      details: { sliceId },
+    });
+  }
+  if (!allowedPhases.includes(current.phase)) {
+    throw new SliceError(
+      `Slice "${sliceId}" changed phase to "${current.phase}" during teardown`,
+      {
+        code: 'SLICE_STATE_CHANGED',
+        details: { sliceId, phase: current.phase },
+      },
+    );
+  }
+  const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+  let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+  const hasSandboxWork = current.sandboxEnabled === true || isPlainObject(sandboxRecord);
+  if (!hasSandboxWork) return current;
+
+  const update = async (patch) => {
+    current = await updateSliceUnderLock(ctx, paths, sliceId, (record) =>
+      withTeardownCheckpoint(record, patch),
+    );
+    return current;
+  };
+  const checkpoint = () =>
+    isPlainObject(current.cleanup?.teardown) ? current.cleanup.teardown : {};
+  const mode = volumes ? 'volumes' : 'containers';
+
+  if (mode === 'volumes') {
+    if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
+      await update({ mode, step: 'stop_sandbox', stopMode: 'volumes' });
+      let stopped;
+      try {
+        stopped = await Promise.resolve(
+          ctx.sandbox.stopSandbox({
+            sandboxRecord,
+            config: current.config,
+            worktreePath,
+            mode: 'volumes',
+            deps: ctx.sandboxDeps,
+          }),
+        );
+      } catch (err) {
+        throw toSliceError(
+          err,
+          'SANDBOX_STOP_FAILED',
+          `Failed to stop sandbox with volumes for slice "${sliceId}" during teardown`,
+        );
+      }
+      const destroyed = isPlainObject(stopped)
+        ? { ...stopped, stackStatus: 'destroyed' }
+        : { ...sandboxRecord, stackStatus: 'destroyed' };
+      ctx.state.writeSandbox(paths, sliceId, destroyed);
+      sandboxRecord = destroyed;
+      await update({ sandboxStopped: true });
+    }
+    if (checkpoint().portproxyCleared !== true) {
+      await update({ mode, step: 'portproxy' });
+      try {
+        await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+      } catch (err) {
+        throw toSliceError(
+          err,
+          'PORTROXY_SYNC_FAILED',
+          `Failed to clear portproxy rules for slice "${sliceId}" during teardown`,
+        );
+      }
+      await update({ portproxyCleared: true });
+    }
+    if (checkpoint().sandboxRecordDeleted !== true) {
+      await update({ mode, step: 'delete_sandbox' });
+      ctx.state.deleteSandbox(paths, sliceId);
+      await update({ sandboxRecordDeleted: true });
+    }
+    if (checkpoint().allocationReleased !== true) {
+      await update({ mode, step: 'release_allocation' });
+      try {
+        await Promise.resolve(
+          ctx.sandbox.releaseSandboxAllocation({
+            mainRoot,
+            sliceId,
+            stateHome: ctx.stateHome,
+          }),
+        );
+      } catch (err) {
+        throw toSliceError(
+          err,
+          'SANDBOX_RELEASE_FAILED',
+          `Failed to release sandbox allocation for slice "${sliceId}" during teardown`,
+        );
+      }
+      await update({ allocationReleased: true });
+    }
+    await update({ mode, cleanupComplete: true, step: 'complete' });
+    return current;
+  }
+
+  if (!isPlainObject(sandboxRecord)) {
+    throw new SliceError(
+      `Cannot tear down slice "${sliceId}" without volumes: sandbox record is missing`,
+      {
+        code: 'SANDBOX_RECORD_MISSING',
+        details: { sliceId },
+      },
+    );
+  }
+  if (sandboxRecord.stackStatus !== 'stopped') {
+    await update({ mode: 'containers', step: 'stop_sandbox' });
+    let stopped;
+    try {
+      stopped = await Promise.resolve(
+        ctx.sandbox.stopSandbox({
+          sandboxRecord,
+          config: current.config,
+          worktreePath,
+          mode: 'containers',
+          deps: ctx.sandboxDeps,
+        }),
+      );
+    } catch (err) {
+      throw toSliceError(
+        err,
+        'SANDBOX_STOP_FAILED',
+        `Failed to stop sandbox containers for slice "${sliceId}" during teardown`,
+      );
+    }
+    const stoppedRecord = isPlainObject(stopped)
+      ? { ...stopped, stackStatus: 'stopped' }
+      : { ...sandboxRecord, stackStatus: 'stopped' };
+    ctx.state.writeSandbox(paths, sliceId, stoppedRecord);
+    sandboxRecord = stoppedRecord;
+    await update({ sandboxStopped: true });
+  }
+  if (checkpoint().portproxyCleared !== true) {
+    await update({ mode: 'containers', step: 'portproxy' });
+    try {
+      await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+    } catch (err) {
+      throw toSliceError(
+        err,
+        'PORTROXY_SYNC_FAILED',
+        `Failed to clear portproxy rules for slice "${sliceId}" during teardown`,
+      );
+    }
+    await update({ portproxyCleared: true });
+  }
+  await update({
+    mode: 'containers',
+    stackRetained: true,
+    volumesRetained: true,
+    sandboxRecordRetained: true,
+    allocationRetained: true,
+    cleanupComplete: true,
+    step: 'complete',
+  });
+  return current;
+};
+
+export async function teardownSlice(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('teardownSlice options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (options.volumes !== undefined && typeof options.volumes !== 'boolean') {
+      throw new SliceError('teardownSlice option "volumes" must be a boolean', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const volumes = options.volumes === true;
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'teardownSlice',
+    );
+    const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+      getSliceRecordOrThrow(ctx, paths, sliceId),
+    );
+
+    if (snapshot.phase === 'closed_pending_teardown') {
+      if (volumes) {
+        await invokeWithLock(ctx, paths, sliceId, async () => {
+          const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+          if (current.phase !== 'closed_pending_teardown') {
+            throw new SliceError(
+              `Slice "${sliceId}" changed phase to "${current.phase}" during teardown`,
+              {
+                code: 'SLICE_STATE_CHANGED',
+                details: { sliceId, phase: current.phase },
+              },
+            );
+          }
+          await verifyClosingConsistency(ctx, { mainRoot, record: current });
+          return updateSliceUnderLock(ctx, paths, sliceId, (record) => {
+            const cleanup = cloneCleanup(record.cleanup);
+            cleanup.close = {
+              mode: 'volumes',
+              step: 'teardown_volumes',
+              teardown: true,
+              sessionConfirmed: true,
+            };
+            return {
+              ...record,
+              phase: 'closing_cleanup',
+              pendingMove: null,
+              sessionId: null,
+              cleanup,
+            };
+          });
+        });
+        const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
+        if (outcome.kind === 'deleted') return { deleted: true };
+        return outcome.record;
+      }
+      return await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (current.phase !== 'closed_pending_teardown') {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" during teardown`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        await verifyClosingConsistency(ctx, { mainRoot, record: current });
+        return await teardownStackLocked(ctx, {
+          mainRoot,
+          paths,
+          sliceId,
+          volumes: false,
+          allowedPhases: ['closed_pending_teardown'],
+        });
+      });
+    }
+
+    if (snapshot.phase === 'active' || snapshot.phase === 'aborted') {
+      return await invokeWithLock(ctx, paths, sliceId, async () =>
+        teardownStackLocked(ctx, {
+          mainRoot,
+          paths,
+          sliceId,
+          volumes,
+          allowedPhases: ['active', 'aborted'],
+        }),
+      );
+    }
+
+    if (
+      (snapshot.phase === 'closing_cleanup' || snapshot.phase === 'closing_remove_worktree') &&
+      snapshot.cleanup?.close?.teardown === true
+    ) {
+      const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
+      if (outcome.kind === 'deleted') return { deleted: true };
+      return outcome.record;
+    }
+
+    throw new SliceError(
+      `Slice "${sliceId}" is in phase "${snapshot.phase}"; teardown supports active, aborted, closed_pending_teardown, and resumable teardown phases only`,
+      {
+        code: 'SLICE_PHASE_UNSUPPORTED',
+        details: { sliceId, phase: snapshot.phase },
+      },
+    );
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice teardown failed: ${detail}`, {
+      code: 'SLICE_TEARDOWN_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+const createBoundarySession = (base, directory) => ({
+  async getDirectory(sessionId) {
+    if (base && typeof base.getDirectory === 'function') {
+      return await base.getDirectory(sessionId);
+    }
+    return directory;
+  },
+  async move(sessionId, targetDirectory) {
+    if (base && typeof base.move === 'function') {
+      return await base.move(sessionId, targetDirectory);
+    }
+    throw new Error('session.move capability is unavailable in the boundary handler');
+  },
+});
+
+export async function handleSessionBoundary(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('handleSessionBoundary options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (
+      typeof options.mainRoot !== 'string' ||
+      options.mainRoot.trim().length === 0 ||
+      options.mainRoot.includes('\0')
+    ) {
+      throw new SliceError('handleSessionBoundary requires a repository root path', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (
+      typeof options.sessionId !== 'string' ||
+      options.sessionId.trim().length === 0 ||
+      options.sessionId.includes('\0')
+    ) {
+      throw new SliceError('handleSessionBoundary requires a session id', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const ctx = buildContext(options);
+    const resolvedMainRaw = await Promise.resolve(
+      ctx.git.resolveMainRoot(path.resolve(options.mainRoot)),
+    );
+    if (typeof resolvedMainRaw !== 'string' || resolvedMainRaw.trim().length === 0) {
+      throw new SliceError('Git returned an invalid main worktree path', {
+        code: 'GIT_INVALID_OUTPUT',
+      });
+    }
+    const mainRoot = path.resolve(resolvedMainRaw);
+    const commonDir = await Promise.resolve(ctx.git.getGitCommonDir(mainRoot));
+    const paths = ctx.state.resolveStatePaths(mainRoot, { commonDir });
+    const directory = options.directory;
+    const sessionId = options.sessionId;
+    const flowCtx = { ...ctx, session: createBoundarySession(ctx.session, directory) };
+
+    const records = ctx.state.listSlices(paths);
+    const bound = records.filter(
+      (record) =>
+        isPlainObject(record) &&
+        (record.sessionId === sessionId ||
+          (isPlainObject(record.pendingMove) && record.pendingMove.sessionId === sessionId)),
+    );
+    if (bound.length === 0) return {};
+    if (bound.length > 1) {
+      return {
+        blocked: `Session "${sessionId}" is bound to multiple slices (${bound
+          .map((record) => record.sliceId)
+          .join(', ')}); resolve the slice bindings before continuing`,
+      };
+    }
+    const record = bound[0];
+    const sliceId = record.sliceId;
+    if (typeof sliceId !== 'string' || !SLICE_ID_PATTERN.test(sliceId)) {
+      throw new SliceError(`Invalid slice id "${String(sliceId)}" in state`, {
+        code: 'INVALID_SLICE_ID',
+        details: { sliceId },
+      });
+    }
+
+    if (record.phase === 'awaiting_session_move') {
+      const expectedWorktree = recordWorktreePath(record, mainRoot, sliceId);
+      if (sameDirectory(directory, expectedWorktree)) {
+        await invokeWithLock(flowCtx, paths, sliceId, async () => {
+          const current = flowCtx.state.readSlice(paths, sliceId, null);
+          if (!current || current.phase !== 'awaiting_session_move') return null;
+          return updateSliceUnderLock(flowCtx, paths, sliceId, (rec) => ({
+            ...rec,
+            phase: 'active',
+            pendingMove: null,
+          }));
+        });
+        return {};
+      }
+      try {
+        await rollbackStartTransaction(flowCtx, { mainRoot, paths, sliceId });
+        return {};
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          blocked: `Slice "${sliceId}" could not be confirmed in the worktree after start and automatic rollback did not finish: ${detail}`,
+        };
+      }
+    }
+
+    if (record.phase === 'closing_return_session') {
+      if (sameDirectory(directory, mainRoot)) {
+        try {
+          await invokeWithLock(flowCtx, paths, sliceId, async () => {
+            const current = flowCtx.state.readSlice(paths, sliceId, null);
+            if (!current) return { deleted: true };
+            if (current.phase !== 'closing_return_session') return { changed: true };
+            await verifyClosingConsistency(flowCtx, { mainRoot, record: current });
+            const returnId = resolveReturnSessionId(current);
+            if (!returnId) {
+              throw new SliceError(
+                `Slice "${sliceId}" is in phase closing_return_session without a bound session`,
+                {
+                  code: 'SLICE_STATE_INVALID',
+                  details: { sliceId },
+                },
+              );
+            }
+            if (isPlainObject(current.pendingMove)) {
+              const pending = current.pendingMove;
+              if (
+                pending.reason !== 'close' ||
+                !sameDirectory(pending.targetDirectory, mainRoot)
+              ) {
+                throw new SliceError(
+                  `Slice "${sliceId}" has an inconsistent pending close move`,
+                  {
+                    code: 'SLICE_STATE_INVALID',
+                    details: { sliceId, pendingMove: pending },
+                  },
+                );
+              }
+            }
+            const mode = closeModeForRecord(current);
+            if (mode === 'volumes') {
+              await updateSliceUnderLock(flowCtx, paths, sliceId, (rec) => ({
+                ...withCloseCheckpoint(rec, {
+                  sessionConfirmed: true,
+                  step: 'remove_worktree',
+                  cleanupComplete: true,
+                }),
+                phase: 'closing_remove_worktree',
+                pendingMove: null,
+                sessionId: null,
+              }));
+              return await finalizeCloseRemovalLocked(flowCtx, {
+                mainRoot,
+                paths,
+                sliceId,
+              });
+            }
+            await updateSliceUnderLock(flowCtx, paths, sliceId, (rec) => ({
+              ...withCloseCheckpoint(rec, {
+                sessionConfirmed: true,
+                step: 'closed_pending_teardown',
+                cleanupComplete: true,
+              }),
+              phase: 'closed_pending_teardown',
+              pendingMove: null,
+              sessionId: null,
+            }));
+            return { record: true };
+          });
+          return {};
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          return {
+            blocked: `Failed to finalize close for slice "${sliceId}" after session returned to main: ${detail}`,
+          };
+        }
+      }
+
+      let moveError = null;
+      try {
+        await invokeWithLock(flowCtx, paths, sliceId, async () => {
+          const current = flowCtx.state.readSlice(paths, sliceId, null);
+          if (!current || current.phase !== 'closing_return_session') return current;
+          const returnId = resolveReturnSessionId(current) ?? sessionId;
+          if (!returnId) return current;
+          const pending = current.pendingMove;
+          if (
+            !isPlainObject(pending) ||
+            pending.sessionId !== returnId ||
+            !sameDirectory(pending.targetDirectory, mainRoot) ||
+            pending.reason !== 'close'
+          ) {
+            return updateSliceUnderLock(flowCtx, paths, sliceId, (rec) => ({
+              ...withCloseCheckpoint(rec, { step: 'return_session' }),
+              pendingMove: {
+                sessionId: returnId,
+                targetDirectory: mainRoot,
+                reason: 'close',
+              },
+            }));
+          }
+          return current;
+        });
+        const current = await invokeWithLock(flowCtx, paths, sliceId, async () =>
+          flowCtx.state.readSlice(paths, sliceId, null),
+        );
+        if (!current) return {};
+        const returnId =
+          isPlainObject(current.pendingMove) && isBoundSessionId(current.pendingMove.sessionId)
+            ? current.pendingMove.sessionId
+            : sessionId;
+        try {
+          await flowCtx.session.move(returnId, mainRoot);
+        } catch (err) {
+          moveError = err instanceof Error ? err.message : String(err);
+        }
+      } catch (err) {
+        moveError = err instanceof Error ? err.message : String(err);
+      }
+      return {
+        blocked: `Session "${sessionId}" is at "${String(directory)}" instead of main checkout "${mainRoot}"; slice "${sliceId}" close cannot finalize until the session returns to main${moveError ? ` (move failed: ${moveError})` : ''}.`,
+      };
+    }
+
+    if (record.phase === 'closing_merged' || record.phase === 'closing_cleanup') {
+      try {
+        const outcome = await runClosingFlow(flowCtx, { mainRoot, paths, sliceId });
+        if (outcome.kind === 'session_pending') {
+          return {
+            blocked: `Slice "${sliceId}" close is waiting for session "${outcome.sessionId ?? sessionId}" to return to main checkout "${mainRoot}": ${outcome.reason ?? 'session move not confirmed'}`,
+          };
+        }
+        return {};
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          blocked: `Slice "${sliceId}" closing reconciliation failed: ${detail}`,
+        };
+      }
+    }
+
+    if (record.phase === 'active') {
+      const expectedWorktree = recordWorktreePath(record, mainRoot, sliceId);
+      if (isPlainObject(record.pendingMove)) {
+        return {};
+      }
+      if (record.sessionId === sessionId && !sameDirectory(directory, expectedWorktree)) {
+        return {
+          blocked: `Session "${sessionId}" is at "${String(directory)}" but active slice "${sliceId}" expects worktree "${expectedWorktree}". Run slice resume to return the session to the worktree or slice abort to stop the slice.`,
+        };
+      }
+      return {};
+    }
+
+    return {};
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Session boundary handling failed: ${detail}`, {
+      code: 'SLICE_BOUNDARY_FAILED',
+      details: { error: detail },
+    });
+  }
+}
