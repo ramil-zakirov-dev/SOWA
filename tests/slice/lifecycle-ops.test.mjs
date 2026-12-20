@@ -733,6 +733,115 @@ test('resumeSlice after containers abort reuses the same sandbox allocation and 
   assert.equal(fs.existsSync(worktreePath), true);
 });
 
+test('resumeSlice fails closed on managed compose .env before allocation or stack start for fresh and reused sandboxes', async (t) => {
+  for (const onFailed of ['volumes', 'containers']) {
+    const fixture = await setupActiveSlice(t, {
+      sandbox: true,
+      onFailed,
+      withSession: true,
+    });
+    const { repo, statePaths, worktreePath, session, deps } = fixture;
+    await abortSlice({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      sessionId: 'session-1',
+      session,
+      deps,
+    });
+    const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+    const sandboxCallsBefore = fixture.sandboxCalls.length;
+    const portproxyMutationsBefore = fixture.portproxy.calls.filter((call) =>
+      ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+    ).length;
+    fs.writeFileSync(
+      path.join(worktreePath, '.env'),
+      'SOWA_HOST_PORT_5432=1\nLOOPBACK_IP=127.0.0.99\n',
+    );
+
+    await assertSliceError(
+      resumeSlice({
+        mainRoot: repo,
+        sliceId: SLICE_ID,
+        sessionId: 'session-1',
+        session,
+        deps,
+      }),
+      /SOWA_HOST_PORT_5432|LOOPBACK_IP/,
+      'COMPOSE_DOTENV_MANAGED_KEY',
+    );
+
+    assert.equal(fixture.sandboxCalls.length, sandboxCallsBefore);
+    assert.equal(
+      fixture.portproxy.calls.filter((call) =>
+        ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+      ).length,
+      portproxyMutationsBefore,
+    );
+    assert.deepEqual(readSandbox(statePaths, SLICE_ID), sandboxBefore);
+    assert.equal(readSlice(statePaths, SLICE_ID).phase, 'aborted');
+    assert.equal(session.state.directory, path.resolve(repo));
+    fs.unlinkSync(path.join(worktreePath, '.env'));
+  }
+});
+
+test('resumeSlice validates helper readiness and env templates before allocation or stack start', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onFailed: 'volumes',
+    withSession: true,
+  });
+  const { repo, statePaths, worktreePath, session, deps, config } = fixture;
+  await abortSlice({
+    mainRoot: repo,
+    sliceId: SLICE_ID,
+    sessionId: 'session-1',
+    session,
+    deps,
+  });
+  const callsBefore = fixture.sandboxCalls.length;
+
+  const missingHelperDeps = {
+    ...deps,
+    portproxy: {
+      ...fixture.portproxy,
+      isHelperInstalled: () => ({
+        installed: false,
+        versionMatches: false,
+        reason: 'helper missing',
+      }),
+    },
+  };
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      sessionId: 'session-1',
+      session,
+      deps: missingHelperDeps,
+    }),
+    /Portproxy helper/i,
+    'PORTROXY_HELPER_MISSING',
+  );
+  assert.equal(fixture.sandboxCalls.length, callsBefore);
+
+  const missingEnvDeps = { ...deps, env: {} };
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      sessionId: 'session-1',
+      session,
+      deps: missingEnvDeps,
+    }),
+    /PG_PASS/,
+  );
+  assert.equal(fixture.sandboxCalls.length, callsBefore);
+  assert.equal(readSandbox(statePaths, SLICE_ID), null);
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, 'aborted');
+  assert.equal(fs.existsSync(worktreePath), true);
+  assert.ok(config.sandbox.env.PG_URL.includes('${PG_PASS}'));
+});
+
 test('resumeSlice binds a different session only after directory confirmation and leaves pendingMove on mismatch', async (t) => {
   const fixture = await setupActiveSlice(t, {
     sandbox: true,

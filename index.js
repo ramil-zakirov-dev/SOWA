@@ -329,6 +329,13 @@ const SESSION_MOVE_UNAVAILABLE =
  */
 export function createSessionController(ctx) {
   return {
+    get capabilities() {
+      const sessionApi = ctx?.session;
+      return {
+        getDirectory: Boolean(sessionApi && typeof sessionApi.get === 'function'),
+        move: Boolean(sessionApi && typeof sessionApi.move === 'function'),
+      };
+    },
     async getDirectory(sessionId) {
       if (!isNonEmptyString(sessionId)) {
         throw new Error('Session directory lookup requires a non-empty session id');
@@ -585,6 +592,7 @@ const createStartToolDefinition = ({ ctx, deps }) => ({
       const mainRoot = await resolveToolMainRoot(context, deps);
       const request = {
         mainRoot,
+        inputRoot: resolveToolProjectRoot(context, deps),
         specPath: path.resolve(mainRoot, spec),
         planPath: path.resolve(mainRoot, plan),
         sessionId,

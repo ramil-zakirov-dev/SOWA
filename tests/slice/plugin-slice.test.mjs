@@ -339,12 +339,56 @@ test('createSessionController unwraps wrapped and direct session results and mov
 
 test('createSessionController fails closed when session methods are missing', async () => {
   const controller = createSessionController({ session: {} });
+  assert.deepEqual(controller.capabilities, { getDirectory: false, move: false });
   await assert.rejects(controller.getDirectory('sess-1'), /session\.get.*unavailable/i);
   await assert.rejects(controller.move('sess-1', '/target'), /session\.move.*unavailable/i);
 
   const noSession = createSessionController({});
+  assert.deepEqual(noSession.capabilities, { getDirectory: false, move: false });
   await assert.rejects(noSession.getDirectory('sess-1'), /session\.get.*unavailable/i);
   await assert.rejects(noSession.move('sess-1', '/target'), /session\.move.*unavailable/i);
+
+  const capable = createSessionController({
+    session: { get: async () => ({ data: { id: 'sess-1', directory: '/repo' } }), move: async () => {} },
+  });
+  assert.deepEqual(capable.capabilities, { getDirectory: true, move: true });
+});
+
+test('startSlice rejects session wrappers without host move/get capabilities before any mutation', async (t) => {
+  const repo = setupRepo(t);
+  const specRel = 'docs/spec.md';
+  const planRel = 'docs/plan.md';
+  writeFile(repo, specRel, '# Spec\n');
+  writeFile(repo, planRel, '# Plan\n');
+  const stateHome = makeTempDir(t, 'sowa-plugin-cap-home-');
+  const controller = createSessionController({ session: {} });
+
+  await assert.rejects(
+    startSlice({
+      mainRoot: repo,
+      specPath: specRel,
+      planPath: planRel,
+      sliceId: SLICE_ID,
+      sessionId: 'session-1',
+      session: controller,
+      env: {},
+      stateHome,
+    }),
+    (err) => {
+      assert.ok(err instanceof SliceError);
+      assert.equal(err.code, 'SESSION_CAPABILITY_MISSING');
+      assert.match(err.message, /capabilit/i);
+      return true;
+    },
+  );
+
+  const commonDir = getGitCommonDir(repo);
+  const paths = resolveStatePaths(repo, { commonDir });
+  assert.equal(fs.existsSync(path.join(repo, '.worktrees', SLICE_ID)), false);
+  assert.equal(readSlice(paths, SLICE_ID, null), null);
+  assert.equal(fs.existsSync(path.join(repo, ...specRel.split('/'))), true);
+  assert.equal(fs.existsSync(path.join(repo, ...planRel.split('/'))), true);
+  assert.equal(branchExists(repo, `feat/${SLICE_ID}`), false);
 });
 
 test('registerSliceTools warns and returns empty when tool.transform is unavailable', async () => {

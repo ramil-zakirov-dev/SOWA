@@ -659,8 +659,15 @@ const removeEmptySliceStateDir = (paths, sliceId) => {
   }
 };
 
+const sessionSupports = (session, capability) => {
+  if (!session || typeof session !== 'object') return false;
+  const caps = session.capabilities;
+  if (isPlainObject(caps) && caps[capability] === false) return false;
+  return typeof session[capability] === 'function';
+};
+
 const getSessionDirectoryResult = async (session, sessionId) => {
-  if (!session || typeof session.getDirectory !== 'function') {
+  if (!sessionSupports(session, 'getDirectory')) {
     return { ok: false, reason: 'session adapter with getDirectory is unavailable' };
   }
   try {
@@ -673,7 +680,7 @@ const getSessionDirectoryResult = async (session, sessionId) => {
 };
 
 const sessionMove = async (session, sessionId, directory, context) => {
-  if (!session || typeof session.move !== 'function') {
+  if (!sessionSupports(session, 'move')) {
     throw new SliceError(`${context}: session adapter with move is unavailable`, {
       code: 'SESSION_CAPABILITY_MISSING',
       details: { sessionId },
@@ -717,7 +724,7 @@ const ensureSessionAtMain = async ({ session, sessionId, mainRoot }) => {
   if (initial.ok && sameDirectory(initial.directory, mainRoot)) {
     return { ok: true };
   }
-  if (!session || typeof session.move !== 'function') {
+  if (!sessionSupports(session, 'move')) {
     return {
       ok: false,
       code: 'SESSION_ADAPTER_REQUIRED',
@@ -989,7 +996,7 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
   return cleanup ?? { deleted: true };
 };
 
-const validateSandboxPreflight = async (ctx, { mainRoot, config }) => {
+const validateSandboxRuntimePreflight = async (ctx, config) => {
   const sandbox = config.sandbox;
   if (!isPlainObject(sandbox)) {
     throw new SliceError('Sandbox configuration is invalid', { code: 'CONFIG_INVALID' });
@@ -1035,6 +1042,11 @@ const validateSandboxPreflight = async (ctx, { mainRoot, config }) => {
       env: ctx.env,
     }),
   );
+};
+
+const validateSandboxPreflight = async (ctx, { mainRoot, config }) => {
+  const sandbox = config.sandbox;
+  await validateSandboxRuntimePreflight(ctx, config);
 
   const compose = await Promise.resolve(
     ctx.compose.validateCompose({
@@ -1077,6 +1089,85 @@ const validateSandboxPreflight = async (ctx, { mainRoot, config }) => {
   return {
     logicalPorts: compose.logicalPorts,
     composeRel,
+    composeAbs: compose.composeAbs,
+    baseDir: compose.baseDir,
+  };
+};
+
+const validateResumeSandboxPreflight = async (
+  ctx,
+  { worktreePath, config, sandboxRecord },
+) => {
+  const sandbox = config.sandbox;
+  if (!isPlainObject(sandbox)) {
+    throw new SliceError('Sandbox configuration is invalid', { code: 'CONFIG_INVALID' });
+  }
+  await validateSandboxRuntimePreflight(ctx, config);
+
+  const composeFile =
+    isPlainObject(sandboxRecord) &&
+    typeof sandboxRecord.composeFile === 'string' &&
+    sandboxRecord.composeFile.trim().length > 0
+      ? sandboxRecord.composeFile
+      : sandbox.composeFile;
+  if (typeof composeFile !== 'string' || composeFile.trim().length === 0) {
+    throw new SliceError('Sandbox compose file path is invalid', { code: 'CONFIG_INVALID' });
+  }
+
+  const compose = await Promise.resolve(
+    ctx.compose.validateCompose({ root: worktreePath, composeFile }),
+  );
+  if (
+    !isPlainObject(compose) ||
+    !Array.isArray(compose.logicalPorts) ||
+    typeof compose.composeAbs !== 'string' ||
+    typeof compose.baseDir !== 'string'
+  ) {
+    throw new SliceError('Compose validation returned an invalid result', {
+      code: 'COMPOSE_INVALID_RESULT',
+    });
+  }
+  const composeRelRaw = path.relative(worktreePath, path.resolve(compose.composeAbs));
+  if (
+    !composeRelRaw ||
+    composeRelRaw === '..' ||
+    composeRelRaw.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(composeRelRaw)
+  ) {
+    throw new SliceError(
+      `Compose file "${String(composeFile)}" must resolve inside the slice worktree root`,
+      { code: 'COMPOSE_PATH_INVALID' },
+    );
+  }
+  await Promise.resolve(ctx.compose.scanManagedDotEnv(compose.baseDir));
+
+  if (isPlainObject(sandboxRecord)) {
+    if (!isPlainObject(sandboxRecord.portMap)) {
+      throw new SliceError('Sandbox record is missing its port allocation map', {
+        code: 'SANDBOX_INVALID_RECORD',
+      });
+    }
+    const recordedPorts = Object.keys(sandboxRecord.portMap)
+      .map((key) => Number(key))
+      .filter((port) => Number.isInteger(port) && port >= 1 && port <= 65535)
+      .sort((left, right) => left - right);
+    const composePorts = [...compose.logicalPorts].sort((left, right) => left - right);
+    if (
+      recordedPorts.length !== composePorts.length ||
+      recordedPorts.some((port, index) => port !== composePorts[index])
+    ) {
+      throw new SliceError(
+        `Compose logical ports (${composePorts.join(', ') || 'none'}) do not match the recorded sandbox allocation (${recordedPorts.join(', ') || 'none'}); discard or recreate the slice sandbox instead of resuming`,
+        {
+          code: 'COMPOSE_PORTS_MISMATCH',
+          details: { recordedPorts, composePorts },
+        },
+      );
+    }
+  }
+
+  return {
+    logicalPorts: compose.logicalPorts,
     composeAbs: compose.composeAbs,
     baseDir: compose.baseDir,
   };
@@ -1239,9 +1330,25 @@ const preflightStart = async (ctx, options) => {
       code: 'LIFECYCLE_INVALID_ARGS',
     });
   }
-  const inputRoot = path.resolve(options.mainRoot);
+  if (
+    options.inputRoot !== undefined &&
+    options.inputRoot !== null &&
+    (typeof options.inputRoot !== 'string' ||
+      options.inputRoot.trim().length === 0 ||
+      options.inputRoot.includes('\0'))
+  ) {
+    throw new SliceError('startSlice inputRoot must be a non-empty path', {
+      code: 'LIFECYCLE_INVALID_ARGS',
+    });
+  }
+  const configRoot = path.resolve(options.mainRoot);
+  const inputRoot = path.resolve(
+    options.inputRoot !== undefined && options.inputRoot !== null
+      ? options.inputRoot
+      : options.mainRoot,
+  );
 
-  const loaded = await Promise.resolve(ctx.config.loadConfig(inputRoot, { env: ctx.env }));
+  const loaded = await Promise.resolve(ctx.config.loadConfig(configRoot, { env: ctx.env }));
   if (
     !isPlainObject(loaded) ||
     !isPlainObject(loaded.worktree) ||
@@ -1268,8 +1375,8 @@ const preflightStart = async (ctx, options) => {
     if (
       !ctx.session ||
       typeof ctx.session !== 'object' ||
-      typeof ctx.session.move !== 'function' ||
-      typeof ctx.session.getDirectory !== 'function'
+      !sessionSupports(ctx.session, 'move') ||
+      !sessionSupports(ctx.session, 'getDirectory')
     ) {
       throw new SliceError(
         'Plugin slice start requires a session adapter with move and getDirectory capabilities before any mutation',
@@ -1285,7 +1392,7 @@ const preflightStart = async (ctx, options) => {
     });
   }
   const mainRoot = path.resolve(resolvedMainRaw);
-  if (!sameLocation(inputRoot, mainRoot)) {
+  if (!sameLocation(inputRoot, mainRoot) || !sameLocation(configRoot, mainRoot)) {
     throw new SliceError(
       `Slice start must run from the main worktree "${mainRoot}", not from a linked worktree or subdirectory ("${inputRoot}")`,
       { code: 'NOT_MAIN_WORKTREE', details: { inputRoot, mainRoot } },
@@ -1774,7 +1881,7 @@ export async function recoverStartPhases(options = {}) {
     if (record.phase === 'awaiting_session_move') {
       const bound = isBoundSessionId(record.sessionId);
       if (bound) {
-        if (!ctx.session || typeof ctx.session.getDirectory !== 'function') {
+        if (!sessionSupports(ctx.session, 'getDirectory')) {
           throw new SliceError(
             `Slice "${sliceId}" is awaiting a session move for session "${record.sessionId}"; a session adapter is required to confirm or roll back the start`,
             {
@@ -1886,8 +1993,8 @@ const hasBoundSessionAdapter = (ctx) =>
   Boolean(
     ctx.session &&
       typeof ctx.session === 'object' &&
-      typeof ctx.session.getDirectory === 'function' &&
-      typeof ctx.session.move === 'function',
+      sessionSupports(ctx.session, 'getDirectory') &&
+      sessionSupports(ctx.session, 'move'),
   );
 
 const assertBoundSessionAdapter = (ctx, sliceId, record, actionLabel) => {
@@ -2618,7 +2725,7 @@ const requestSessionToMain = async ({ session, sessionId, mainRoot }) => {
   if (before.ok && sameDirectory(before.directory, mainRoot)) {
     return { confirmed: true, already: true, reason: null };
   }
-  if (!session || typeof session.move !== 'function') {
+  if (!sessionSupports(session, 'move')) {
     return {
       confirmed: false,
       already: false,
@@ -3825,8 +3932,13 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
     return { record: current, worktreePath };
   }
 
-  const sandbox = current.config?.sandbox;
-  let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+  const initialSandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+  const resumeCompose = await validateResumeSandboxPreflight(ctx, {
+    worktreePath,
+    config: current.config,
+    sandboxRecord: initialSandboxRecord,
+  });
+  let sandboxRecord = initialSandboxRecord;
   if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus === 'destroyed') {
     try {
       await Promise.resolve(
@@ -3925,28 +4037,6 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
       await startAndWait(sandboxRecord);
     }
   } else {
-    let composeResult;
-    try {
-      composeResult = await Promise.resolve(
-        ctx.compose.validateCompose({
-          root: worktreePath,
-          composeFile:
-            sandbox?.composeFile ?? sandbox?.compose_file ?? 'docker-compose.yml',
-        }),
-      );
-    } catch (err) {
-      if (err instanceof SliceError) throw err;
-      throw toSliceError(
-        err,
-        'COMPOSE_INVALID',
-        `Compose validation failed for slice "${sliceId}" during resume`,
-      );
-    }
-    if (!isPlainObject(composeResult) || !Array.isArray(composeResult.logicalPorts)) {
-      throw new SliceError('Compose validation returned an invalid result', {
-        code: 'COMPOSE_INVALID_RESULT',
-      });
-    }
     let allocated;
     try {
       allocated = await Promise.resolve(
@@ -3955,7 +4045,7 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
           sliceId,
           branch: current.branch,
           config: current.config,
-          logicalPorts: composeResult.logicalPorts,
+          logicalPorts: resumeCompose.logicalPorts,
           stateHome: ctx.stateHome,
           deps: ctx.sandboxDeps,
         }),
@@ -4619,7 +4709,7 @@ export async function recoverSlice(options = {}) {
     if (snapshot.phase === 'awaiting_session_move') {
       const bound = isBoundSessionId(snapshot.sessionId);
       if (bound) {
-        if (!ctx.session || typeof ctx.session.getDirectory !== 'function') {
+        if (!sessionSupports(ctx.session, 'getDirectory')) {
           throw new SliceError(
             `Slice "${sliceId}" is awaiting a session move for session "${snapshot.sessionId}"; a session adapter with getDirectory is required to confirm or roll back recovery`,
             {
@@ -4845,11 +4935,12 @@ export function listStatus(options = {}) {
 }
 
 const createPinnedDirectorySession = (base, directory) => ({
+  capabilities: { getDirectory: true, move: sessionSupports(base, 'move') },
   async getDirectory() {
     return directory;
   },
   async move(sessionId, targetDirectory) {
-    if (base && typeof base.move === 'function') {
+    if (sessionSupports(base, 'move')) {
       return await base.move(sessionId, targetDirectory);
     }
     throw new Error('session.move capability is unavailable in the boundary handler');
@@ -4857,14 +4948,15 @@ const createPinnedDirectorySession = (base, directory) => ({
 });
 
 const createBoundarySession = (base, directory) => ({
+  capabilities: { getDirectory: true, move: sessionSupports(base, 'move') },
   async getDirectory(sessionId) {
-    if (base && typeof base.getDirectory === 'function') {
+    if (sessionSupports(base, 'getDirectory')) {
       return await base.getDirectory(sessionId);
     }
     return directory;
   },
   async move(sessionId, targetDirectory) {
-    if (base && typeof base.move === 'function') {
+    if (sessionSupports(base, 'move')) {
       return await base.move(sessionId, targetDirectory);
     }
     throw new Error('session.move capability is unavailable in the boundary handler');
@@ -5010,7 +5102,7 @@ export async function handleSessionBoundary(options = {}) {
       const boundId = resolveReturnSessionId(record) ?? sessionId;
       let moveError = null;
       try {
-        if (boundId && ctx.session && typeof ctx.session.move === 'function') {
+        if (boundId && sessionSupports(ctx.session, 'move')) {
           await Promise.resolve(ctx.session.move(boundId, mainRoot));
         } else {
           moveError = 'session.move is unavailable';
@@ -5039,7 +5131,7 @@ export async function handleSessionBoundary(options = {}) {
       const boundId = resolveReturnSessionId(record) ?? sessionId;
       let moveError = null;
       try {
-        if (boundId && ctx.session && typeof ctx.session.move === 'function') {
+        if (boundId && sessionSupports(ctx.session, 'move')) {
           await Promise.resolve(ctx.session.move(boundId, mainRoot));
         } else {
           moveError = 'session.move is unavailable';
@@ -5057,7 +5149,7 @@ export async function handleSessionBoundary(options = {}) {
       const boundId = resolveReturnSessionId(record) ?? sessionId;
       let moveError = null;
       try {
-        if (boundId && ctx.session && typeof ctx.session.move === 'function') {
+        if (boundId && sessionSupports(ctx.session, 'move')) {
           await Promise.resolve(ctx.session.move(boundId, mainRoot));
         } else {
           moveError = 'session.move is unavailable';

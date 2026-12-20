@@ -534,6 +534,7 @@ const runSliceAction = async (action, rest, context) => {
     const record = await Promise.resolve(
       startSliceFn({
         mainRoot,
+        inputRoot: path.resolve(context.cwd),
         specPath: values.specPath,
         planPath: values.planPath,
         sliceId: values.sliceId,

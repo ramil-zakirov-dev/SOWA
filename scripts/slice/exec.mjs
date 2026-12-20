@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { renderEnv } from './config.mjs';
+import { canonicalSliceId, renderEnv } from './config.mjs';
 import { SliceError } from './errors.mjs';
 import { listSlices, readSandbox, resolveStatePaths } from './state.mjs';
 
@@ -45,11 +45,12 @@ export function resolveExecSlice({ mainRoot, commonDir, sliceId, cwd } = {}) {
         details: { sliceId },
       });
     }
-    slice = slices.find((record) => record.sliceId === sliceId) ?? null;
+    const canonicalId = canonicalSliceId(sliceId);
+    slice = slices.find((record) => record.sliceId === canonicalId) ?? null;
     if (slice === null) {
-      throw new SliceError(`Slice "${sliceId}" does not exist`, {
+      throw new SliceError(`Slice "${canonicalId}" does not exist`, {
         code: 'SLICE_NOT_FOUND',
-        details: { sliceId },
+        details: { sliceId: canonicalId },
       });
     }
   } else {

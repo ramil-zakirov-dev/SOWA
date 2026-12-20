@@ -346,6 +346,7 @@ test('slice start dispatches to startSlice without a session and prints worktree
   const options = harness.calls.lifecycle.startSlice;
   assert.deepEqual(options, {
     mainRoot: harness.root,
+    inputRoot: path.resolve(harness.options.cwd),
     specPath: 'docs/spec.md',
     planPath: 'docs/plan.md',
     sliceId: 'Alpha',
@@ -652,6 +653,66 @@ test('slice status outputs JSON and human summary from real state fixtures', asy
   const childRows = JSON.parse(child.stdout);
   assert.equal(childRows.length, 2);
   assert.equal(childRows[0].sliceId, 'alpha');
+});
+
+test('CLI slice start refuses to run from a linked worktree without creating slice state', (t) => {
+  const repo = initRepo(t);
+  fs.mkdirSync(path.join(repo, '.sowa'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repo, '.sowa', 'config.json'),
+    `${JSON.stringify({
+      worktree: { enabled: true, copy: [] },
+      sandbox: {
+        enabled: false,
+        runtime: 'wsl-podman',
+        wsl_distro: null,
+        compose_file: 'docker-compose.yml',
+        health_service: null,
+        health_timeout: 5,
+        env: {},
+        teardown: { on_verified_closed: 'volumes', on_failed: 'containers' },
+      },
+    })}\n`,
+  );
+  runGit(repo, ['add', '.sowa/config.json']);
+  runGit(repo, ['commit', '-m', 'enable isolation']);
+  const linked = path.join(path.dirname(repo), `${path.basename(repo)}-linked`);
+  t.after(() => {
+    spawnSync('git', ['worktree', 'remove', '--force', linked], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    fs.rmSync(linked, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  runGit(repo, ['worktree', 'add', '-b', 'linked-work', linked]);
+  fs.mkdirSync(path.join(linked, 'docs'), { recursive: true });
+  fs.writeFileSync(path.join(linked, 'docs', 'spec.md'), '# Spec\n');
+  fs.writeFileSync(path.join(linked, 'docs', 'plan.md'), '# Plan\n');
+  const { env } = isolatedEnv(t);
+
+  const child = spawnSync(
+    process.execPath,
+    [
+      CLI_PATH,
+      'slice',
+      'start',
+      '--spec',
+      'docs/spec.md',
+      '--plan',
+      'docs/plan.md',
+      '--slice',
+      'alpha',
+    ],
+    { cwd: linked, env, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+  );
+  assert.equal(child.error, undefined);
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /main worktree/i);
+  assert.equal(fs.existsSync(path.join(repo, '.worktrees', 'alpha')), false);
+  const commonDir = getGitCommonDir(repo);
+  const paths = resolveStatePaths(repo, { commonDir });
+  assert.equal(fs.existsSync(paths.sliceFile('alpha')), false);
 });
 
 test('portproxy install and uninstall spawn elevated PowerShell with checkout scripts', async () => {

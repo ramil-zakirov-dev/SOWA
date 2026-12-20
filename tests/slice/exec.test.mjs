@@ -96,6 +96,15 @@ test('resolveExecSlice resolves an explicit slice id and its sandbox record', (t
   assert.equal(resolved.sandbox.sliceId, 'alpha');
   assert.equal(resolved.sandbox.ip, '127.0.0.7');
 
+  const canonical = resolveExecSlice({
+    mainRoot,
+    commonDir,
+    sliceId: 'Alpha',
+    cwd: mainRoot,
+  });
+  assert.equal(canonical.slice.sliceId, 'alpha');
+  assert.deepEqual(canonical.slice, alpha);
+
   assertSliceError(
     () => resolveExecSlice({ mainRoot, commonDir, sliceId: 'missing' }),
     /missing/,
