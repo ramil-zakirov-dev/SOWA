@@ -892,8 +892,6 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
             : { ...sandboxRecord, stackStatus: 'destroyed' };
           ctx.state.writeSandbox(paths, sliceId, destroyed);
         }
-        persistRollbackProgress(ctx, paths, sliceId, { step: 'delete_sandbox' });
-        ctx.state.deleteSandbox(paths, sliceId);
       }
 
       if (current.sandboxEnabled === true || hadSandboxRecord) {
@@ -905,6 +903,7 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
             stateHome: ctx.stateHome,
           }),
         );
+        persistRollbackProgress(ctx, paths, sliceId, { step: 'delete_sandbox' });
         ctx.state.deleteSandbox(paths, sliceId);
 
         persistRollbackProgress(ctx, paths, sliceId, { step: 'clear_portproxy' });
@@ -2465,11 +2464,6 @@ const advanceCleanupLocked = async (ctx, { mainRoot, paths, sliceId }) => {
         }
         await update({ portproxyCleared: true });
       }
-      if (checkpoint().sandboxRecordDeleted !== true) {
-        await update({ step: 'delete_sandbox' });
-        ctx.state.deleteSandbox(paths, sliceId);
-        await update({ sandboxRecordDeleted: true });
-      }
       if (checkpoint().allocationReleased !== true) {
         await update({ step: 'release_allocation' });
         try {
@@ -2488,6 +2482,11 @@ const advanceCleanupLocked = async (ctx, { mainRoot, paths, sliceId }) => {
           );
         }
         await update({ allocationReleased: true });
+      }
+      if (checkpoint().sandboxRecordDeleted !== true) {
+        await update({ step: 'delete_sandbox' });
+        ctx.state.deleteSandbox(paths, sliceId);
+        await update({ sandboxRecordDeleted: true });
       }
     } else if (mode === 'containers') {
       if (!isPlainObject(sandboxRecord)) {
@@ -3224,11 +3223,6 @@ const teardownStackLocked = async (
       }
       await update({ portproxyCleared: true });
     }
-    if (checkpoint().sandboxRecordDeleted !== true) {
-      await update({ mode, step: 'delete_sandbox' });
-      ctx.state.deleteSandbox(paths, sliceId);
-      await update({ sandboxRecordDeleted: true });
-    }
     if (checkpoint().allocationReleased !== true) {
       await update({ mode, step: 'release_allocation' });
       try {
@@ -3248,18 +3242,17 @@ const teardownStackLocked = async (
       }
       await update({ allocationReleased: true });
     }
+    if (checkpoint().sandboxRecordDeleted !== true) {
+      await update({ mode, step: 'delete_sandbox' });
+      ctx.state.deleteSandbox(paths, sliceId);
+      await update({ sandboxRecordDeleted: true });
+    }
     await update({ mode, cleanupComplete: true, step: 'complete' });
     return current;
   }
 
   if (!isPlainObject(sandboxRecord)) {
-    throw new SliceError(
-      `Cannot tear down slice "${sliceId}" without volumes: sandbox record is missing`,
-      {
-        code: 'SANDBOX_RECORD_MISSING',
-        details: { sliceId },
-      },
-    );
+    return current;
   }
   if (sandboxRecord.stackStatus !== 'stopped') {
     await update({ mode: 'containers', step: 'stop_sandbox' });
@@ -3667,11 +3660,6 @@ const runAbortFlow = async (ctx, { mainRoot, paths, sliceId }) => {
           }
           await update({ portproxyCleared: true });
         }
-        if (checkpoint().sandboxRecordDeleted !== true) {
-          await update({ mode, step: 'delete_sandbox' });
-          ctx.state.deleteSandbox(paths, sliceId);
-          await update({ sandboxRecordDeleted: true });
-        }
         if (checkpoint().allocationReleased !== true) {
           await update({ mode, step: 'release_allocation' });
           try {
@@ -3690,6 +3678,11 @@ const runAbortFlow = async (ctx, { mainRoot, paths, sliceId }) => {
             );
           }
           await update({ allocationReleased: true });
+        }
+        if (checkpoint().sandboxRecordDeleted !== true) {
+          await update({ mode, step: 'delete_sandbox' });
+          ctx.state.deleteSandbox(paths, sliceId);
+          await update({ sandboxRecordDeleted: true });
         }
       } else if (mode === 'containers') {
         if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'stopped') {
@@ -3835,7 +3828,6 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
   const sandbox = current.config?.sandbox;
   let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
   if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus === 'destroyed') {
-    ctx.state.deleteSandbox(paths, sliceId);
     try {
       await Promise.resolve(
         ctx.sandbox.releaseSandboxAllocation({
@@ -3851,6 +3843,7 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
         `Failed to release destroyed sandbox allocation for slice "${sliceId}" during resume`,
       );
     }
+    ctx.state.deleteSandbox(paths, sliceId);
     sandboxRecord = null;
   }
 
@@ -4425,11 +4418,6 @@ const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
         }
         await update({ portproxyCleared: true });
       }
-      if (checkpoint().sandboxRecordDeleted !== true) {
-        await update({ step: 'delete_sandbox' });
-        ctx.state.deleteSandbox(paths, sliceId);
-        await update({ sandboxRecordDeleted: true });
-      }
       if (checkpoint().allocationReleased !== true) {
         await update({ step: 'release_allocation' });
         try {
@@ -4448,6 +4436,11 @@ const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
           );
         }
         await update({ allocationReleased: true });
+      }
+      if (checkpoint().sandboxRecordDeleted !== true) {
+        await update({ step: 'delete_sandbox' });
+        ctx.state.deleteSandbox(paths, sliceId);
+        await update({ sandboxRecordDeleted: true });
       }
     }
 

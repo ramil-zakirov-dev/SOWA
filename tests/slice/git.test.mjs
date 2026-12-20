@@ -157,6 +157,20 @@ test('isTrackedAtHead checks HEAD only and handles staged and untracked files', 
   assert.equal(isTrackedAtHead(repo, 'staged.txt'), true);
 });
 
+test('isTrackedAtHead and isIgnored treat bracket and wildcard paths literally', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'docs/[draft].md', 'a\n');
+  writeFile(repo, 'docs/normal.md', 'b\n');
+  writeFile(repo, '.gitignore', 'docs/*.txt\n');
+  commitAll(repo, 'init');
+
+  assert.equal(isTrackedAtHead(repo, 'docs/[draft].md'), true);
+  assert.equal(isTrackedAtHead(repo, 'docs/*.md'), false);
+  assert.equal(isTrackedAtHead(repo, 'docs/[other].md'), false);
+  assert.equal(isIgnored(repo, 'docs/[x].txt'), true);
+  assert.equal(isIgnored(repo, 'docs/a.txt'), true);
+});
+
 test('resolveMainRoot and getGitCommonDir resolve from subdirectories and linked worktrees', (t) => {
   const repo = initRepo(t);
   writeFile(repo, '.gitignore', '.worktrees/\n');
@@ -286,6 +300,8 @@ test('transferDocs copies bytes to backup and worktree, removes main copies, and
   deleteDocsBackup(strayBackup);
   deleteDocsBackup(strayBackup);
   assert.equal(fs.existsSync(strayBackup), false);
+  assert.throws(() => deleteDocsBackup('.'), SliceError);
+  assert.throws(() => deleteDocsBackup('relative/backup'), SliceError);
 });
 
 test('transferDocs and restoreDocs reject path escape, tracked-at-HEAD, and missing docs without mutating', (t) => {

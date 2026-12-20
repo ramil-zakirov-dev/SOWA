@@ -362,7 +362,8 @@ test('canonicalSliceId normalizes, collapses separators, and rejects empty ids',
   assert.equal(canonicalSliceId('  My Slice--Name!! '), 'my-slice-name');
   assert.equal(canonicalSliceId('Feature/ABC_123'), 'feature-abc-123');
   assert.equal(canonicalSliceId('AUTH'), canonicalSliceId(' Auth '));
-  assert.equal(canonicalSliceId('My Feature'), canonicalSliceId('My Feature.md'.replace(/\.md$/, '')));
+  assert.equal(canonicalSliceId('My Feature'), 'my-feature');
+  assert.equal(canonicalSliceId(canonicalSliceId('My Feature')), 'my-feature');
   assert.equal(canonicalSliceId('a'.repeat(48)), 'a'.repeat(48));
 
   for (const bad of ['', '   ', '---', '!!!', null, undefined, 42]) {

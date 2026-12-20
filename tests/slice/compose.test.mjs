@@ -260,6 +260,21 @@ test('scanManagedDotEnv rejects managed keys without leaking values', (t) => {
       key: 'SOWA_HOST_PORT_6379',
       secret: '16379-secret',
     },
+    {
+      content: '"LOOPBACK_IP"=quoted-loopback-secret\n',
+      key: 'LOOPBACK_IP',
+      secret: 'quoted-loopback-secret',
+    },
+    {
+      content: "export 'SOWA_HOST_PORT_5432'='quoted-port-secret'\n",
+      key: 'SOWA_HOST_PORT_5432',
+      secret: 'quoted-port-secret',
+    },
+    {
+      content: 'export "COMPOSE_PROJECT_NAME" = "quoted-project-secret"\n',
+      key: 'COMPOSE_PROJECT_NAME',
+      secret: 'quoted-project-secret',
+    },
   ];
 
   for (const { content, key, secret } of cases) {

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { SliceError } from './errors.mjs';
@@ -17,6 +18,33 @@ const assertNonEmptyString = (value, message, code = 'GIT_INVALID_ARGS', details
 const assertRoot = (value, fnName) => {
   assertNonEmptyString(value, `${fnName} requires a repository root path`, 'GIT_INVALID_ARGS');
   return path.resolve(value);
+};
+
+const assertBackupDir = (value, fnName) => {
+  assertNonEmptyString(
+    value,
+    `${fnName} requires a backup directory path`,
+    'GIT_INVALID_ARGS',
+  );
+  if (!path.isAbsolute(value)) {
+    throw new SliceError(`${fnName} requires an absolute backup directory path`, {
+      code: 'GIT_INVALID_ARGS',
+      details: { backupDir: value },
+    });
+  }
+  const resolved = path.resolve(value);
+  const parsed = path.parse(resolved);
+  if (
+    resolved === parsed.root ||
+    resolved === path.resolve('.') ||
+    resolved === path.resolve(os.homedir())
+  ) {
+    throw new SliceError(`${fnName} refuses unsafe backup directory "${resolved}"`, {
+      code: 'GIT_INVALID_ARGS',
+      details: { backupDir: resolved },
+    });
+  }
+  return resolved;
 };
 
 const assertSliceId = (sliceId) => {
@@ -42,13 +70,13 @@ const assertRevision = (value, label) => {
 
 const stripTrailingNewline = (value) => value.replace(/\r?\n$/, '');
 
-const spawnGit = (cwd, args) => {
+const spawnGit = (cwd, args, extraEnv = {}) => {
   const result = spawnSync('git', args, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: MAX_BUFFER,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...extraEnv },
   });
   if (result.error) {
     throw new SliceError(
@@ -75,8 +103,8 @@ const gitError = (result, cwd, args) => {
   );
 };
 
-const runGit = (cwd, args) => {
-  const result = spawnGit(cwd, args);
+const runGit = (cwd, args, extraEnv = {}) => {
+  const result = spawnGit(cwd, args, extraEnv);
   if (result.status !== 0) {
     throw gitError(result, cwd, args);
   }
@@ -457,15 +485,11 @@ export function isIgnored(root, relPath) {
 export function isTrackedAtHead(root, relPath) {
   const rootAbs = assertRoot(root, 'isTrackedAtHead');
   const item = normalizeRepoPath(rootAbs, relPath, 'isTrackedAtHead path');
-  const result = runGit(rootAbs, [
-    'ls-tree',
-    '-r',
-    '-z',
-    '--name-only',
-    'HEAD',
-    '--',
-    item.rel,
-  ]);
+  const result = runGit(
+    rootAbs,
+    ['ls-tree', '-r', '-z', '--name-only', 'HEAD', '--', item.rel],
+    { GIT_LITERAL_PATHSPECS: '1' },
+  );
   const entries = result.stdout.split('\0').filter((entry) => entry !== '');
   return entries.includes(item.rel);
 }
@@ -574,12 +598,7 @@ export function removeWorktree(mainRoot, sliceId, options = {}) {
 export function transferDocs({ mainRoot, worktreePath, paths, backupDir } = {}) {
   const mainRootAbs = assertRoot(mainRoot, 'transferDocs mainRoot');
   const worktreeAbs = assertRoot(worktreePath, 'transferDocs worktreePath');
-  assertNonEmptyString(
-    backupDir,
-    'transferDocs requires a backup directory path',
-    'GIT_INVALID_ARGS',
-  );
-  const backupAbs = path.resolve(backupDir);
+  const backupAbs = assertBackupDir(backupDir, 'transferDocs');
   const mainReal = getRealRoot(mainRootAbs, 'main repository root');
 
   let worktreeStat;
@@ -742,12 +761,7 @@ export function restoreDocs({ mainRoot, backupDir, paths } = {}) {
 }
 
 export function deleteDocsBackup(backupDir) {
-  assertNonEmptyString(
-    backupDir,
-    'deleteDocsBackup requires a backup directory path',
-    'GIT_INVALID_ARGS',
-  );
-  const backupAbs = path.resolve(backupDir);
+  const backupAbs = assertBackupDir(backupDir, 'deleteDocsBackup');
   try {
     fs.rmSync(backupAbs, {
       recursive: true,

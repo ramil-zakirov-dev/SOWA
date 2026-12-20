@@ -4,7 +4,8 @@ import { SliceError } from './errors.mjs';
 
 const HOST_PORT_TOKEN = /^\$\{SOWA_HOST_PORT_([1-9][0-9]{0,4}):\?[^}\r\n]*\}$/;
 const FORBIDDEN_COMPOSE_KEYS = /^\s*(extends|include)\s*:/;
-const DOTENV_KEY = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/;
+const DOTENV_KEY =
+  /^\s*(?:export\s+)?(?:"([A-Za-z_][A-Za-z0-9_]*)"|'([A-Za-z_][A-Za-z0-9_]*)'|([A-Za-z_][A-Za-z0-9_]*))\s*=/;
 
 const stripYamlComment = (line) => {
   let quote = null;
@@ -262,7 +263,7 @@ export function scanManagedDotEnv(baseDir) {
     if (!line.trim() || line.trimStart().startsWith('#')) continue;
     const match = line.match(DOTENV_KEY);
     if (!match) continue;
-    const key = match[1];
+    const key = match[1] || match[2] || match[3];
 
     if (!seen.has(key)) {
       seen.add(key);
