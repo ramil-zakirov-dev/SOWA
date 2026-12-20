@@ -1,4 +1,4 @@
-# SOWA
+# 🦉 SOWA
 
 **SOWA (Superpowers OpenCode Workflow Agents)** — strict delivery gates and
 independent verification for **OpenCode V2** on top of
