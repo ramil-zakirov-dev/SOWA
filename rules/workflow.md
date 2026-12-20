@@ -236,3 +236,36 @@ Subagents inherit the parent session model by default; do not override `model`
 on dispatch unless configured explicitly. If `plan-executor`, `task-verifier`,
 or `slice-verifier` is unavailable, stop — do not silently replace it with
 `general`.
+
+## 7. Conditional Slice Isolation
+
+Isolation is opt-in through a committed `.sowa/config.json` with worktree or
+sandbox settings enabled. When no config exists or `enabled: false`, the
+workflow above applies unchanged and no isolation tool has side effects.
+
+When isolation is enabled:
+
+1. After the plan is approved and before execution starts, call the plugin
+   tool `sowa_slice_start` with the spec and plan paths (or run
+   `{{SOWA_CLI}} slice start --spec <spec> --plan <plan>`). If the main working
+   tree is dirty beyond the current slice's new untracked spec and plan, or the
+   worktree path `.worktrees/<slice-id>` is not ignored, stop and warn: list
+   the dirty paths or tell the owner to add `.worktrees/` to the committed
+   `.gitignore`. Do not start execution until resolved.
+2. Execute tasks and verifiers in the slice worktree (the session moves there
+   after start), passing the explicit slice id. Use
+   `{{SOWA_CLI}} slice exec --slice <id> -- <command...>` for commands that
+   require sandbox environment variables.
+3. Reattach an active or aborted slice with `sowa_slice_resume` (or
+   `{{SOWA_CLI}} slice resume --slice <id>`), and inspect phases with
+   `sowa_slice_status` (or `{{SOWA_CLI}} slice status`).
+4. Call `sowa_slice_close` (or `{{SOWA_CLI}} slice close --slice <id>`)
+   only after `slice-verifier` returns `PASS`. Close is workflow discipline and
+   enforces structural preconditions only; it does not prove that a verifier
+   ran.
+5. Call `sowa_slice_abort` (or `{{SOWA_CLI}} slice abort --slice <id>`) on
+   unrecoverable execution failure before verification passes; it never
+   merges.
+6. Use `sowa_slice_discard` (or `{{SOWA_CLI}} slice discard --slice <id>`) to
+   abandon an unmerged slice without merging, and `sowa_slice_recover` (or
+   `{{SOWA_CLI}} slice recover --slice <id>`) after an interrupted transition.

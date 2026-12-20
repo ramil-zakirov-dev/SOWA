@@ -81,6 +81,41 @@ Put this block in the global `~/.config/opencode/opencode.jsonc` (or
 locally). The provider and variant must exist in the current environment;
 an unknown variant causes a model-resolution error.
 
+## Slice Isolation (Opt-In)
+
+Slice isolation is opt-in through a committed `.sowa/config.json` at the
+repository root. Without that file (or with isolation disabled via
+`enabled: false`), SOWA behavior is unchanged and no worktree, WSL, Podman, or
+`netsh` command runs.
+
+When enabled:
+
+- **Worktree** — each slice starts in `.worktrees/<slice-id>` on branch
+  `feat/<slice-id>`. The main working tree must be clean except for the new
+  untracked spec and plan, and `.worktrees/` must be committed in
+  `.gitignore`. Execute tasks and verifiers in the worktree; close merges only
+  after slice verification passes.
+- **WSL Podman sandbox** — Compose must be a single self-contained file that
+  publishes host ports as `127.0.0.1:${SOWA_HOST_PORT_<logical>:?<message>}`
+  tokens; SOWA allocates unique loopback addresses and host ports per slice and
+  always runs `podman compose` with an explicit `-p <project>` project name.
+- **Portproxy helper** — Windows reaches slice addresses through an elevated
+  one-time helper install:
+  `node scripts/slice.mjs portproxy install` (then `status` or `uninstall`).
+  Normal slice work stays unelevated.
+- **CLI and plugin tools** — plugin tools cover `sowa_slice_start`,
+  `sowa_slice_resume`, `sowa_slice_close`, `sowa_slice_abort`,
+  `sowa_slice_discard`, `sowa_slice_recover`, and `sowa_slice_status`. The CLI
+  exposes `slice start`, `status`, `resume`, `exec`, `close`, `abort`,
+  `discard`, `recover`, and `teardown`, plus `portproxy install|status|uninstall`.
+  Commands that need sandbox environment variables run in the worktree through
+  `slice exec --slice <id> -- <command...>`.
+
+Live OpenCode host tool registration and session moves, live WSL Podman stacks
+and portproxy end-to-end traffic, and the elevated helper installation are
+verified manually; unit tests mock those boundaries and report them as
+`Not verified`.
+
 ## Checks
 
 ```bash

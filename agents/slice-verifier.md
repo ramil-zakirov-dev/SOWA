@@ -54,6 +54,12 @@ A slice is the full set of changes from `<slice-base>` to the current state.
 Verify the behavior produced by all tasks working together, not just each task
 in isolation.
 
+Operate in the session directory (the slice worktree when worktree isolation
+is enabled). Run commands that require sandbox environment variables through
+the injected SOWA CLI wrapper `{{SOWA_CLI}}`, for example
+`{{SOWA_CLI}} slice exec --slice <id> -- <command...>`. Only the orchestrator
+commits; verifiers stay read-only and never edit files or commit.
+
 ## Workflow
 
 1. Read the plan in full (including `## Verification Plan` when present). List
@@ -87,7 +93,8 @@ in isolation.
 
 - Do not re-litigate per-task style or isolated minor nits unless they combine
   into a systemic slice defect.
-- Do not edit files or supply patches. Report findings and evidence only.
+- Do not edit files, commit, or supply patches. Report findings and evidence
+  only.
 - Do not invent commands or add tools. A check without a declared command is
   `Not verified` and escalated, never improvised.
 - Do not treat "tests are green" as proof of a criterion: inspect what each

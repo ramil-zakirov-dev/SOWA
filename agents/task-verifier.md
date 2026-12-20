@@ -69,9 +69,14 @@ proof: verify every material point directly against code and executed commands.
 
 ## Permissions
 
-Do not edit files. Use shell only for read-only inspection and task checks:
-tests, linter, types, `git diff`, `git status`. No mutating commands. Describe
-required fixes without applying them.
+Operate in the session directory (the slice worktree when worktree isolation
+is enabled). Run commands that require sandbox environment variables through
+the injected SOWA CLI wrapper `{{SOWA_CLI}}`, for example
+`{{SOWA_CLI}} slice exec --slice <id> -- <command...>`.
+
+Do not edit files or commit. Use shell only for read-only inspection and task
+checks: tests, linter, types, `git diff`, `git status`. No mutating commands.
+Only the orchestrator commits. Describe required fixes without applying them.
 
 ## Report
 
