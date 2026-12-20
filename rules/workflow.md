@@ -1,0 +1,238 @@
+# SOWA Workflow Rules
+
+These rules layer strict delivery gates and independent verification on top of
+Superpowers workflows for OpenCode V2.
+
+## 1. Stage Framing (stage boundary only)
+
+Invoke `stage-framer` only after milestone-level brainstorming, at the boundary
+of a multi-slice stage (2+ slices), and before brainstorming the first slice.
+Never invoke it inside slice pipelines, before every slice, after `PASS`, or on
+a seam conflict.
+
+Before starting `superpowers:brainstorming` for the first slice of a new stage
+(for a single isolated task or one-off slice, skip framing and state why),
+check whether `docs/superpowers/stages/<stage-id>-framing.md` exists:
+
+- File exists -> use it as the input contract; do not call `stage-framer`.
+- File missing -> do not start slice brainstorming. Call read-only subagent
+  `stage-framer` with the stage goal, relevant specs, and repo context. If
+  `stage-framer` is unavailable, stop instead of silently substituting `general`.
+
+If a missing framing document is discovered after a slice workflow has already
+started, block work and escalate to the owner. Return to the stage boundary and
+call `stage-framer` once only to create the missing document.
+
+- `READY` -> save the approved `docs/superpowers/stages/<stage-id>-framing.md`
+  and proceed to brainstorming `S1`.
+- `NEEDS_DECISIONS` -> do not start brainstorming. Present `Blocking decisions`
+  (most important first) with a recommendation and the draft slice map from
+  `Proposed framing` in one message. Once the owner responds, record the
+  decisions directly in `docs/superpowers/stages/<stage-id>-framing.md`. If all
+  blocking forks are closed, proceed to `S1` without re-invoking
+  `stage-framer`; otherwise stop and escalate.
+
+Using the framing contract during the slice cycle:
+
+- During `superpowers:brainstorming`, treat `stage-framing.md` as a hard input
+  contract: do not silently violate slice boundaries, seams, or `Non-Goals`.
+- Pass the path to `stage-framing.md` to `spec-reviewer` alongside the slice
+  spec to catch scope bleed and seam conflicts before `writing-plans`.
+- Pass the path to `stage-framing.md` to `slice-verifier` to verify the
+  slice's `Seam Verification Hooks`.
+- If a seam conflict appears or a stage assumption breaks mid-slice, stop and
+  escalate to the owner. Update `stage-framing.md` explicitly with a minimal
+  diff and owner approval; do not re-invoke `stage-framer`.
+
+## 2. Fresh-Eyes Spec Review (before planning)
+
+After saving a design spec to `docs/superpowers/specs/` and before approving it
+or invoking `superpowers:writing-plans`:
+
+1. Invoke `spec-reviewer`. If unavailable, stop (or, only when explicitly
+   permitted, use `general` with a strict no-edit rule). Pass only the spec
+   path, optional `stage-framing.md` path, and repo context — never pass the
+   brainstorming history or your own conclusions.
+2. The reviewer looks only for issues that would send the plan or
+   implementation off track: contradictions, unverified assumptions, missed edge
+   cases, conflicts with current code/contracts, ambiguity that forces guessing,
+   and missing acceptance criteria. Style feedback is out of scope.
+3. Triage findings: already answered -> ignore; minor -> fix directly and mark
+   as an architect call; blocking -> present to the owner in one message, most
+   important first.
+4. Close all blocking findings before approving the spec and invoking
+   `writing-plans`.
+
+## 3. Project Verification Pipeline (before writing-plans)
+
+Separate the permanent repository pipeline from slice-specific checks:
+
+- **Repo-level (`AGENTS.md` -> `## Checks` or `## Проверки`)** — only
+  permanent commands by component/package, permanent preconditions, and
+  permanent repository exceptions (e.g., `CI: none`). Update strictly
+  **in-place**: edit existing rows and delete stale ones.
+- **Slice-level (`docs/superpowers/plans/<...>.md` -> `## Verification Plan`)**
+  — everything scoped to one slice: `<slice-base>`, selected/scoped commands,
+  byte-exact diffs from a specific SHA, EOL paths, one-shot writers,
+  `not applicable` with reason, slice-only owner exceptions, expected
+  `Not verified`, and the `Pipeline audit:` status line.
+
+Never append slice sections (`### <Stage-Slice>`), `<slice-base>`,
+`<task-base-sha>`, per-slice `not applicable` / `Not verified`, single-slice
+file lists, run logs, closed-stage history, or machine-specific absolute paths
+to the project's `AGENTS.md`. Never create a plan task like
+`Task 1: add per-slice checks to AGENTS.md`.
+
+Before writing a plan, audit the permanent pipeline with `pipeline-auditor`.
+It returns `READY` or `NOT_READY` plus an update mode (`no changes`,
+`in-place update`, or `initial section`) for the project's checks section.
+
+Skip the audit only when **both** hold:
+
+1. The project's `AGENTS.md` has a permanent checks section split into
+   Task-level (fast) and Slice-level (full).
+2. Since `<audit-base>` (recorded in session context or the latest plan's
+   `Pipeline audit:` line), no pipeline source changed (`git diff
+   <audit-base>..HEAD --stat -- <manifests, CI configs, linter/type/build
+   configs>` is empty) and the permanent checks section itself was not edited
+   (unrelated edits in `AGENTS.md` do not invalidate the audit).
+
+If `<audit-base>` is unknown or sources changed, run the full audit.
+
+- `READY` -> proceed to `superpowers:writing-plans`. On `no changes`, do not
+  touch `AGENTS.md`; on `in-place update`, apply only the minimal diff inside
+  the permanent checks section.
+- `NOT_READY` -> do not write the plan. Present `Gaps` and `Questions` (most
+  important first) with proposed fixes from `Proposed section`. After owner
+  approval, update only the permanent checks section in-place and re-run
+  `pipeline-auditor` once. A second `NOT_READY` stops and escalates.
+- Silence is not approval. Permanent opt-outs belong in the project's permanent
+  checks section (`lint: none — reason`); one-off slice exceptions belong in
+  the plan's `## Verification Plan`.
+
+Invariants:
+
+- Take commands verbatim from sources; never invent flags or similar commands.
+- Distinguish "tool does not exist" from "command is undocumented".
+- Unavailable prerequisites (no DB, docker, secrets) are `Not verified` and
+  escalated, never `PASS`.
+- Executors and verifiers never add linters, tests, or configs just to pass a
+  check.
+
+## 4. Plan Structure and Task Granularity (overrides writing-plans)
+
+Task count is an output of decomposition, not a target: 4 tasks and 14 tasks
+are both valid. Never split or merge tasks to hit a number.
+
+A task is the smallest **independently verifiable** change — implementation
+and its tests live in the same task.
+
+**Mandatory merges:**
+
+- Do not separate types, schemas, DTOs, or interfaces from the code that
+  implements them (exception: a shared contract consumed immediately by 2+
+  independent tasks).
+- No standalone "tests for Task N" task.
+- No task without its own verifiable behavior before the next task runs.
+- Fold small wiring (exports, route/handler registration, tiny config) into the
+  owning task.
+
+**Mandatory splits:**
+
+- A task mixes two independent acceptance criteria better verified separately.
+- A task crosses heterogeneous layers with different failure modes (e.g., DB
+  migration + domain logic + UI).
+- A task edits too many loosely related files to keep diff review focused.
+
+**Asymmetric safeguard:** if after Merge/Split the plan is still abnormally
+large (roughly >15 tasks) or collapses to a single trivial edit, the slice
+boundaries are wrong — stop and revisit them with the owner instead of stuffing
+leftovers into the last tasks.
+
+### Required `## Verification Plan` Header Section
+
+Every plan (`docs/superpowers/plans/YYYY-MM-DD-<...>.md`) includes a compact
+`## Verification Plan` section after `## Review Focus` and before `---` /
+`### Task 1:`:
+
+- **Pipeline audit:** `READY (at <sha>)` or `skipped (unchanged since <audit-base>)`.
+- **Slice base:** `<slice-base>` (or how it is pinned by the first commit).
+- **Task-level / Slice-level:** references to the permanent checks section plus
+  this slice's delta (scoped commands, byte-exact diff from `<slice-base>`,
+  EOL paths, one-shot writers). Do not copy full permanent tables when a
+  reference plus delta suffices.
+- **Not applicable:** permanent gates excluded for this slice, with reasons.
+- **Slice exceptions:** one-off exceptions explicitly approved by the owner.
+- **Expected Not verified:** checks unavailable in the current environment.
+
+Never add a task that appends slice checks to `AGENTS.md`.
+
+## 5. Stop Gate After `writing-plans` (before execution)
+
+This overrides `Execution Handoff` in `superpowers:writing-plans`. After saving
+the plan, do **not** begin implementation or present an execution menu in the
+same turn. Only:
+
+1. Report the saved plan path.
+2. Count tasks matching `^### Task \d+:` and announce the recommended route:
+   **1–2 tasks** -> inline (`superpowers:executing-plans`); **3+ tasks** ->
+   `plan-executor` subagent per task.
+3. Explicitly tell the owner to compact context and trigger execution in a
+   separate message.
+
+Do not call `executing-plans`, `subagent-driven-development`, `plan-executor`,
+or `task-verifier` in the same turn. Execution begins only after the owner's
+explicit message in the next turn; the owner may override the route in one
+sentence.
+
+## 6. Post-Plan Production Loop
+
+Independent verification applies regardless of route: even for inline work,
+verify each task via `task-verifier`.
+
+For each task:
+
+1. **Implement.** On the 3+ route, call `plan-executor`; inline, implement
+   yourself. The implementer returns evidence: changed files, executed
+   commands, and results.
+2. **Blockers.** If `Blockers != none`, stop — do not invoke `task-verifier`
+   on an incomplete task. Escalate `## Blockers` to the owner in one message
+   and resume at step 1 after the owner replies.
+3. **Verify.** Call `task-verifier` with the plan path, task number, executor
+   report, and `<task-base-sha>`. It reads permanent rules/commands from the
+   project's `AGENTS.md` and task commands, `<task-base-sha>`,
+   `not applicable`, and slice exceptions from `## Verification Plan` and the
+   task text. It runs declared checks independently (no full pipeline at task
+   level) and edits nothing.
+4. **Commit.** On `PASS`, commit the task's changes (the orchestrator commits,
+   not the executor). That commit becomes `<task-base-sha>` for the next task.
+   No commits before `PASS`.
+5. **Handle findings.** On `FAIL`, fix and re-verify (at most one retry; a
+   second `FAIL` stops and escalates to the owner). Track minor findings in a
+   slice list and do not patch mid-loop: close them in one pass before
+   `slice-verifier`, unless a finding affects the next task's assumptions or
+   commands.
+
+After the last task, run **final slice verification** via `slice-verifier`.
+Pass the plan path and `<slice-base>` (`<task-base-sha>` of the first task);
+do **not** pass `task-verifier` verdicts as proof — verification starts fresh
+from the plan's acceptance criteria. It checks:
+
+- every acceptance criterion including non-functional ones;
+- integration seams across tasks (contracts, migrations, shared state, init
+  order, boundary error handling);
+- end-to-end scenarios and the full permanent pipeline;
+- regressions and unfinished items required by the criteria.
+
+`PASS` is impossible if any acceptance criterion lacks evidence, an affecting
+part of the slice is unverified, or a declared check did not run. Explicit
+owner-approved exceptions — whether permanent (in `AGENTS.md`) or slice-scoped
+(in `## Verification Plan`) — do not count as failures; never require copying
+slice exceptions into `AGENTS.md`. A slice is not complete until
+`slice-verifier` returns `PASS`. When it passes, remind the owner to compact
+context.
+
+Subagents inherit the parent session model by default; do not override `model`
+on dispatch unless configured explicitly. If `plan-executor`, `task-verifier`,
+or `slice-verifier` is unavailable, stop — do not silently replace it with
+`general`.
