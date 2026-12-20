@@ -52,6 +52,35 @@ For local development, point OpenCode V2 at this repository directory
 > live agent registration against your OpenCode V2 host build; unit tests mock
 > the V2 host context.
 
+## Configuring Agent Models and Reasoning
+
+SOWA agent definitions intentionally contain no `model` field: the repository
+owns the role contract (prompt, mode, permissions), while the model and
+reasoning variant are deployment-specific and belong in OpenCode configuration.
+
+In OpenCode V2, select a model for an agent under `agents.<agent-id>.model`:
+
+```jsonc
+{
+  "agents": {
+    "pipeline-auditor": { "model": "opencode-go/deepseek-v4.1-flash#low" },
+    "task-verifier": { "model": "opencode-go/deepseek-v4.1-flash" },
+    "slice-verifier": { "model": "opencode-go/deepseek-v4.1-flash#max" }
+  }
+}
+```
+
+Format: `<providerID>/<modelID>#<variant>`. The variant is the reasoning
+setting defined for that model in the provider configuration or catalog (for
+example `low`, `medium`, `high`, `max` mapped to `reasoningEffort`). Without
+`#variant`, the model's default reasoning settings are used. An agent omitted
+from `agents` inherits the parent session's model.
+
+Put this block in the global `~/.config/opencode/opencode.jsonc` (or
+`opencode.jsonc` / `.opencode/opencode.jsonc` in a project to override it
+locally). The provider and variant must exist in the current environment;
+an unknown variant causes a model-resolution error.
+
 ## Checks
 
 ```bash
