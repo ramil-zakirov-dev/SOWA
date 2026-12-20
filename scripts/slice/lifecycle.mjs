@@ -3158,6 +3158,16 @@ const teardownStackLocked = async (
       },
     );
   }
+  const liveIds = boundSessionIdsForRecord(current);
+  if (liveIds.length > 0 && !hasBoundSessionAdapter(ctx)) {
+    throw new SliceError(
+      `Cannot tear down slice "${sliceId}": slice is bound to session "${liveIds[0]}" and requires a session adapter with move and getDirectory capabilities`,
+      {
+        code: 'SESSION_ADAPTER_REQUIRED',
+        details: { sliceId, sessionId: liveIds[0] },
+      },
+    );
+  }
   const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
   let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
   const hasSandboxWork = current.sandboxEnabled === true || isPlainObject(sandboxRecord);
@@ -3421,6 +3431,1438 @@ export async function teardownSlice(options = {}) {
   }
 }
 
+const RESUME_PHASES = new Set(['active', 'aborted']);
+const DISCARD_ALLOWED_PHASES = new Set([
+  'active',
+  'aborted',
+  'closed_pending_teardown',
+  'discarding',
+]);
+
+const withAbortCheckpoint = (record, patch) => {
+  const cleanup = cloneCleanup(record.cleanup);
+  const abort = isPlainObject(cleanup.abort) ? cleanup.abort : {};
+  cleanup.abort = { ...abort, ...patch };
+  return { ...record, cleanup };
+};
+
+const withResumeCheckpoint = (record, patch) => {
+  const cleanup = cloneCleanup(record.cleanup);
+  const resume = isPlainObject(cleanup.resume) ? cleanup.resume : {};
+  cleanup.resume = { ...resume, ...patch };
+  return { ...record, cleanup };
+};
+
+const withDiscardCheckpoint = (record, patch) => {
+  const cleanup = cloneCleanup(record.cleanup);
+  const discard = isPlainObject(cleanup.discard) ? cleanup.discard : {};
+  cleanup.discard = { ...discard, ...patch };
+  return { ...record, cleanup };
+};
+
+const abortModeForRecord = (record) => {
+  if (!isPlainObject(record)) {
+    throw new SliceError('Slice record is invalid', { code: 'SLICE_RECORD_INVALID' });
+  }
+  if (record.sandboxEnabled !== true) return 'none';
+  const stored = record.cleanup?.abort?.mode;
+  const configured =
+    record.config?.sandbox?.teardown?.onFailed ??
+    record.config?.sandbox?.teardown?.on_failed;
+  const mode = stored !== undefined ? stored : configured !== undefined ? configured : 'containers';
+  if (typeof mode !== 'string' || !TEARDOWN_MODES.has(mode)) {
+    throw new SliceError(
+      `Slice "${record.sliceId}" has invalid failed-slice teardown mode "${String(mode)}"`,
+      {
+        code: 'CONFIG_INVALID',
+        details: { sliceId: record.sliceId, mode },
+      },
+    );
+  }
+  return mode;
+};
+
+const boundSessionIdsForRecord = (record) => {
+  const ids = [];
+  if (!isPlainObject(record)) return ids;
+  if (isBoundSessionId(record.sessionId)) ids.push(record.sessionId);
+  if (
+    isPlainObject(record.pendingMove) &&
+    isBoundSessionId(record.pendingMove.sessionId) &&
+    !ids.includes(record.pendingMove.sessionId)
+  ) {
+    ids.push(record.pendingMove.sessionId);
+  }
+  return ids;
+};
+
+const assertOperationsSessionAdapter = (ctx, sliceId, record, actionLabel) => {
+  const ids = boundSessionIdsForRecord(record);
+  if (ids.length === 0) return;
+  if (hasBoundSessionAdapter(ctx)) return;
+  throw new SliceError(
+    `Cannot ${actionLabel} slice "${sliceId}": slice is bound to session "${ids[0]}" and requires a session adapter with move and getDirectory capabilities`,
+    {
+      code: 'SESSION_ADAPTER_REQUIRED',
+      details: { sliceId, sessionId: ids[0] },
+    },
+  );
+};
+
+const withAbortStarted = (record) => {
+  const boundIds = boundSessionIdsForRecord(record);
+  const mode = record.sandboxEnabled === true ? abortModeForRecord(record) : 'none';
+  return {
+    ...withAbortCheckpoint(record, {
+      mode,
+      step: boundIds.length > 0 ? 'session_return' : 'cleanup',
+      sessionConfirmed: boundIds.length === 0,
+      sessionIds: boundIds,
+    }),
+    phase: 'aborted',
+    pendingMove: null,
+  };
+};
+
+const runAbortFlow = async (ctx, { mainRoot, paths, sliceId }) => {
+  const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+    getSliceRecordOrThrow(ctx, paths, sliceId),
+  );
+  if (snapshot.phase !== 'aborted') {
+    throw new SliceError(
+      `Slice "${sliceId}" changed phase to "${snapshot.phase}"; expected aborted`,
+      {
+        code: 'SLICE_STATE_CHANGED',
+        details: { sliceId, phase: snapshot.phase },
+      },
+    );
+  }
+  const checkpointBefore = isPlainObject(snapshot.cleanup?.abort) ? snapshot.cleanup.abort : {};
+  if (checkpointBefore.cleanupComplete === true && !isBoundSessionId(snapshot.sessionId)) {
+    return snapshot;
+  }
+
+  const recordedIds = Array.isArray(checkpointBefore.sessionIds)
+    ? checkpointBefore.sessionIds.filter(isBoundSessionId)
+    : [];
+  const returnIds = recordedIds.length > 0 ? recordedIds : boundSessionIdsForRecord(snapshot);
+  const sessionConfirmed =
+    checkpointBefore.sessionConfirmed === true || returnIds.length === 0;
+
+  if (!sessionConfirmed) {
+    if (!hasBoundSessionAdapter(ctx)) {
+      throw new SliceError(
+        `Cannot abort slice "${sliceId}": bound session "${returnIds[0]}" must be confirmed in the main checkout and requires a session adapter with move and getDirectory capabilities`,
+        {
+          code: 'SESSION_ADAPTER_REQUIRED',
+          details: { sliceId, sessionId: returnIds[0] },
+        },
+      );
+    }
+    for (const returnId of returnIds) {
+      const outcome = await ensureSessionAtMain({
+        session: ctx.session,
+        sessionId: returnId,
+        mainRoot,
+      });
+      if (!outcome.ok) {
+        throw new SliceError(
+          `Cannot abort slice "${sliceId}": bound session "${returnId}" could not be confirmed in the main checkout (${outcome.reason}). Phase remains aborted and destructive cleanup was not started; resolve the session location and rerun slice abort or slice recover --slice ${sliceId}.`,
+          {
+            code: outcome.code ?? 'ABORT_SESSION_UNCONFIRMED',
+            details: { sliceId, sessionId: returnId, reason: outcome.reason },
+          },
+        );
+      }
+    }
+    await invokeWithLock(ctx, paths, sliceId, async () => {
+      const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+      if (current.phase !== 'aborted') {
+        throw new SliceError(
+          `Slice "${sliceId}" changed phase to "${current.phase}" while returning the session to main`,
+          {
+            code: 'SLICE_STATE_CHANGED',
+            details: { sliceId, phase: current.phase },
+          },
+        );
+      }
+      return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+        ...withAbortCheckpoint(record, {
+          step: 'cleanup',
+          sessionConfirmed: true,
+          sessionReturned: true,
+        }),
+        sessionId: null,
+        pendingMove: null,
+      }));
+    });
+  }
+
+  return await invokeWithLock(ctx, paths, sliceId, async () => {
+    let current = getSliceRecordOrThrow(ctx, paths, sliceId);
+    if (current.phase !== 'aborted') {
+      throw new SliceError(
+        `Slice "${sliceId}" changed phase to "${current.phase}" during abort cleanup`,
+        {
+          code: 'SLICE_STATE_CHANGED',
+          details: { sliceId, phase: current.phase },
+        },
+      );
+    }
+    const checkpoint = () =>
+      isPlainObject(current.cleanup?.abort) ? current.cleanup.abort : {};
+    if (checkpoint().cleanupComplete === true) return current;
+
+    const update = async (patch) => {
+      current = await updateSliceUnderLock(ctx, paths, sliceId, (record) =>
+        withAbortCheckpoint(record, patch),
+      );
+      return current;
+    };
+
+    const mode = abortModeForRecord(current);
+    const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+    let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+    const hasSandboxWork = current.sandboxEnabled === true || isPlainObject(sandboxRecord);
+
+    if (hasSandboxWork) {
+      if (mode === 'volumes') {
+        if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
+          await update({ mode, step: 'stop_sandbox', stopMode: 'volumes' });
+          let stopped;
+          try {
+            stopped = await Promise.resolve(
+              ctx.sandbox.stopSandbox({
+                sandboxRecord,
+                config: current.config,
+                worktreePath,
+                mode: 'volumes',
+                deps: ctx.sandboxDeps,
+              }),
+            );
+          } catch (err) {
+            throw toSliceError(
+              err,
+              'SANDBOX_STOP_FAILED',
+              `Failed to stop sandbox with volumes for slice "${sliceId}" during abort`,
+            );
+          }
+          const destroyed = isPlainObject(stopped)
+            ? { ...stopped, stackStatus: 'destroyed' }
+            : { ...sandboxRecord, stackStatus: 'destroyed' };
+          ctx.state.writeSandbox(paths, sliceId, destroyed);
+          sandboxRecord = destroyed;
+          await update({ sandboxStopped: true });
+        }
+        if (checkpoint().portproxyCleared !== true) {
+          await update({ mode, step: 'portproxy' });
+          try {
+            await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+          } catch (err) {
+            throw toSliceError(
+              err,
+              'PORTROXY_SYNC_FAILED',
+              `Failed to clear portproxy rules for slice "${sliceId}" during abort`,
+            );
+          }
+          await update({ portproxyCleared: true });
+        }
+        if (checkpoint().sandboxRecordDeleted !== true) {
+          await update({ mode, step: 'delete_sandbox' });
+          ctx.state.deleteSandbox(paths, sliceId);
+          await update({ sandboxRecordDeleted: true });
+        }
+        if (checkpoint().allocationReleased !== true) {
+          await update({ mode, step: 'release_allocation' });
+          try {
+            await Promise.resolve(
+              ctx.sandbox.releaseSandboxAllocation({
+                mainRoot,
+                sliceId,
+                stateHome: ctx.stateHome,
+              }),
+            );
+          } catch (err) {
+            throw toSliceError(
+              err,
+              'SANDBOX_RELEASE_FAILED',
+              `Failed to release sandbox allocation for slice "${sliceId}" during abort`,
+            );
+          }
+          await update({ allocationReleased: true });
+        }
+      } else if (mode === 'containers') {
+        if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'stopped') {
+          await update({ mode, step: 'stop_sandbox', stopMode: 'containers' });
+          let stopped;
+          try {
+            stopped = await Promise.resolve(
+              ctx.sandbox.stopSandbox({
+                sandboxRecord,
+                config: current.config,
+                worktreePath,
+                mode: 'containers',
+                deps: ctx.sandboxDeps,
+              }),
+            );
+          } catch (err) {
+            throw toSliceError(
+              err,
+              'SANDBOX_STOP_FAILED',
+              `Failed to stop sandbox containers for slice "${sliceId}" during abort`,
+            );
+          }
+          const stoppedRecord = isPlainObject(stopped)
+            ? { ...stopped, stackStatus: 'stopped' }
+            : { ...sandboxRecord, stackStatus: 'stopped' };
+          ctx.state.writeSandbox(paths, sliceId, stoppedRecord);
+          sandboxRecord = stoppedRecord;
+          await update({ sandboxStopped: true });
+        }
+        if (checkpoint().portproxyCleared !== true) {
+          await update({ mode, step: 'portproxy' });
+          try {
+            await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+          } catch (err) {
+            throw toSliceError(
+              err,
+              'PORTROXY_SYNC_FAILED',
+              `Failed to clear portproxy rules for slice "${sliceId}" during abort`,
+            );
+          }
+          await update({ portproxyCleared: true });
+        }
+        await update({
+          mode,
+          stackRetained: true,
+          volumesRetained: true,
+          sandboxRecordRetained: true,
+          allocationRetained: true,
+        });
+      } else if (mode === 'none') {
+        await update({
+          mode,
+          stackRetained: true,
+          portproxyRetained: true,
+          sandboxRecordRetained: true,
+          allocationRetained: true,
+        });
+      } else {
+        throw new SliceError(
+          `Slice "${sliceId}" has invalid failed-slice teardown mode "${String(mode)}"`,
+          {
+            code: 'CONFIG_INVALID',
+            details: { sliceId, mode },
+          },
+        );
+      }
+    }
+
+    current = await update({ mode, step: 'complete', cleanupComplete: true });
+    return current;
+  });
+};
+
+export async function abortSlice(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('abortSlice options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'abortSlice',
+    );
+    const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+      getSliceRecordOrThrow(ctx, paths, sliceId),
+    );
+    if (snapshot.phase !== 'active' && snapshot.phase !== 'aborted') {
+      throw new SliceError(
+        `Slice "${sliceId}" is in phase "${snapshot.phase}"; abort handles active and aborted slices only`,
+        {
+          code: 'SLICE_PHASE_UNSUPPORTED',
+          details: { sliceId, phase: snapshot.phase },
+        },
+      );
+    }
+    assertOperationsSessionAdapter(ctx, sliceId, snapshot, 'abort');
+    if (snapshot.phase === 'active') {
+      await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (current.phase === 'aborted') return current;
+        if (current.phase !== 'active') {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" while aborting`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return updateSliceUnderLock(ctx, paths, sliceId, (record) => withAbortStarted(record));
+      });
+    }
+    return await runAbortFlow(ctx, { mainRoot, paths, sliceId });
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice abort failed: ${detail}`, {
+      code: 'SLICE_ABORT_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
+  let current = getSliceRecordOrThrow(ctx, paths, sliceId);
+  if (!RESUME_PHASES.has(current.phase)) {
+    throw new SliceError(
+      `Slice "${sliceId}" is in phase "${current.phase}"; resume handles active and aborted slices only`,
+      {
+        code: 'SLICE_PHASE_UNSUPPORTED',
+        details: { sliceId, phase: current.phase },
+      },
+    );
+  }
+  const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+  if (current.sandboxEnabled !== true) {
+    return { record: current, worktreePath };
+  }
+
+  const sandbox = current.config?.sandbox;
+  let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+  if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus === 'destroyed') {
+    ctx.state.deleteSandbox(paths, sliceId);
+    try {
+      await Promise.resolve(
+        ctx.sandbox.releaseSandboxAllocation({
+          mainRoot,
+          sliceId,
+          stateHome: ctx.stateHome,
+        }),
+      );
+    } catch (err) {
+      throw toSliceError(
+        err,
+        'SANDBOX_RELEASE_FAILED',
+        `Failed to release destroyed sandbox allocation for slice "${sliceId}" during resume`,
+      );
+    }
+    sandboxRecord = null;
+  }
+
+  const startAndWait = async (recordToStart) => {
+    let started;
+    try {
+      started = await Promise.resolve(
+        ctx.sandbox.startSandbox({
+          sandboxRecord: recordToStart,
+          config: current.config,
+          worktreePath,
+          deps: ctx.sandboxDeps,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof SliceError) throw err;
+      throw toSliceError(
+        err,
+        'SANDBOX_START_FAILED',
+        `Failed to start sandbox stack for slice "${sliceId}" during resume`,
+      );
+    }
+    const running = isPlainObject(started)
+      ? started
+      : { ...recordToStart, stackStatus: 'running' };
+    ctx.state.writeSandbox(paths, sliceId, running);
+    if (!shouldRunCloseHealthCheck(ctx) && !hasExplicitWaitForHealth(ctx)) {
+      return running;
+    }
+    let healthy;
+    try {
+      healthy = await Promise.resolve(
+        ctx.sandbox.waitForHealth({
+          sandboxRecord: running,
+          config: current.config,
+          worktreePath,
+          deps: ctx.sandboxDeps,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof SliceError) throw err;
+      throw toSliceError(
+        err,
+        'SANDBOX_HEALTH_CHECK_FAILED',
+        `Sandbox health check failed for slice "${sliceId}" during resume`,
+      );
+    }
+    const finalRecord = isPlainObject(healthy) ? healthy : running;
+    ctx.state.writeSandbox(paths, sliceId, finalRecord);
+    return finalRecord;
+  };
+
+  if (isPlainObject(sandboxRecord)) {
+    if (sandboxRecord.stackStatus === 'running') {
+      if (shouldRunCloseHealthCheck(ctx) || hasExplicitWaitForHealth(ctx)) {
+        let healthy;
+        try {
+          healthy = await Promise.resolve(
+            ctx.sandbox.waitForHealth({
+              sandboxRecord,
+              config: current.config,
+              worktreePath,
+              deps: ctx.sandboxDeps,
+            }),
+          );
+        } catch (err) {
+          if (err instanceof SliceError) throw err;
+          throw toSliceError(
+            err,
+            'SANDBOX_HEALTH_CHECK_FAILED',
+            `Sandbox health check failed for slice "${sliceId}" during resume`,
+          );
+        }
+        if (isPlainObject(healthy)) {
+          ctx.state.writeSandbox(paths, sliceId, healthy);
+        }
+      }
+    } else {
+      await startAndWait(sandboxRecord);
+    }
+  } else {
+    let composeResult;
+    try {
+      composeResult = await Promise.resolve(
+        ctx.compose.validateCompose({
+          root: worktreePath,
+          composeFile:
+            sandbox?.composeFile ?? sandbox?.compose_file ?? 'docker-compose.yml',
+        }),
+      );
+    } catch (err) {
+      if (err instanceof SliceError) throw err;
+      throw toSliceError(
+        err,
+        'COMPOSE_INVALID',
+        `Compose validation failed for slice "${sliceId}" during resume`,
+      );
+    }
+    if (!isPlainObject(composeResult) || !Array.isArray(composeResult.logicalPorts)) {
+      throw new SliceError('Compose validation returned an invalid result', {
+        code: 'COMPOSE_INVALID_RESULT',
+      });
+    }
+    let allocated;
+    try {
+      allocated = await Promise.resolve(
+        ctx.sandbox.allocateSandbox({
+          mainRoot,
+          sliceId,
+          branch: current.branch,
+          config: current.config,
+          logicalPorts: composeResult.logicalPorts,
+          stateHome: ctx.stateHome,
+          deps: ctx.sandboxDeps,
+        }),
+      );
+    } catch (err) {
+      if (err instanceof SliceError) throw err;
+      throw toSliceError(
+        err,
+        'SANDBOX_ALLOCATE_FAILED',
+        `Failed to allocate sandbox for slice "${sliceId}" during resume`,
+      );
+    }
+    if (!isPlainObject(allocated)) {
+      throw new SliceError('Sandbox allocation returned an invalid record', {
+        code: 'SANDBOX_INVALID_RECORD',
+      });
+    }
+    ctx.state.writeSandbox(paths, sliceId, allocated);
+    await startAndWait(allocated);
+  }
+
+  const rules = collectOwnerRules(ctx, paths, { includeSliceId: sliceId });
+  let syncResult;
+  try {
+    syncResult = await Promise.resolve(
+      ctx.portproxy.syncPortproxy({
+        mainRoot,
+        rules,
+        stateHome: ctx.stateHome,
+        env: ctx.env,
+        deps: ctx.portproxyDeps,
+      }),
+    );
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    throw toSliceError(
+      err,
+      'PORTROXY_SYNC_FAILED',
+      `Failed to sync portproxy rules for slice "${sliceId}" during resume`,
+    );
+  }
+  if (!isPlainObject(syncResult) || syncResult.ok !== true) {
+    throw new SliceError(
+      `Portproxy sync did not confirm active rules for slice "${sliceId}" during resume`,
+      { code: 'PORTROXY_SYNC_FAILED', details: { sliceId } },
+    );
+  }
+
+  current = await updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+    ...withResumeCheckpoint(record, {
+      step: 'stack_ready',
+      sandboxReady: true,
+      portproxySynced: true,
+    }),
+  }));
+  return { record: current, worktreePath };
+};
+
+export async function resumeSlice(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('resumeSlice options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const explicitSessionId = options.sessionId;
+    if (explicitSessionId !== undefined && explicitSessionId !== null) {
+      if (
+        typeof explicitSessionId !== 'string' ||
+        explicitSessionId.trim().length === 0 ||
+        explicitSessionId.includes('\0')
+      ) {
+        throw new SliceError('resumeSlice sessionId must be a non-empty string', {
+          code: 'INVALID_SESSION_ID',
+          details: { sessionId: explicitSessionId },
+        });
+      }
+    }
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'resumeSlice',
+    );
+    const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+      getSliceRecordOrThrow(ctx, paths, sliceId),
+    );
+    if (!RESUME_PHASES.has(snapshot.phase)) {
+      throw new SliceError(
+        `Slice "${sliceId}" is in phase "${snapshot.phase}"; resume handles active and aborted slices only`,
+        {
+          code: 'SLICE_PHASE_UNSUPPORTED',
+          details: { sliceId, phase: snapshot.phase },
+        },
+      );
+    }
+
+    let pluginSessionId = null;
+    if (isBoundSessionId(explicitSessionId)) {
+      pluginSessionId = explicitSessionId;
+    } else if (
+      (explicitSessionId === undefined || explicitSessionId === null) &&
+      options.session !== undefined &&
+      options.session !== null &&
+      isBoundSessionId(snapshot.sessionId)
+    ) {
+      pluginSessionId = snapshot.sessionId;
+    }
+    if (pluginSessionId !== null && !hasBoundSessionAdapter(ctx)) {
+      throw new SliceError(
+        'resumeSlice with a session requires a session adapter with move and getDirectory capabilities before stack or binding changes',
+        {
+          code: 'SESSION_ADAPTER_REQUIRED',
+          details: { sliceId, sessionId: pluginSessionId },
+        },
+      );
+    }
+
+    await invokeWithLock(ctx, paths, sliceId, async () =>
+      ensureResumeStackLocked(ctx, { mainRoot, paths, sliceId }),
+    );
+
+    if (pluginSessionId === null) {
+      return await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (!RESUME_PHASES.has(current.phase)) {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" during resume`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+          ...withResumeCheckpoint(record, { step: 'cli_active' }),
+          phase: 'active',
+          pendingMove: null,
+        }));
+      });
+    }
+
+    const worktreePath = recordWorktreePath(snapshot, mainRoot, sliceId);
+    const targetSessionId = pluginSessionId;
+    const before = await getSessionDirectoryResult(ctx.session, targetSessionId);
+    const confirmedAlready =
+      before.ok &&
+      typeof before.directory === 'string' &&
+      sameDirectory(before.directory, worktreePath);
+    if (confirmedAlready) {
+      return await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (!RESUME_PHASES.has(current.phase)) {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" during resume confirmation`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+          ...withResumeCheckpoint(record, {
+            step: 'session_confirmed',
+            sessionConfirmed: true,
+            sessionId: targetSessionId,
+          }),
+          phase: 'active',
+          sessionId: targetSessionId,
+          pendingMove: null,
+        }));
+      });
+    }
+
+    const pending = await invokeWithLock(ctx, paths, sliceId, async () => {
+      const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+      if (!RESUME_PHASES.has(current.phase)) {
+        throw new SliceError(
+          `Slice "${sliceId}" changed phase to "${current.phase}" during resume`,
+          {
+            code: 'SLICE_STATE_CHANGED',
+            details: { sliceId, phase: current.phase },
+          },
+        );
+      }
+      return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+        ...withResumeCheckpoint(record, { step: 'session_move', sessionConfirmed: false }),
+        pendingMove: {
+          sessionId: targetSessionId,
+          targetDirectory: worktreePath,
+          reason: 'resume',
+        },
+      }));
+    });
+
+    let moveError = null;
+    try {
+      await Promise.resolve(ctx.session.move(targetSessionId, worktreePath));
+    } catch (err) {
+      moveError = err instanceof Error ? err.message : String(err);
+    }
+    if (moveError !== null) {
+      throw new SliceError(
+        `Failed to resume slice "${sliceId}": session.move for session "${targetSessionId}" to worktree "${worktreePath}" failed: ${moveError}; previous phase remains "${pending.phase}" with pending resume recorded. Run slice recover --slice ${sliceId}.`,
+        {
+          code: 'SESSION_MOVE_FAILED',
+          details: { sliceId, sessionId: targetSessionId, error: moveError },
+        },
+      );
+    }
+
+    const after = await getSessionDirectoryResult(ctx.session, targetSessionId);
+    const confirmedWorktree =
+      after.ok &&
+      typeof after.directory === 'string' &&
+      sameDirectory(after.directory, worktreePath);
+    if (confirmedWorktree) {
+      return await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (!RESUME_PHASES.has(current.phase)) {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" during resume confirmation`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+          ...withResumeCheckpoint(record, {
+            step: 'session_confirmed',
+            sessionConfirmed: true,
+            sessionId: targetSessionId,
+          }),
+          phase: 'active',
+          sessionId: targetSessionId,
+          pendingMove: null,
+        }));
+      });
+    }
+
+    const pendingOutcome =
+      !after.ok ||
+      after.directory === null ||
+      after.directory === undefined ||
+      (typeof after.directory === 'string' && after.directory.trim().length === 0);
+    const unchanged =
+      after.ok &&
+      before.ok &&
+      typeof after.directory === 'string' &&
+      typeof before.directory === 'string' &&
+      sameDirectory(after.directory, before.directory);
+    const movedToMainPending =
+      after.ok &&
+      typeof after.directory === 'string' &&
+      sameDirectory(after.directory, mainRoot) &&
+      !before.ok;
+    if (pendingOutcome || unchanged || movedToMainPending) {
+      return await invokeWithLock(ctx, paths, sliceId, async () =>
+        getSliceRecordOrThrow(ctx, paths, sliceId),
+      );
+    }
+    throw new SliceError(
+      `Failed to resume slice "${sliceId}": session "${targetSessionId}" directory is "${String(after.directory)}" instead of worktree "${worktreePath}" after move; previous phase remains "${pending.phase}" with pending resume recorded. Run slice recover --slice ${sliceId}.`,
+      {
+        code: 'SESSION_MOVE_MISMATCH',
+        details: {
+          sliceId,
+          sessionId: targetSessionId,
+          expected: worktreePath,
+          actual: after.ok ? after.directory : null,
+        },
+      },
+    );
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice resume failed: ${detail}`, {
+      code: 'SLICE_RESUME_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
+  const snapshot = await invokeWithLock(ctx, paths, sliceId, async () => {
+    const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+    if (current.phase !== 'discarding') {
+      throw new SliceError(
+        `Slice "${sliceId}" changed phase to "${current.phase}"; expected discarding`,
+        {
+          code: 'SLICE_STATE_CHANGED',
+          details: { sliceId, phase: current.phase },
+        },
+      );
+    }
+    return current;
+  });
+  const checkpoint = isPlainObject(snapshot.cleanup?.discard) ? snapshot.cleanup.discard : {};
+  if (checkpoint.sessionConfirmed !== true) {
+    const recordedIds = Array.isArray(checkpoint.sessionIds)
+      ? checkpoint.sessionIds.filter(isBoundSessionId)
+      : [];
+    const returnIds = recordedIds.length > 0 ? recordedIds : boundSessionIdsForRecord(snapshot);
+    if (returnIds.length > 0) {
+      if (!hasBoundSessionAdapter(ctx)) {
+        throw new SliceError(
+          `Cannot discard slice "${sliceId}": slice is bound to session "${returnIds[0]}" and requires a session adapter with move and getDirectory capabilities; worktree and state were kept in phase discarding`,
+          {
+            code: 'SESSION_ADAPTER_REQUIRED',
+            details: { sliceId, sessionId: returnIds[0] },
+          },
+        );
+      }
+      for (const returnId of returnIds) {
+        const outcome = await ensureSessionAtMain({
+          session: ctx.session,
+          sessionId: returnId,
+          mainRoot,
+        });
+        if (!outcome.ok) {
+          throw new SliceError(
+            `Cannot discard slice "${sliceId}": bound session "${returnId}" could not be confirmed in the main checkout (${outcome.reason}). Phase remains discarding; worktree, branch, stack, and records were kept. Resolve the session location and rerun slice discard or slice recover --slice ${sliceId}.`,
+            {
+              code: outcome.code ?? 'DISCARD_SESSION_UNCONFIRMED',
+              details: { sliceId, sessionId: returnId, reason: outcome.reason },
+            },
+          );
+        }
+      }
+      await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (current.phase !== 'discarding') {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" while returning the session to main`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+          ...withDiscardCheckpoint(record, {
+            step: 'cleanup',
+            sessionConfirmed: true,
+            sessionReturned: true,
+          }),
+          sessionId: null,
+          pendingMove: null,
+        }));
+      });
+    } else {
+      await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (current.phase !== 'discarding') {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" during discard`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+          ...withDiscardCheckpoint(record, { step: 'cleanup', sessionConfirmed: true }),
+          sessionId: null,
+          pendingMove: null,
+        }));
+      });
+    }
+  } else if (
+    isBoundSessionId(snapshot.sessionId) ||
+    isPlainObject(snapshot.pendingMove)
+  ) {
+    await invokeWithLock(ctx, paths, sliceId, async () => {
+      const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+      if (current.phase !== 'discarding') return current;
+      return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+        ...record,
+        sessionId: null,
+        pendingMove: null,
+      }));
+    });
+  }
+
+  return await invokeWithLock(ctx, paths, sliceId, async () => {
+    let current = getSliceRecordOrThrow(ctx, paths, sliceId);
+    if (current.phase !== 'discarding') {
+      throw new SliceError(
+        `Slice "${sliceId}" changed phase to "${current.phase}" during discard cleanup`,
+        {
+          code: 'SLICE_STATE_CHANGED',
+          details: { sliceId, phase: current.phase },
+        },
+      );
+    }
+    const checkpoint = () =>
+      isPlainObject(current.cleanup?.discard) ? current.cleanup.discard : {};
+    const stillBound = boundSessionIdsForRecord(current);
+    if (checkpoint().sessionConfirmed !== true || stillBound.length > 0) {
+      throw new SliceError(
+        `Cannot discard slice "${sliceId}": session return to main is not confirmed; worktree, branch, and records were kept`,
+        {
+          code: 'SESSION_CONFIRMATION_REQUIRED',
+          details: { sliceId, sessionIds: stillBound },
+        },
+      );
+    }
+
+    const update = async (patch) => {
+      current = await updateSliceUnderLock(ctx, paths, sliceId, (record) =>
+        withDiscardCheckpoint(record, patch),
+      );
+      return current;
+    };
+
+    const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+    let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+    const hasSandboxWork = current.sandboxEnabled === true || isPlainObject(sandboxRecord);
+    if (hasSandboxWork) {
+      if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
+        await update({ step: 'stop_sandbox', mode: 'volumes' });
+        let stopped;
+        try {
+          stopped = await Promise.resolve(
+            ctx.sandbox.stopSandbox({
+              sandboxRecord,
+              config: current.config,
+              worktreePath,
+              mode: 'volumes',
+              deps: ctx.sandboxDeps,
+            }),
+          );
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'SANDBOX_STOP_FAILED',
+            `Failed to stop sandbox with volumes for slice "${sliceId}" during discard`,
+          );
+        }
+        const destroyed = isPlainObject(stopped)
+          ? { ...stopped, stackStatus: 'destroyed' }
+          : { ...sandboxRecord, stackStatus: 'destroyed' };
+        ctx.state.writeSandbox(paths, sliceId, destroyed);
+        sandboxRecord = destroyed;
+        await update({ sandboxStopped: true });
+      } else if (checkpoint().sandboxStopped !== true) {
+        await update({ sandboxStopped: true });
+      }
+      if (checkpoint().portproxyCleared !== true) {
+        await update({ step: 'portproxy' });
+        try {
+          await reconcileOwnerPortproxyAfterStop(ctx, { mainRoot, paths, sliceId });
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'PORTROXY_SYNC_FAILED',
+            `Failed to clear portproxy rules for slice "${sliceId}" during discard`,
+          );
+        }
+        await update({ portproxyCleared: true });
+      }
+      if (checkpoint().sandboxRecordDeleted !== true) {
+        await update({ step: 'delete_sandbox' });
+        ctx.state.deleteSandbox(paths, sliceId);
+        await update({ sandboxRecordDeleted: true });
+      }
+      if (checkpoint().allocationReleased !== true) {
+        await update({ step: 'release_allocation' });
+        try {
+          await Promise.resolve(
+            ctx.sandbox.releaseSandboxAllocation({
+              mainRoot,
+              sliceId,
+              stateHome: ctx.stateHome,
+            }),
+          );
+        } catch (err) {
+          throw toSliceError(
+            err,
+            'SANDBOX_RELEASE_FAILED',
+            `Failed to release sandbox allocation for slice "${sliceId}" during discard`,
+          );
+        }
+        await update({ allocationReleased: true });
+      }
+    }
+
+    if (checkpoint().worktreeRemoved !== true) {
+      await update({ step: 'remove_worktree' });
+      try {
+        await Promise.resolve(ctx.git.removeWorktree(mainRoot, sliceId, { force: true }));
+      } catch (err) {
+        throw toSliceError(
+          err,
+          'WORKTREE_REMOVE_FAILED',
+          `Failed to remove worktree and branch for slice "${sliceId}" during discard`,
+        );
+      }
+      await update({ worktreeRemoved: true, branchRemoved: true });
+    }
+
+    if (checkpoint().docsBackupDeleted !== true) {
+      await update({ step: 'delete_docs_backup' });
+      try {
+        await Promise.resolve(ctx.git.deleteDocsBackup(paths.docsBackupDir(sliceId)));
+      } catch (err) {
+        throw toSliceError(
+          err,
+          'DOCS_BACKUP_DELETE_FAILED',
+          `Failed to delete docs backup for slice "${sliceId}" during discard`,
+        );
+      }
+      removeEmptySliceStateDir(paths, sliceId);
+      await update({ docsBackupDeleted: true });
+    }
+
+    ctx.state.deleteSlice(paths, sliceId);
+    return { deleted: true };
+  });
+};
+
+export async function discardSlice(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('discardSlice options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (options.force !== undefined && typeof options.force !== 'boolean') {
+      throw new SliceError('discardSlice option "force" must be a boolean', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const force = options.force === true;
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'discardSlice',
+    );
+    const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+      getSliceRecordOrThrow(ctx, paths, sliceId),
+    );
+    if (!DISCARD_ALLOWED_PHASES.has(snapshot.phase)) {
+      throw new SliceError(
+        `Slice "${sliceId}" is in phase "${snapshot.phase}"; discard handles active, aborted, closed_pending_teardown, and discarding slices only`,
+        {
+          code: 'SLICE_PHASE_UNSUPPORTED',
+          details: { sliceId, phase: snapshot.phase },
+        },
+      );
+    }
+    if (snapshot.phase === 'discarding') {
+      return await runDiscardFlow(ctx, { mainRoot, paths, sliceId });
+    }
+
+    assertOperationsSessionAdapter(ctx, sliceId, snapshot, 'discard');
+    if (!force) {
+      const worktreePath = recordWorktreePath(snapshot, mainRoot, sliceId);
+      let dirty;
+      try {
+        dirty = await Promise.resolve(ctx.git.getDirty(worktreePath));
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new SliceError(
+          `Cannot discard slice "${sliceId}": worktree "${worktreePath}" is unavailable: ${detail}. Rerun slice discard with --force to remove it without a cleanliness check.`,
+          {
+            code: 'WORKTREE_UNAVAILABLE',
+            details: { sliceId, worktreePath },
+          },
+        );
+      }
+      if (!Array.isArray(dirty)) {
+        throw new SliceError('Git status returned an invalid result', {
+          code: 'GIT_INVALID_OUTPUT',
+        });
+      }
+      if (dirty.length > 0) {
+        const dirtyPaths = dirty.map((entry) =>
+          isPlainObject(entry) ? entry.path : String(entry),
+        );
+        throw new SliceError(
+          `Cannot discard slice "${sliceId}": worktree "${worktreePath}" is not clean (${formatDirtyList(dirty)}). Commit, stash, or remove those changes, or rerun slice discard with --force to destroy uncommitted changes.`,
+          {
+            code: 'WORKTREE_DIRTY',
+            details: { sliceId, worktreePath, paths: dirtyPaths },
+          },
+        );
+      }
+    }
+
+    await invokeWithLock(ctx, paths, sliceId, async () => {
+      const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+      if (current.phase === 'discarding') return current;
+      if (!DISCARD_ALLOWED_PHASES.has(current.phase)) {
+        throw new SliceError(
+          `Slice "${sliceId}" changed phase to "${current.phase}" while starting discard`,
+          {
+            code: 'SLICE_STATE_CHANGED',
+            details: { sliceId, phase: current.phase },
+          },
+        );
+      }
+      const boundIds = boundSessionIdsForRecord(current);
+      const primary = boundIds[0] ?? null;
+      return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+        ...withDiscardCheckpoint(record, {
+          force,
+          step: boundIds.length > 0 ? 'return_session' : 'cleanup',
+          sessionConfirmed: boundIds.length === 0,
+          sessionIds: boundIds,
+        }),
+        phase: 'discarding',
+        pendingMove: primary
+          ? {
+              sessionId: primary,
+              targetDirectory: mainRoot,
+              reason: 'discard',
+            }
+          : null,
+      }));
+    });
+    return await runDiscardFlow(ctx, { mainRoot, paths, sliceId });
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice discard failed: ${detail}`, {
+      code: 'SLICE_DISCARD_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+export async function recoverSlice(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('recoverSlice options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const ctx = buildContext(options);
+    const { mainRoot, paths, sliceId } = await resolveLifecycleTarget(
+      ctx,
+      options,
+      'recoverSlice',
+    );
+    const snapshot = await invokeWithLock(ctx, paths, sliceId, async () =>
+      getSliceRecordOrThrow(ctx, paths, sliceId),
+    );
+
+    if (snapshot.phase === 'aborted' || snapshot.phase === 'closed_pending_teardown') {
+      return snapshot;
+    }
+
+    if (snapshot.phase === 'starting' || snapshot.phase === 'rolling_back') {
+      const result = await rollbackStartTransaction(ctx, { mainRoot, paths, sliceId });
+      return result?.deleted ? { deleted: true } : result;
+    }
+
+    if (snapshot.phase === 'awaiting_session_move') {
+      const bound = isBoundSessionId(snapshot.sessionId);
+      if (bound) {
+        if (!ctx.session || typeof ctx.session.getDirectory !== 'function') {
+          throw new SliceError(
+            `Slice "${sliceId}" is awaiting a session move for session "${snapshot.sessionId}"; a session adapter with getDirectory is required to confirm or roll back recovery`,
+            {
+              code: 'SESSION_ADAPTER_REQUIRED',
+              details: { sliceId, sessionId: snapshot.sessionId },
+            },
+          );
+        }
+        const observed = await getSessionDirectoryResult(ctx.session, snapshot.sessionId);
+        const expectedWorktree = recordWorktreePath(snapshot, mainRoot, sliceId);
+        const confirmed =
+          observed.ok &&
+          typeof observed.directory === 'string' &&
+          sameDirectory(observed.directory, expectedWorktree);
+        if (confirmed) {
+          return await invokeWithLock(ctx, paths, sliceId, async () => {
+            const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+            if (current.phase !== 'awaiting_session_move') {
+              throw new SliceError(
+                `Slice "${sliceId}" changed phase to "${current.phase}" while confirming the session move`,
+                {
+                  code: 'SLICE_STATE_CHANGED',
+                  details: { sliceId, phase: current.phase },
+                },
+              );
+            }
+            return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+              ...record,
+              phase: 'active',
+              pendingMove: null,
+            }));
+          });
+        }
+      }
+      const result = await rollbackStartTransaction(ctx, { mainRoot, paths, sliceId });
+      return result?.deleted ? { deleted: true } : result;
+    }
+
+    if (snapshot.phase === 'active') {
+      let detected;
+      try {
+        detected = await Promise.resolve(
+          ctx.git.detectCompletedMerge({
+            mainRoot,
+            integrationBranch: snapshot.integrationBranch,
+            integrationBaseSha: snapshot.integrationBaseSha,
+            sliceBranch: snapshot.branch,
+          }),
+        );
+      } catch (err) {
+        if (err instanceof SliceError) throw err;
+        throw toSliceError(
+          err,
+          'GIT_COMMAND_FAILED',
+          `Failed to detect a completed merge for slice "${sliceId}"`,
+        );
+      }
+      if (!isPlainObject(detected)) {
+        throw new SliceError('Git merge detection returned an invalid result', {
+          code: 'GIT_INVALID_OUTPUT',
+        });
+      }
+      if (detected.state === 'none') return snapshot;
+      if (detected.state !== 'merged') {
+        throw new SliceError(
+          `Cannot recover slice "${sliceId}": main checkout diverged from integration_base_sha ${snapshot.integrationBaseSha} or a completed merge of "${snapshot.branch}"`,
+          {
+            code: 'MAIN_DIVERGED',
+            details: { sliceId },
+          },
+        );
+      }
+      await invokeWithLock(ctx, paths, sliceId, async () => {
+        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+        if (current.phase !== 'active') {
+          throw new SliceError(
+            `Slice "${sliceId}" changed phase to "${current.phase}" during active recovery`,
+            {
+              code: 'SLICE_STATE_CHANGED',
+              details: { sliceId, phase: current.phase },
+            },
+          );
+        }
+        return reconcileActiveCompletedMergeLocked(ctx, { mainRoot, paths, sliceId });
+      });
+      const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
+      if (outcome.kind === 'deleted') return { deleted: true };
+      return outcome.record;
+    }
+
+    if (CLOSING_PHASES.has(snapshot.phase)) {
+      const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
+      if (outcome.kind === 'deleted') return { deleted: true };
+      return outcome.record;
+    }
+
+    if (snapshot.phase === 'discarding') {
+      return await runDiscardFlow(ctx, { mainRoot, paths, sliceId });
+    }
+
+    throw new SliceError(
+      `Slice "${sliceId}" is in phase "${snapshot.phase}"; recover handles starting, awaiting_session_move, rolling_back, active post-merge, closing, discarding, aborted, and closed_pending_teardown slices only`,
+      {
+        code: 'SLICE_PHASE_UNSUPPORTED',
+        details: { sliceId, phase: snapshot.phase },
+      },
+    );
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice recovery failed: ${detail}`, {
+      code: 'SLICE_RECOVERY_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+export function listStatus(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('listStatus options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (
+      typeof options.mainRoot !== 'string' ||
+      options.mainRoot.trim().length === 0 ||
+      options.mainRoot.includes('\0')
+    ) {
+      throw new SliceError('listStatus requires a repository root path', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (
+      options.sliceId !== undefined &&
+      options.sliceId !== null &&
+      (typeof options.sliceId !== 'string' ||
+        options.sliceId.trim().length === 0 ||
+        options.sliceId.includes('\0'))
+    ) {
+      throw new SliceError('listStatus sliceId must be a non-empty string', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+        details: { sliceId: options.sliceId },
+      });
+    }
+    const ctx = buildContext(options);
+    const resolvedMainRaw = ctx.git.resolveMainRoot(path.resolve(options.mainRoot));
+    if (typeof resolvedMainRaw !== 'string' || resolvedMainRaw.trim().length === 0) {
+      throw new SliceError('Git returned an invalid main worktree path', {
+        code: 'GIT_INVALID_OUTPUT',
+      });
+    }
+    const mainRoot = path.resolve(resolvedMainRaw);
+    const commonDir = ctx.git.getGitCommonDir(mainRoot);
+    const paths = ctx.state.resolveStatePaths(mainRoot, { commonDir });
+
+    const buildRow = (record) => {
+      const id = record.sliceId;
+      const sandboxRecord = ctx.state.readSandbox(paths, id, null);
+      const pendingMove = isPlainObject(record.pendingMove)
+        ? { ...record.pendingMove }
+        : null;
+      return {
+        sliceId: id,
+        phase: record.phase ?? null,
+        pendingMove,
+        worktreePath: recordWorktreePath(record, mainRoot, id),
+        branch: record.branch ?? null,
+        integrationBaseSha: record.integrationBaseSha ?? null,
+        sliceBaseSha: record.sliceBaseSha ?? null,
+        sandbox: isPlainObject(sandboxRecord)
+          ? {
+              ip: sandboxRecord.ip ?? null,
+              portMap: isPlainObject(sandboxRecord.portMap)
+                ? { ...sandboxRecord.portMap }
+                : {},
+              stackStatus: sandboxRecord.stackStatus ?? null,
+            }
+          : null,
+      };
+    };
+
+    if (options.sliceId !== undefined && options.sliceId !== null) {
+      const sliceId = ctx.config.canonicalSliceId(options.sliceId);
+      if (typeof sliceId !== 'string' || !SLICE_ID_PATTERN.test(sliceId)) {
+        throw new SliceError(`Invalid slice id "${String(options.sliceId)}"`, {
+          code: 'INVALID_SLICE_ID',
+          details: { sliceId: options.sliceId },
+        });
+      }
+      const record = ctx.state.readSlice(paths, sliceId, null);
+      if (!isPlainObject(record)) {
+        throw new SliceError(`Slice "${sliceId}" does not exist`, {
+          code: 'SLICE_NOT_FOUND',
+          details: { sliceId },
+        });
+      }
+      return [buildRow(record)];
+    }
+
+    const records = ctx.state.listSlices(paths);
+    const rows = [];
+    for (const record of records) {
+      if (
+        !isPlainObject(record) ||
+        typeof record.sliceId !== 'string' ||
+        !SLICE_ID_PATTERN.test(record.sliceId)
+      ) {
+        continue;
+      }
+      rows.push(buildRow(record));
+    }
+    rows.sort((left, right) => left.sliceId.localeCompare(right.sliceId));
+    return rows;
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Slice status failed: ${detail}`, {
+      code: 'SLICE_STATUS_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
+const createPinnedDirectorySession = (base, directory) => ({
+  async getDirectory() {
+    return directory;
+  },
+  async move(sessionId, targetDirectory) {
+    if (base && typeof base.move === 'function') {
+      return await base.move(sessionId, targetDirectory);
+    }
+    throw new Error('session.move capability is unavailable in the boundary handler');
+  },
+});
+
 const createBoundarySession = (base, directory) => ({
   async getDirectory(sessionId) {
     if (base && typeof base.getDirectory === 'function') {
@@ -3499,6 +4941,140 @@ export async function handleSessionBoundary(options = {}) {
         code: 'INVALID_SLICE_ID',
         details: { sliceId },
       });
+    }
+
+    if (
+      (record.phase === 'active' || record.phase === 'aborted') &&
+      isPlainObject(record.pendingMove) &&
+      record.pendingMove.reason === 'resume'
+    ) {
+      const pending = record.pendingMove;
+      const expectedWorktree = recordWorktreePath(record, mainRoot, sliceId);
+      const targetSessionId = isBoundSessionId(pending.sessionId)
+        ? pending.sessionId
+        : sessionId;
+      const targetDirectory =
+        typeof pending.targetDirectory === 'string'
+          ? path.resolve(mainRoot, pending.targetDirectory)
+          : expectedWorktree;
+      if (targetSessionId !== sessionId) {
+        return {
+          blocked: `Slice "${sliceId}" has a pending resume for session "${targetSessionId}"; session "${sessionId}" cannot continue until the pending resume is confirmed or cleared. Run slice recover --slice ${sliceId}.`,
+        };
+      }
+      if (
+        !sameDirectory(directory, targetDirectory) ||
+        !sameDirectory(directory, expectedWorktree)
+      ) {
+        return {
+          blocked: `Session "${sessionId}" is at "${String(directory)}" but slice "${sliceId}" needs the worktree "${expectedWorktree}" to complete its pending resume; the phase "${record.phase}" and pending move were kept. Run slice resume --slice ${sliceId} or slice recover --slice ${sliceId}.`,
+        };
+      }
+      try {
+        await invokeWithLock(flowCtx, paths, sliceId, async () => {
+          const current = flowCtx.state.readSlice(paths, sliceId, null);
+          if (
+            !current ||
+            (current.phase !== 'active' && current.phase !== 'aborted') ||
+            !isPlainObject(current.pendingMove) ||
+            current.pendingMove.reason !== 'resume'
+          ) {
+            return null;
+          }
+          return updateSliceUnderLock(flowCtx, paths, sliceId, (rec) => ({
+            ...withResumeCheckpoint(rec, {
+              step: 'session_confirmed',
+              sessionConfirmed: true,
+              sessionId: targetSessionId,
+            }),
+            phase: 'active',
+            sessionId: targetSessionId,
+            pendingMove: null,
+          }));
+        });
+        return {};
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return {
+          blocked: `Slice "${sliceId}" did not clear its pending resume: ${detail}. Run slice recover --slice ${sliceId}.`,
+        };
+      }
+    }
+
+    if (record.phase === 'rolling_back') {
+      if (sameDirectory(directory, mainRoot)) {
+        try {
+          const pinned = { ...ctx, session: createPinnedDirectorySession(ctx.session, directory) };
+          await rollbackStartTransaction(pinned, { mainRoot, paths, sliceId });
+          return {};
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          return {
+            blocked: `Slice "${sliceId}" rollback did not finish: ${detail}. Run slice recover --slice ${sliceId}.`,
+          };
+        }
+      }
+      const boundId = resolveReturnSessionId(record) ?? sessionId;
+      let moveError = null;
+      try {
+        if (boundId && ctx.session && typeof ctx.session.move === 'function') {
+          await Promise.resolve(ctx.session.move(boundId, mainRoot));
+        } else {
+          moveError = 'session.move is unavailable';
+        }
+      } catch (err) {
+        moveError = err instanceof Error ? err.message : String(err);
+      }
+      return {
+        blocked: `Slice "${sliceId}" is rolling back and session "${boundId ?? sessionId}" is at "${String(directory)}" instead of main checkout "${mainRoot}"; the worktree is kept until the session is confirmed in main${moveError ? ` (move failed: ${moveError})` : ''}. Run slice recover --slice ${sliceId}.`,
+      };
+    }
+
+    if (record.phase === 'discarding') {
+      if (sameDirectory(directory, mainRoot)) {
+        try {
+          const pinned = { ...ctx, session: createPinnedDirectorySession(ctx.session, directory) };
+          await runDiscardFlow(pinned, { mainRoot, paths, sliceId });
+          return {};
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          return {
+            blocked: `Slice "${sliceId}" discard cleanup did not finish: ${detail}. Run slice recover --slice ${sliceId}.`,
+          };
+        }
+      }
+      const boundId = resolveReturnSessionId(record) ?? sessionId;
+      let moveError = null;
+      try {
+        if (boundId && ctx.session && typeof ctx.session.move === 'function') {
+          await Promise.resolve(ctx.session.move(boundId, mainRoot));
+        } else {
+          moveError = 'session.move is unavailable';
+        }
+      } catch (err) {
+        moveError = err instanceof Error ? err.message : String(err);
+      }
+      return {
+        blocked: `Slice "${sliceId}" is being discarded and session "${boundId ?? sessionId}" is at "${String(directory)}" instead of main checkout "${mainRoot}"; the worktree is kept until the session is confirmed in main${moveError ? ` (move failed: ${moveError})` : ''}. Run slice recover --slice ${sliceId}.`,
+      };
+    }
+
+    if (record.phase === 'aborted') {
+      if (sameDirectory(directory, mainRoot)) return {};
+      const boundId = resolveReturnSessionId(record) ?? sessionId;
+      let moveError = null;
+      try {
+        if (boundId && ctx.session && typeof ctx.session.move === 'function') {
+          await Promise.resolve(ctx.session.move(boundId, mainRoot));
+        } else {
+          moveError = 'session.move is unavailable';
+        }
+      } catch (err) {
+        moveError = err instanceof Error ? err.message : String(err);
+      }
+      return {
+        blocked: `Aborted slice "${sliceId}" requires session "${boundId ?? sessionId}" to return to main checkout "${mainRoot}" before continuing; session is at "${String(directory)}"${moveError ? ` (move failed: ${moveError})` : ''}. Run slice abort or slice recover --slice ${sliceId}.`,
+      };
     }
 
     if (record.phase === 'awaiting_session_move') {
@@ -3664,6 +5240,58 @@ export async function handleSessionBoundary(options = {}) {
     if (record.phase === 'active') {
       const expectedWorktree = recordWorktreePath(record, mainRoot, sliceId);
       if (isPlainObject(record.pendingMove)) {
+        const pending = record.pendingMove;
+        if (pending.reason === 'resume') {
+          const targetSessionId = isBoundSessionId(pending.sessionId)
+            ? pending.sessionId
+            : sessionId;
+          const targetDirectory =
+            typeof pending.targetDirectory === 'string'
+              ? path.resolve(pending.targetDirectory)
+              : expectedWorktree;
+          if (targetSessionId !== sessionId) {
+            return {
+              blocked: `Slice "${sliceId}" has a pending resume for session "${targetSessionId}"; session "${sessionId}" cannot continue until the pending resume is confirmed or cleared. Run slice recover --slice ${sliceId}.`,
+            };
+          }
+          if (
+            !sameDirectory(directory, targetDirectory) ||
+            !sameDirectory(directory, expectedWorktree)
+          ) {
+            return {
+              blocked: `Session "${sessionId}" is at "${String(directory)}" but slice "${sliceId}" needs the worktree "${expectedWorktree}" to complete its pending resume; the previous phase and pending move were kept. Run slice resume --slice ${sliceId} or slice recover --slice ${sliceId}.`,
+            };
+          }
+          try {
+            await invokeWithLock(flowCtx, paths, sliceId, async () => {
+              const current = flowCtx.state.readSlice(paths, sliceId, null);
+              if (
+                !current ||
+                current.phase !== 'active' ||
+                !isPlainObject(current.pendingMove) ||
+                current.pendingMove.reason !== 'resume'
+              ) {
+                return null;
+              }
+              return updateSliceUnderLock(flowCtx, paths, sliceId, (rec) => ({
+                ...withResumeCheckpoint(rec, {
+                  step: 'session_confirmed',
+                  sessionConfirmed: true,
+                  sessionId: targetSessionId,
+                }),
+                phase: 'active',
+                sessionId: targetSessionId,
+                pendingMove: null,
+              }));
+            });
+            return {};
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            return {
+              blocked: `Slice "${sliceId}" did not clear its pending resume: ${detail}. Run slice recover --slice ${sliceId}.`,
+            };
+          }
+        }
         return {};
       }
       if (record.sessionId === sessionId && !sameDirectory(directory, expectedWorktree)) {
