@@ -1,0 +1,721 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { SliceError } from './errors.mjs';
+import { composeProjectName, repoHash } from './config.mjs';
+import { readAllocations, withGlobalAllocationLock, writeAllocations } from './state.mjs';
+
+const SLICE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const PROJECT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const LOGICAL_PORT_PATTERN = /^[1-9][0-9]{0,4}$/;
+const IP_OCTET_START = 2;
+const IP_SPACE_SIZE = 254;
+const PORT_RANGE_START = 10000;
+const PORT_RANGE_END = 65535;
+const PORT_RANGE_SIZE = PORT_RANGE_END - PORT_RANGE_START + 1;
+const HEALTH_POLL_INTERVAL_MS = 500;
+const MAX_BUFFER = 16 * 1024 * 1024;
+const DEFAULT_COMPOSE_FILE = 'docker-compose.yml';
+const DEFAULT_HEALTH_TIMEOUT = 60;
+
+const isPlainObject = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const assertString = (value, message, code = 'SANDBOX_INVALID_ARGS', details) => {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
+    throw new SliceError(message, { code, details });
+  }
+  return value;
+};
+
+const assertMainRoot = (mainRoot) =>
+  assertString(mainRoot, 'A repository root path is required', 'SANDBOX_INVALID_ARGS', {
+    mainRoot,
+  });
+
+const assertSliceId = (sliceId) => {
+  if (typeof sliceId !== 'string' || !SLICE_ID_PATTERN.test(sliceId)) {
+    throw new SliceError(`Invalid slice id "${String(sliceId)}"`, {
+      code: 'INVALID_SLICE_ID',
+      details: { sliceId },
+    });
+  }
+  return sliceId;
+};
+
+const assertStateHome = (stateHome) =>
+  assertString(stateHome, 'stateHome must be a non-empty path', 'SANDBOX_INVALID_ARGS', {
+    stateHome,
+  });
+
+const getSandboxConfig = (config, fnName) => {
+  if (!isPlainObject(config)) {
+    throw new SliceError(`${fnName} requires a configuration object`, {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  const sandbox = Object.prototype.hasOwnProperty.call(config, 'sandbox')
+    ? config.sandbox
+    : config;
+  if (!isPlainObject(sandbox)) {
+    throw new SliceError(`${fnName} requires a sandbox configuration object`, {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  return sandbox;
+};
+
+const readWslDistro = (sandbox) => {
+  const value = sandbox.wslDistro;
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== 'string' ||
+    value.trim().length === 0 ||
+    value.includes('\0') ||
+    /[\r\n]/.test(value)
+  ) {
+    throw new SliceError('sandbox.wslDistro must be a non-empty string or null', {
+      code: 'SANDBOX_INVALID_CONFIG',
+    });
+  }
+  return value;
+};
+
+const readComposeFile = (sandbox) => {
+  const value =
+    sandbox.composeFile === undefined ? DEFAULT_COMPOSE_FILE : sandbox.composeFile;
+  if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
+    throw new SliceError('sandbox.composeFile must be a non-empty path', {
+      code: 'SANDBOX_INVALID_CONFIG',
+    });
+  }
+  return value;
+};
+
+const readHealthService = (sandbox) => {
+  const value = sandbox.healthService;
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
+    throw new SliceError('sandbox.healthService must be a non-empty string or null', {
+      code: 'SANDBOX_INVALID_CONFIG',
+    });
+  }
+  return value;
+};
+
+const normalizeDeps = (deps) => {
+  if (deps === undefined || deps === null) return {};
+  if (!isPlainObject(deps)) {
+    throw new SliceError('Sandbox dependencies must be an object', {
+      code: 'SANDBOX_INVALID_DEPS',
+    });
+  }
+  for (const key of ['spawn', 'probePort', 'probeIp', 'sleep', 'now']) {
+    if (deps[key] !== undefined && typeof deps[key] !== 'function') {
+      throw new SliceError(`Sandbox dependency "${key}" must be a function`, {
+        code: 'SANDBOX_INVALID_DEPS',
+        details: { key },
+      });
+    }
+  }
+  return deps;
+};
+
+const sleepSync = (ms) => {
+  if (!(ms > 0)) return;
+  const view = new Int32Array(new SharedArrayBuffer(4));
+  try {
+    Atomics.wait(view, 0, 0, ms);
+  } catch {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      // Busy wait fallback when Atomics.wait is unavailable.
+    }
+  }
+};
+
+const defaultSpawn = (command, args, options = {}) =>
+  spawnSync(command, args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: MAX_BUFFER,
+    ...options,
+  });
+
+const invokeSpawn = (spawnFn, command, args, context) => {
+  let result;
+  try {
+    result = spawnFn(command, args, { encoding: 'utf8', windowsHide: true });
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    throw new SliceError(`${context} failed to run ${command}: ${err.message}`, {
+      code: 'SANDBOX_SPAWN_FAILED',
+      details: { command, args, error: err.message },
+    });
+  }
+  if (result === null || typeof result !== 'object') {
+    throw new SliceError(`${context} returned an invalid spawn result`, {
+      code: 'SANDBOX_SPAWN_FAILED',
+      details: { command, args },
+    });
+  }
+  if (result.error) {
+    const message = result.error instanceof Error ? result.error.message : String(result.error);
+    throw new SliceError(`${context} failed to run ${command}: ${message}`, {
+      code: 'SANDBOX_SPAWN_FAILED',
+      details: { command, args, error: message },
+    });
+  }
+  return {
+    status: result.status,
+    stdout: result.stdout === undefined || result.stdout === null ? '' : String(result.stdout),
+    stderr: result.stderr === undefined || result.stderr === null ? '' : String(result.stderr),
+  };
+};
+
+const failureDetail = (result) => (result.stderr || result.stdout || '').trim();
+
+const executeCompose = ({
+  sandboxRecord,
+  config,
+  worktreePath,
+  composeArgs,
+  deps,
+  context,
+  failureCode,
+}) => {
+  if (!isPlainObject(sandboxRecord)) {
+    throw new SliceError(`${context} requires a sandbox record`, {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  const options = normalizeDeps(deps);
+  const spawnFn = options.spawn ?? defaultSpawn;
+  const { command, args } = buildComposeCommand({
+    config,
+    worktreePath,
+    projectName: sandboxRecord.projectName,
+    portMap: sandboxRecord.portMap,
+    composeArgs,
+  });
+  const result = invokeSpawn(spawnFn, command, args, context);
+  if (result.status !== 0) {
+    const detail = failureDetail(result);
+    throw new SliceError(
+      `${context} failed with exit code ${result.status}${detail ? `: ${detail}` : ''}`,
+      {
+        code: failureCode,
+        details: {
+          command,
+          args,
+          status: result.status,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          projectName: sandboxRecord.projectName,
+          sliceId: sandboxRecord.sliceId,
+        },
+      },
+    );
+  }
+  return result;
+};
+
+const probeWindowsPortFree = (port) => {
+  const script =
+    "const net=require('node:net');const server=net.createServer();server.once('error',()=>process.exit(1));server.listen({host:'127.0.0.1',port:Number(process.argv[1]),exclusive:true},()=>server.close(()=>process.exit(0)));";
+  const result = spawnSync(process.execPath, ['-e', script, String(port)], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000,
+  });
+  return !result.error && result.status === 0;
+};
+
+const probeWslPortFree = (port, wslDistro) => {
+  const script = "import socket,sys;s=socket.socket();s.bind(('127.0.0.1',int(sys.argv[1])));s.close()";
+  const args = [];
+  if (wslDistro) args.push('-d', wslDistro);
+  args.push('-e', 'python3', '-c', script, String(port));
+  const result = spawnSync('wsl', args, {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10000,
+  });
+  return !result.error && result.status === 0;
+};
+
+const createDefaultProbePort = (wslDistro) => (port) =>
+  probeWindowsPortFree(port) && probeWslPortFree(port, wslDistro);
+
+export function buildManagedComposeEnv({ projectName, portMap } = {}) {
+  if (typeof projectName !== 'string' || !PROJECT_NAME_PATTERN.test(projectName)) {
+    throw new SliceError(`Invalid compose project name "${String(projectName)}"`, {
+      code: 'SANDBOX_INVALID_PROJECT_NAME',
+      details: { projectName },
+    });
+  }
+  if (!isPlainObject(portMap)) {
+    throw new SliceError('portMap must be an object mapping logical ports to host ports', {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+    });
+  }
+
+  const logicalPorts = Object.keys(portMap)
+    .map((key) => {
+      if (!LOGICAL_PORT_PATTERN.test(key)) {
+        throw new SliceError(`Invalid logical port key "${key}"`, {
+          code: 'SANDBOX_INVALID_PORT_MAP',
+          details: { key },
+        });
+      }
+      const value = Number(key);
+      if (value < 1 || value > 65535) {
+        throw new SliceError(`Logical port ${value} is outside 1..65535`, {
+          code: 'SANDBOX_INVALID_PORT_MAP',
+          details: { key },
+        });
+      }
+      return value;
+    })
+    .sort((a, b) => a - b);
+
+  const managed = { COMPOSE_PROJECT_NAME: projectName };
+  for (const logicalPort of logicalPorts) {
+    const hostPort = portMap[String(logicalPort)];
+    if (!Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65535) {
+      throw new SliceError(
+        `Invalid host port for logical port ${logicalPort}; expected integer 1..65535`,
+        {
+          code: 'SANDBOX_INVALID_PORT_MAP',
+          details: { logicalPort, hostPort },
+        },
+      );
+    }
+    managed[`SOWA_HOST_PORT_${logicalPort}`] = String(hostPort);
+  }
+  return managed;
+}
+
+export function wslPath(winPath) {
+  if (typeof winPath !== 'string' || winPath.length === 0 || winPath.includes('\0')) {
+    throw new SliceError('wslPath requires a Windows drive path', {
+      code: 'SANDBOX_INVALID_PATH',
+      details: { path: winPath },
+    });
+  }
+  if (!/^[A-Za-z]:[\\/]/.test(winPath)) {
+    throw new SliceError(`Path "${winPath}" must be an absolute Windows drive path`, {
+      code: 'SANDBOX_INVALID_PATH',
+      details: { path: winPath },
+    });
+  }
+  const normalized = path.win32.normalize(winPath);
+  const drive = normalized[0].toLowerCase();
+  const rest = normalized.slice(2).replace(/\\/g, '/').replace(/\/+$/, '');
+  return rest ? `/mnt/${drive}${rest}` : `/mnt/${drive}`;
+}
+
+export function buildComposeCommand({
+  config,
+  worktreePath,
+  projectName,
+  portMap,
+  composeArgs,
+} = {}) {
+  const sandbox = getSandboxConfig(config, 'buildComposeCommand');
+  const wslDistro = readWslDistro(sandbox);
+  const composeFile = readComposeFile(sandbox);
+  const managed = buildManagedComposeEnv({ projectName, portMap });
+  assertString(worktreePath, 'buildComposeCommand requires a worktree path');
+
+  let extraArgs = [];
+  if (composeArgs !== undefined) {
+    if (!Array.isArray(composeArgs) || composeArgs.some((arg) => typeof arg !== 'string')) {
+      throw new SliceError('composeArgs must be an array of strings', {
+        code: 'SANDBOX_INVALID_ARGS',
+      });
+    }
+    extraArgs = [...composeArgs];
+  }
+
+  const args = [];
+  if (wslDistro !== null) args.push('-d', wslDistro);
+  args.push('--cd', worktreePath, '--', 'env', '-u', 'LOOPBACK_IP');
+  for (const [key, value] of Object.entries(managed)) {
+    args.push(`${key}=${value}`);
+  }
+  args.push('podman', 'compose', '-p', projectName, '-f', composeFile, ...extraArgs);
+  return { command: 'wsl', args };
+}
+
+const allocationKey = (mainRoot, sliceId) => `${repoHash(mainRoot)}:${sliceId}`;
+
+const normalizeLogicalPorts = (logicalPorts) => {
+  if (!Array.isArray(logicalPorts)) {
+    throw new SliceError('logicalPorts must be an array', {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  const unique = new Set();
+  for (const port of logicalPorts) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new SliceError(`Invalid logical port "${String(port)}"; expected integer 1..65535`, {
+        code: 'SANDBOX_INVALID_ARGS',
+        details: { port },
+      });
+    }
+    unique.add(port);
+  }
+  return [...unique].sort((a, b) => a - b);
+};
+
+const collectUsedIps = (allocations) => {
+  const used = new Set();
+  for (const entry of Object.values(allocations)) {
+    if (!isPlainObject(entry)) continue;
+    if (typeof entry.ip === 'string' && entry.ip.trim().length > 0) {
+      used.add(entry.ip.trim());
+    }
+  }
+  return used;
+};
+
+const collectUsedPorts = (allocations) => {
+  const used = new Set();
+  const add = (value) => {
+    const port = typeof value === 'number' ? value : Number(value);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) used.add(port);
+  };
+  for (const entry of Object.values(allocations)) {
+    if (!isPlainObject(entry)) continue;
+    for (const field of ['ports', 'portMap']) {
+      const value = entry[field];
+      if (isPlainObject(value)) {
+        for (const port of Object.values(value)) add(port);
+      } else if (Array.isArray(value)) {
+        for (const port of value) add(port);
+      }
+    }
+  }
+  return used;
+};
+
+const callProbe = (probe, args, message, details) => {
+  try {
+    return Boolean(probe(...args));
+  } catch (err) {
+    throw new SliceError(`${message}: ${err.message}`, {
+      code: 'SANDBOX_PROBE_FAILED',
+      details: { ...details, error: err.message },
+    });
+  }
+};
+
+const deriveIpOffset = (sliceId) => {
+  const digest = crypto.createHash('sha256').update(sliceId).digest();
+  return digest.readUInt32BE(0) % IP_SPACE_SIZE;
+};
+
+const selectIp = ({ sliceId, usedIps, probeIp }) => {
+  const start = deriveIpOffset(sliceId);
+  for (let index = 0; index < IP_SPACE_SIZE; index += 1) {
+    const octet = IP_OCTET_START + ((start + index) % IP_SPACE_SIZE);
+    const candidate = `127.0.0.${octet}`;
+    if (usedIps.has(candidate)) continue;
+    if (!callProbe(probeIp, [candidate, sliceId], 'Loopback IP probe failed', { ip: candidate })) {
+      continue;
+    }
+    return candidate;
+  }
+  throw new SliceError('No free loopback IP address available in 127.0.0.2..127.0.0.255', {
+    code: 'SANDBOX_IP_EXHAUSTED',
+    details: { sliceId },
+  });
+};
+
+const derivePortOffset = (sliceId, logicalPort) => {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${sliceId}:${logicalPort}`)
+    .digest();
+  return digest.readUInt32BE(0) % PORT_RANGE_SIZE;
+};
+
+const selectPort = ({ sliceId, logicalPort, usedPorts, probePort }) => {
+  const start = derivePortOffset(sliceId, logicalPort);
+  for (let index = 0; index < PORT_RANGE_SIZE; index += 1) {
+    const port = PORT_RANGE_START + ((start + index) % PORT_RANGE_SIZE);
+    if (usedPorts.has(port)) continue;
+    if (!callProbe(probePort, [port, { sliceId, logicalPort }], 'TCP port probe failed', {
+      port,
+      sliceId,
+      logicalPort,
+    })) {
+      continue;
+    }
+    return port;
+  }
+  throw new SliceError(
+    `No free TCP host port available for logical port ${logicalPort} of slice "${sliceId}"`,
+    {
+      code: 'SANDBOX_PORT_EXHAUSTED',
+      details: { sliceId, logicalPort },
+    },
+  );
+};
+
+const toIsoTimestamp = (value) => {
+  let date = null;
+  if (value instanceof Date) {
+    date = value;
+  } else if (typeof value === 'number' && Number.isFinite(value)) {
+    date = new Date(value);
+  } else if (typeof value === 'string') {
+    date = new Date(value);
+  }
+  if (!date || Number.isNaN(date.getTime())) {
+    throw new SliceError('Clock function returned an invalid timestamp', {
+      code: 'SANDBOX_INVALID_CLOCK',
+    });
+  }
+  return date.toISOString();
+};
+
+export function allocateSandbox({
+  mainRoot,
+  sliceId,
+  branch,
+  config,
+  logicalPorts,
+  stateHome,
+  deps,
+} = {}) {
+  assertMainRoot(mainRoot);
+  assertSliceId(sliceId);
+  assertString(branch, 'allocateSandbox requires a branch name', 'SANDBOX_INVALID_ARGS', {
+    branch,
+  });
+  assertStateHome(stateHome);
+  const sandbox = getSandboxConfig(config, 'allocateSandbox');
+  if (sandbox.enabled === false) {
+    throw new SliceError('Sandbox is disabled; cannot allocate a sandbox', {
+      code: 'SANDBOX_DISABLED',
+    });
+  }
+  const composeFile = readComposeFile(sandbox);
+  const wslDistro = readWslDistro(sandbox);
+  const ports = normalizeLogicalPorts(logicalPorts);
+  const projectName = composeProjectName(sliceId, mainRoot);
+  const key = allocationKey(mainRoot, sliceId);
+  const options = normalizeDeps(deps);
+  const probeIp = options.probeIp ?? (() => true);
+  const probePort = options.probePort ?? createDefaultProbePort(wslDistro);
+  const nowFn = options.now ?? Date.now;
+
+  return withGlobalAllocationLock(stateHome, () => {
+    const registry = readAllocations(stateHome);
+    const allocations = isPlainObject(registry.allocations) ? registry.allocations : {};
+    if (Object.prototype.hasOwnProperty.call(allocations, key)) {
+      throw new SliceError(`Sandbox allocation already exists for slice "${sliceId}"`, {
+        code: 'SANDBOX_ALLOCATION_EXISTS',
+        details: { sliceId, projectName },
+      });
+    }
+
+    const usedIps = collectUsedIps(allocations);
+    const usedPorts = collectUsedPorts(allocations);
+    const ip = selectIp({ sliceId, usedIps, probeIp });
+    const portMap = {};
+    for (const logicalPort of ports) {
+      const hostPort = selectPort({ sliceId, logicalPort, usedPorts, probePort });
+      usedPorts.add(hostPort);
+      portMap[String(logicalPort)] = hostPort;
+    }
+
+    const startedAt = toIsoTimestamp(nowFn());
+    const record = {
+      schemaVersion: 1,
+      sliceId,
+      branch,
+      projectName,
+      ip,
+      portMap,
+      composeFile,
+      stackStatus: 'starting',
+      startedAt,
+    };
+    allocations[key] = {
+      projectName,
+      sliceId,
+      branch,
+      mainRoot: path.resolve(mainRoot),
+      ip,
+      ports: { ...portMap },
+      createdAt: startedAt,
+    };
+    writeAllocations(stateHome, { ...registry, schemaVersion: 1, allocations });
+    return record;
+  });
+}
+
+export function releaseSandboxAllocation({ mainRoot, sliceId, stateHome } = {}) {
+  assertMainRoot(mainRoot);
+  assertSliceId(sliceId);
+  assertStateHome(stateHome);
+  const key = allocationKey(mainRoot, sliceId);
+  return withGlobalAllocationLock(stateHome, () => {
+    const registry = readAllocations(stateHome);
+    const allocations = isPlainObject(registry.allocations) ? registry.allocations : {};
+    if (!Object.prototype.hasOwnProperty.call(allocations, key)) return false;
+    delete allocations[key];
+    writeAllocations(stateHome, { ...registry, schemaVersion: 1, allocations });
+    return true;
+  });
+}
+
+export function startSandbox({ sandboxRecord, config, worktreePath, deps } = {}) {
+  if (!isPlainObject(sandboxRecord)) {
+    throw new SliceError('startSandbox requires a sandbox record', {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  executeCompose({
+    sandboxRecord,
+    config,
+    worktreePath,
+    composeArgs: ['up', '-d'],
+    deps,
+    context: `Starting sandbox stack for slice "${sandboxRecord.sliceId ?? ''}"`,
+    failureCode: 'SANDBOX_START_FAILED',
+  });
+  return { ...sandboxRecord, stackStatus: 'running' };
+}
+
+const resolveHealthTimeoutMs = (sandbox, options) => {
+  if (options.timeoutMs !== undefined) {
+    if (
+      typeof options.timeoutMs !== 'number' ||
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs < 0
+    ) {
+      throw new SliceError('Sandbox dependency "timeoutMs" must be a non-negative number', {
+        code: 'SANDBOX_INVALID_DEPS',
+        details: { timeoutMs: options.timeoutMs },
+      });
+    }
+    return options.timeoutMs;
+  }
+  const seconds =
+    sandbox.healthTimeout === undefined ? DEFAULT_HEALTH_TIMEOUT : sandbox.healthTimeout;
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    throw new SliceError('sandbox.healthTimeout must be a positive number of seconds', {
+      code: 'SANDBOX_INVALID_CONFIG',
+    });
+  }
+  return seconds * 1000;
+};
+
+export function waitForHealth({ sandboxRecord, config, worktreePath, deps } = {}) {
+  if (!isPlainObject(sandboxRecord)) {
+    throw new SliceError('waitForHealth requires a sandbox record', {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  const sandbox = getSandboxConfig(config, 'waitForHealth');
+  const healthService = readHealthService(sandbox);
+  if (healthService === null) return sandboxRecord;
+
+  const options = normalizeDeps(deps);
+  const spawnFn = options.spawn ?? defaultSpawn;
+  const sleepFn = options.sleep ?? sleepSync;
+  const nowFn = options.now ?? Date.now;
+  const timeoutMs = resolveHealthTimeoutMs(sandbox, options);
+  const branch = typeof sandboxRecord.branch === 'string' ? sandboxRecord.branch : '';
+  const serviceLabel = `service "${healthService}" for branch "${branch}"`;
+  const { command, args } = buildComposeCommand({
+    config,
+    worktreePath,
+    projectName: sandboxRecord.projectName,
+    portMap: sandboxRecord.portMap,
+    composeArgs: ['ps', '--format', 'json', healthService],
+  });
+
+  const readNow = () => {
+    const value = nowFn();
+    if (value instanceof Date) return value.getTime();
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new SliceError('Clock function returned an invalid time value', {
+        code: 'SANDBOX_INVALID_CLOCK',
+      });
+    }
+    return value;
+  };
+
+  const startedAt = readNow();
+  let virtualElapsed = 0;
+  for (;;) {
+    const context = `Health check for ${serviceLabel}`;
+    const result = invokeSpawn(spawnFn, command, args, context);
+    if (result.status !== 0) {
+      const detail = failureDetail(result);
+      throw new SliceError(
+        `${context} failed with exit code ${result.status}${detail ? `: ${detail}` : ''}`,
+        {
+          code: 'SANDBOX_HEALTH_CHECK_FAILED',
+          details: {
+            service: healthService,
+            branch,
+            command,
+            args,
+            status: result.status,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          },
+        },
+      );
+    }
+    if (/\bhealthy\b/i.test(result.stdout)) return sandboxRecord;
+
+    const elapsed = Math.max(readNow() - startedAt, virtualElapsed);
+    if (elapsed >= timeoutMs) break;
+    const waitMs = Math.min(HEALTH_POLL_INTERVAL_MS, timeoutMs - elapsed);
+    sleepFn(waitMs);
+    virtualElapsed += waitMs;
+  }
+
+  throw new SliceError(
+    `Timed out after ${timeoutMs}ms waiting for ${serviceLabel} to become healthy`,
+    {
+      code: 'SANDBOX_HEALTH_TIMEOUT',
+      details: { service: healthService, branch, timeoutMs },
+    },
+  );
+}
+
+export function stopSandbox({ sandboxRecord, config, worktreePath, mode, deps } = {}) {
+  if (!isPlainObject(sandboxRecord)) {
+    throw new SliceError('stopSandbox requires a sandbox record', {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  if (mode !== 'volumes' && mode !== 'containers') {
+    throw new SliceError('stopSandbox mode must be "volumes" or "containers"', {
+      code: 'SANDBOX_INVALID_MODE',
+      details: { mode },
+    });
+  }
+  const composeArgs = mode === 'volumes' ? ['down', '-v'] : ['down'];
+  executeCompose({
+    sandboxRecord,
+    config,
+    worktreePath,
+    composeArgs,
+    deps,
+    context: `Stopping sandbox stack for slice "${sandboxRecord.sliceId ?? ''}"`,
+    failureCode: 'SANDBOX_STOP_FAILED',
+  });
+  return {
+    ...sandboxRecord,
+    stackStatus: mode === 'volumes' ? 'destroyed' : 'stopped',
+  };
+}
