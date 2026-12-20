@@ -4,11 +4,15 @@ import plugin, {
   BOOTSTRAP_MARKER,
   SESSION_HOOK_NAMES,
   createBootstrapHook,
+  createSessionController,
+  createSliceGuard,
   isChildSession,
   loadAgents,
   loadWorkflowBootstrap,
   parseAgentMarkdown,
   registerAgents,
+  registerSliceTools,
+  resolveCliInvocation,
   setup,
 } from '../index.js';
 
@@ -198,4 +202,154 @@ test('isChildSession fails open on lookup errors', async () => {
   } finally {
     console.error = originalError;
   }
+});
+
+test('resolveCliInvocation points at the absolute slice CLI script', () => {
+  const invocation = resolveCliInvocation();
+  assert.match(invocation, /^node ".+scripts[\\/]slice\.mjs"$/);
+});
+
+test('loaded default agents and workflow contain no unresolved CLI placeholders', () => {
+  for (const agent of loadAgents()) {
+    assert.equal(agent.prompt.includes('{{SOWA_CLI}}'), false);
+  }
+  const bootstrap = loadWorkflowBootstrap();
+  assert.ok(bootstrap);
+  assert.equal(bootstrap.includes('{{SOWA_CLI}}'), false);
+});
+
+test('createSessionController requires V2 session get and move capabilities', async () => {
+  const controller = createSessionController({ session: {} });
+  await assert.rejects(controller.getDirectory('s-1'), /session\.get/i);
+  await assert.rejects(controller.move('s-1', '/tmp'), /session\.move/i);
+});
+
+test('setup without ctx.tool.transform warns and still registers agents and hooks', async () => {
+  const registeredAgents = [];
+  const warnings = [];
+  const hooks = [];
+  const ctx = {
+    agent: {
+      transform: async (fn) => {
+        fn({ add: (agent) => registeredAgents.push(agent.id) });
+      },
+    },
+    session: {
+      hook: async (name) => hooks.push(name),
+      get: async ({ sessionID }) => ({ id: sessionID }),
+    },
+  };
+
+  await setup(ctx, {
+    logger: { error: () => {}, warn: (...args) => warnings.push(args) },
+    useChildCache: false,
+  });
+
+  assert.equal(registeredAgents.length, 6);
+  assert.deepEqual(hooks, SESSION_HOOK_NAMES);
+  assert.ok(warnings.some((args) => String(args[0]).includes('tool.transform')));
+});
+
+test('setup registers slice tools alongside agents and hooks', async () => {
+  const registeredAgents = [];
+  const registeredTools = [];
+  const hooks = new Map();
+  const ctx = {
+    agent: {
+      transform: async (fn) => {
+        fn({ add: (agent) => registeredAgents.push(agent.id) });
+      },
+    },
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (def) => registeredTools.push(def.name) });
+      },
+    },
+    session: {
+      hook: async (name, fn) => hooks.set(name, fn),
+      get: async ({ sessionID }) => ({ id: sessionID }),
+    },
+  };
+
+  await setup(ctx, {
+    logger: { error: () => {}, warn: () => {} },
+    useChildCache: false,
+  });
+
+  assert.equal(registeredAgents.length, 6);
+  assert.deepEqual(registeredTools, [
+    'sowa_slice_start',
+    'sowa_slice_resume',
+    'sowa_slice_close',
+    'sowa_slice_abort',
+    'sowa_slice_discard',
+    'sowa_slice_recover',
+    'sowa_slice_status',
+  ]);
+  assert.deepEqual([...hooks.keys()], SESSION_HOOK_NAMES);
+});
+
+test('setup isolates slice tool registration failures', async () => {
+  const registeredAgents = [];
+  const hooks = [];
+  const errors = [];
+  const ctx = {
+    agent: {
+      transform: async (fn) => {
+        fn({ add: (agent) => registeredAgents.push(agent.id) });
+      },
+    },
+    tool: {
+      transform: async () => {
+        throw new Error('tool registration rejected');
+      },
+    },
+    session: {
+      hook: async (name) => hooks.push(name),
+      get: async ({ sessionID }) => ({ id: sessionID }),
+    },
+  };
+
+  await assert.doesNotReject(() =>
+    setup(ctx, {
+      logger: { error: (...args) => errors.push(args), warn: () => {} },
+      useChildCache: false,
+    }),
+  );
+
+  assert.equal(registeredAgents.length, 6);
+  assert.deepEqual(hooks, SESSION_HOOK_NAMES);
+  assert.ok(errors.some((args) => String(args[0]).includes('slice tool registration failed')));
+});
+
+test('createSliceGuard returns without session lookup when no slice is bound', async () => {
+  let lookedUp = false;
+  const guard = createSliceGuard({
+    ctx: {
+      session: {
+        get: async () => {
+          lookedUp = true;
+          return { id: 's-1', directory: '/tmp' };
+        },
+        move: async () => {},
+      },
+    },
+    logger: { error: () => {}, warn: () => {} },
+    deps: {
+      mainRoot: '/tmp/sowa-guard-repo',
+      isSessionBound: async () => false,
+    },
+  });
+  await guard({ sessionID: 's-1' });
+  assert.equal(lookedUp, false);
+});
+
+test('registerSliceTools returns empty without ctx.tool.transform and does not break setup', async () => {
+  const warns = [];
+  const result = await registerSliceTools(
+    {},
+    { logger: { error: () => {}, warn: (...args) => warns.push(args) } },
+  );
+  assert.deepEqual(result.registered, []);
+  assert.ok(warns.length > 0);
 });

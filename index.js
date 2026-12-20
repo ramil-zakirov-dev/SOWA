@@ -2,14 +2,19 @@
  * SOWA (Superpowers OpenCode Workflow Agents) — OpenCode V2 plugin.
  *
  * Pure ESM JavaScript with zero runtime dependencies.
- * Registers six workflow subagents via `ctx.agent.transform` and injects the
- * workflow bootstrap into top-level sessions via `ctx.session.hook` on
- * `context`, `compaction`, and `generate` so prefix caching stays aligned.
+ * Registers six workflow subagents via `ctx.agent.transform`, seven slice
+ * lifecycle tools via `ctx.tool.transform`, and session hooks on `context`,
+ * `compaction`, and `generate` that guard bound slice sessions and inject the
+ * workflow bootstrap while keeping prefix caching aligned.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SliceError } from './scripts/slice/errors.mjs';
+import * as gitModule from './scripts/slice/git.mjs';
+import * as lifecycleModule from './scripts/slice/lifecycle.mjs';
+import * as stateModule from './scripts/slice/state.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_AGENTS_DIR = path.join(__dirname, 'agents');
@@ -21,6 +26,27 @@ export const SESSION_HOOK_NAMES = ['context', 'compaction', 'generate'];
 const CHILD_SESSION_CACHE_MAX = 512;
 const _childSessionCache = new Map();
 const _bootstrapCache = new Map();
+const CLI_PLACEHOLDER = '{{SOWA_CLI}}';
+
+const isPlainObject = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
+
+const describeErrorValue = (value) => {
+  if (value instanceof Error) return value.message;
+  if (typeof value === 'string') return value;
+  if (isPlainObject(value)) {
+    if (typeof value.message === 'string') return value.message;
+    if (typeof value.error === 'string') return value.error;
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+};
 
 const unquote = (value) => value.replace(/^(["'])([\s\S]*)\1$/, '$2');
 
@@ -106,10 +132,34 @@ export function parseAgentMarkdown(raw, id) {
 }
 
 /**
+ * Resolve the deterministic node invocation for the slice CLI under a SOWA root.
+ */
+export function resolveCliInvocation(sowaRoot = __dirname) {
+  const root = sowaRoot === undefined || sowaRoot === null ? __dirname : sowaRoot;
+  if (!isNonEmptyString(root)) {
+    throw new Error('resolveCliInvocation requires a non-empty SOWA root path');
+  }
+  const cliPath = path.resolve(root, 'scripts', 'slice.mjs');
+  return `node "${cliPath}"`;
+}
+
+const resolveCliForLoadOptions = (options) => {
+  if (isPlainObject(options) && isNonEmptyString(options.cliInvocation)) {
+    return options.cliInvocation;
+  }
+  const sowaRoot = isPlainObject(options) ? options.sowaRoot : undefined;
+  return resolveCliInvocation(sowaRoot);
+};
+
+const replaceCliPlaceholder = (text, cliInvocation) =>
+  text.includes(CLI_PLACEHOLDER) ? text.split(CLI_PLACEHOLDER).join(cliInvocation) : text;
+
+/**
  * Load all `*.md` agent definitions from `agentsDir` in deterministic order.
  */
-export function loadAgents(agentsDir = DEFAULT_AGENTS_DIR) {
+export function loadAgents(agentsDir = DEFAULT_AGENTS_DIR, options = {}) {
   if (!fs.existsSync(agentsDir)) return [];
+  const cliInvocation = resolveCliForLoadOptions(options);
 
   return fs
     .readdirSync(agentsDir, { withFileTypes: true })
@@ -118,24 +168,27 @@ export function loadAgents(agentsDir = DEFAULT_AGENTS_DIR) {
     .map((entry) => {
       const id = entry.name.slice(0, -3);
       const raw = fs.readFileSync(path.join(agentsDir, entry.name), 'utf8');
-      return parseAgentMarkdown(raw, id);
+      return parseAgentMarkdown(replaceCliPlaceholder(raw, cliInvocation), id);
     });
 }
 
 /**
  * Load and cache the workflow bootstrap string wrapped in a stable marker.
  */
-export function loadWorkflowBootstrap(workflowPath = DEFAULT_WORKFLOW_PATH) {
-  if (_bootstrapCache.has(workflowPath)) {
-    return _bootstrapCache.get(workflowPath);
+export function loadWorkflowBootstrap(workflowPath = DEFAULT_WORKFLOW_PATH, options = {}) {
+  const cliInvocation = resolveCliForLoadOptions(options);
+  const cacheKey = `${workflowPath}\0${cliInvocation}`;
+  if (_bootstrapCache.has(cacheKey)) {
+    return _bootstrapCache.get(cacheKey);
   }
   if (!fs.existsSync(workflowPath)) {
-    _bootstrapCache.set(workflowPath, null);
+    _bootstrapCache.set(cacheKey, null);
     return null;
   }
-  const body = fs.readFileSync(workflowPath, 'utf8').trim();
+  const raw = fs.readFileSync(workflowPath, 'utf8');
+  const body = replaceCliPlaceholder(raw, cliInvocation).trim();
   const bootstrap = body ? `${BOOTSTRAP_MARKER}\n${body}` : null;
-  _bootstrapCache.set(workflowPath, bootstrap);
+  _bootstrapCache.set(cacheKey, bootstrap);
   return bootstrap;
 }
 
@@ -258,6 +311,675 @@ export function createBootstrapHook({
   };
 }
 
+const wrapSliceToolError = (err, toolName) => {
+  if (err instanceof SliceError) return err;
+  const detail = err instanceof Error ? err.message : String(err);
+  return new Error(`${toolName} failed: ${detail}`);
+};
+
+const SESSION_LOOKUP_UNAVAILABLE =
+  'ctx.session.get is unavailable; cannot read the session directory';
+const SESSION_MOVE_UNAVAILABLE =
+  'ctx.session.move is unavailable; cannot move the session';
+
+/**
+ * Build a lifecycle session adapter over the OpenCode V2 plugin session API.
+ * Session lookup results may be wrapped as `{ data: session }` or returned
+ * directly; identity and directory are validated before use.
+ */
+export function createSessionController(ctx) {
+  return {
+    async getDirectory(sessionId) {
+      if (!isNonEmptyString(sessionId)) {
+        throw new Error('Session directory lookup requires a non-empty session id');
+      }
+      const sessionApi = ctx?.session;
+      if (!sessionApi || typeof sessionApi.get !== 'function') {
+        throw new Error(SESSION_LOOKUP_UNAVAILABLE);
+      }
+      const result = await Promise.resolve(sessionApi.get({ sessionID: sessionId }));
+      if (!isPlainObject(result)) {
+        throw new Error('Session lookup returned no usable record');
+      }
+      if (result.error != null) {
+        throw new Error(`Session lookup failed: ${describeErrorValue(result.error)}`);
+      }
+      if (result.response && result.response.ok === false) {
+        throw new Error(
+          `Session lookup failed: ${describeErrorValue(
+            result.response.error ?? result.response,
+          )}`,
+        );
+      }
+      const session = 'data' in result ? result.data : result;
+      if (!isPlainObject(session)) {
+        throw new Error('Session lookup returned no usable session record');
+      }
+      if (session.id !== sessionId) {
+        throw new Error(
+          `Session lookup returned an invalid session identity for "${sessionId}"`,
+        );
+      }
+      if (!isNonEmptyString(session.directory)) {
+        throw new Error(
+          `Session lookup returned an invalid directory for session "${sessionId}"`,
+        );
+      }
+      return session.directory;
+    },
+    async move(sessionId, directory) {
+      if (!isNonEmptyString(sessionId)) {
+        throw new Error('Session move requires a non-empty session id');
+      }
+      if (!isNonEmptyString(directory)) {
+        throw new Error('Session move requires a non-empty target directory');
+      }
+      const sessionApi = ctx?.session;
+      if (!sessionApi || typeof sessionApi.move !== 'function') {
+        throw new Error(SESSION_MOVE_UNAVAILABLE);
+      }
+      const result = await Promise.resolve(
+        sessionApi.move({ sessionID: sessionId, directory }),
+      );
+      if (isPlainObject(result)) {
+        if (result.error != null) {
+          throw new Error(`Session move failed: ${describeErrorValue(result.error)}`);
+        }
+        if (result.response && result.response.ok === false) {
+          throw new Error(
+            `Session move failed: ${describeErrorValue(
+              result.response.error ?? result.response,
+            )}`,
+          );
+        }
+        if (result.ok === false) {
+          throw new Error(`Session move failed: ${describeErrorValue(result)}`);
+        }
+      }
+    },
+  };
+}
+
+const resolveToolProjectRoot = (context, deps) => {
+  for (const candidate of [
+    context?.worktree,
+    context?.directory,
+    context?.cwd,
+    deps?.projectRoot,
+    deps?.cwd,
+  ]) {
+    if (isNonEmptyString(candidate)) return candidate;
+  }
+  return process.cwd();
+};
+
+const validateMainRootValue = (raw, source) => {
+  if (!isNonEmptyString(raw)) {
+    throw new Error(`Failed to resolve the repository main root (${source})`);
+  }
+  return path.resolve(raw);
+};
+
+const resolveToolMainRoot = async (context, deps) => {
+  if (isNonEmptyString(deps?.mainRoot)) return path.resolve(deps.mainRoot);
+  const projectRoot = resolveToolProjectRoot(context, deps);
+  if (typeof deps?.mainRoot === 'function') {
+    const raw = await Promise.resolve(deps.mainRoot(projectRoot));
+    return validateMainRootValue(raw, 'deps.mainRoot');
+  }
+  if (typeof deps?.resolveMainRoot === 'function') {
+    const raw = await Promise.resolve(deps.resolveMainRoot(projectRoot));
+    return validateMainRootValue(raw, 'deps.resolveMainRoot');
+  }
+  const raw = await Promise.resolve(gitModule.resolveMainRoot(projectRoot));
+  return validateMainRootValue(raw, 'git resolveMainRoot');
+};
+
+const createToolSessionController = (ctx, deps) => {
+  if (
+    isPlainObject(deps?.sessionController) &&
+    typeof deps.sessionController.getDirectory === 'function' &&
+    typeof deps.sessionController.move === 'function'
+  ) {
+    return deps.sessionController;
+  }
+  if (
+    deps?.session &&
+    typeof deps.session.getDirectory === 'function' &&
+    typeof deps.session.move === 'function'
+  ) {
+    return deps.session;
+  }
+  if (deps?.session && typeof deps.session === 'object') {
+    return createSessionController({
+      ...(isPlainObject(ctx) ? ctx : {}),
+      session: deps.session,
+    });
+  }
+  return createSessionController(ctx);
+};
+
+const lifecycleExtrasFromDeps = (deps) => {
+  const extras = {};
+  if (deps?.env !== undefined) extras.env = deps.env;
+  if (deps?.stateHome !== undefined) extras.stateHome = deps.stateHome;
+  if (deps?.lifecycleDeps !== undefined) extras.deps = deps.lifecycleDeps;
+  return extras;
+};
+
+const resolveLifecycleFunction = (deps, name) => {
+  if (isPlainObject(deps?.lifecycle) && typeof deps.lifecycle[name] === 'function') {
+    return deps.lifecycle[name];
+  }
+  if (typeof deps?.[name] === 'function') return deps[name];
+  if (typeof lifecycleModule[name] === 'function') return lifecycleModule[name];
+  throw new Error(`Lifecycle operation "${name}" is unavailable`);
+};
+
+const readToolSessionId = (context) => {
+  for (const candidate of [context?.sessionID, context?.sessionId, context?.session?.id]) {
+    if (isNonEmptyString(candidate)) return candidate;
+  }
+  return null;
+};
+
+const assertToolInputObject = (input, toolName) => {
+  if (!isPlainObject(input)) {
+    throw new Error(`${toolName} requires an input object`);
+  }
+};
+
+const requireToolString = (input, key, toolName) => {
+  if (!isNonEmptyString(input[key])) {
+    throw new Error(`${toolName} requires a non-empty string "${key}"`);
+  }
+  return input[key];
+};
+
+const optionalToolString = (input, key, toolName) => {
+  if (input[key] === undefined) return undefined;
+  if (!isNonEmptyString(input[key])) {
+    throw new Error(`${toolName} option "${key}" must be a non-empty string`);
+  }
+  return input[key];
+};
+
+const requireToolSessionId = (context, toolName) => {
+  const sessionId = readToolSessionId(context);
+  if (!sessionId) {
+    throw new Error(`${toolName} requires a session context with context.sessionID`);
+  }
+  return sessionId;
+};
+
+const formatSliceRecordResult = (actionLabel, requestedSliceId, result) => {
+  if (isPlainObject(result) && result.deleted === true) {
+    return `Slice ${requestedSliceId}: ${actionLabel}; record removed`;
+  }
+  if (!isPlainObject(result)) {
+    return `Slice ${requestedSliceId}: ${actionLabel} completed`;
+  }
+  const sliceId = isNonEmptyString(result.sliceId) ? result.sliceId : requestedSliceId;
+  const phase = isNonEmptyString(result.phase) ? result.phase : 'unknown';
+  const lines = [`Slice ${sliceId}: phase ${phase}`];
+  if (isPlainObject(result.pendingMove)) {
+    const pending = result.pendingMove;
+    const reason = isNonEmptyString(pending.reason) ? pending.reason : 'move';
+    const target = isNonEmptyString(pending.targetDirectory)
+      ? pending.targetDirectory
+      : 'unknown';
+    lines.push(`Pending move: ${reason} -> ${target}`);
+  }
+  if (isNonEmptyString(result.sessionId)) lines.push(`Session: ${result.sessionId}`);
+  if (isNonEmptyString(result.worktreePath)) lines.push(`Worktree: ${result.worktreePath}`);
+  if (isNonEmptyString(result.branch)) lines.push(`Branch: ${result.branch}`);
+  return lines.join('\n');
+};
+
+const sliceIdInputSchema = () => ({
+  type: 'object',
+  properties: {
+    sliceId: {
+      type: 'string',
+      minLength: 1,
+      description: 'Slice id of the existing slice',
+    },
+  },
+  required: ['sliceId'],
+  additionalProperties: false,
+});
+
+const createStartToolDefinition = ({ ctx, deps }) => ({
+  name: 'sowa_slice_start',
+  description:
+    'Start an isolated slice from new untracked spec and plan files, move this session into the slice worktree, and return the canonical slice id.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      spec: {
+        type: 'string',
+        minLength: 1,
+        description: 'Path to the spec file relative to the main checkout, or absolute',
+      },
+      plan: {
+        type: 'string',
+        minLength: 1,
+        description: 'Path to the plan file relative to the main checkout, or absolute',
+      },
+      sliceId: {
+        type: 'string',
+        minLength: 1,
+        description: 'Optional explicit slice id; the canonical id is returned',
+      },
+    },
+    required: ['spec', 'plan'],
+    additionalProperties: false,
+  },
+  async execute(input, context) {
+    try {
+      assertToolInputObject(input, 'sowa_slice_start');
+      const spec = requireToolString(input, 'spec', 'sowa_slice_start');
+      const plan = requireToolString(input, 'plan', 'sowa_slice_start');
+      const sliceId = optionalToolString(input, 'sliceId', 'sowa_slice_start');
+      const sessionId = requireToolSessionId(context, 'sowa_slice_start');
+      const mainRoot = await resolveToolMainRoot(context, deps);
+      const request = {
+        mainRoot,
+        specPath: path.resolve(mainRoot, spec),
+        planPath: path.resolve(mainRoot, plan),
+        sessionId,
+        session: createToolSessionController(ctx, deps),
+        ...lifecycleExtrasFromDeps(deps),
+      };
+      if (sliceId !== undefined) request.sliceId = sliceId;
+      const startSliceFn = resolveLifecycleFunction(deps, 'startSlice');
+      const result = await Promise.resolve(startSliceFn(request));
+      if (!isPlainObject(result) || !isNonEmptyString(result.sliceId)) {
+        throw new Error('sowa_slice_start did not return a canonical slice id');
+      }
+      return formatSliceRecordResult('started', result.sliceId, result);
+    } catch (err) {
+      throw wrapSliceToolError(err, 'sowa_slice_start');
+    }
+  },
+});
+
+const createSliceActionToolDefinition = ({
+  ctx,
+  deps,
+  toolName,
+  description,
+  lifecycleName,
+  actionLabel,
+}) => ({
+  name: toolName,
+  description,
+  inputSchema: sliceIdInputSchema(),
+  async execute(input, context) {
+    try {
+      assertToolInputObject(input, toolName);
+      const sliceId = requireToolString(input, 'sliceId', toolName);
+      const sessionId = requireToolSessionId(context, toolName);
+      const mainRoot = await resolveToolMainRoot(context, deps);
+      const lifecycleFn = resolveLifecycleFunction(deps, lifecycleName);
+      const result = await Promise.resolve(
+        lifecycleFn({
+          mainRoot,
+          sliceId,
+          sessionId,
+          session: createToolSessionController(ctx, deps),
+          ...lifecycleExtrasFromDeps(deps),
+        }),
+      );
+      return formatSliceRecordResult(actionLabel, sliceId, result);
+    } catch (err) {
+      throw wrapSliceToolError(err, toolName);
+    }
+  },
+});
+
+const createDiscardToolDefinition = ({ ctx, deps }) => ({
+  name: 'sowa_slice_discard',
+  description:
+    'Discard an unmerged slice without merging, destroying its worktree, branch, sandbox volumes, portproxy rules, and records.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      sliceId: {
+        type: 'string',
+        minLength: 1,
+        description: 'Slice id of the unmerged slice to discard',
+      },
+      force: {
+        type: 'boolean',
+        description: 'Allow discarding a dirty worktree',
+      },
+    },
+    required: ['sliceId'],
+    additionalProperties: false,
+  },
+  async execute(input, context) {
+    try {
+      assertToolInputObject(input, 'sowa_slice_discard');
+      const sliceId = requireToolString(input, 'sliceId', 'sowa_slice_discard');
+      if (input.force !== undefined && typeof input.force !== 'boolean') {
+        throw new Error('sowa_slice_discard option "force" must be a boolean');
+      }
+      const sessionId = requireToolSessionId(context, 'sowa_slice_discard');
+      const mainRoot = await resolveToolMainRoot(context, deps);
+      const request = {
+        mainRoot,
+        sliceId,
+        sessionId,
+        session: createToolSessionController(ctx, deps),
+        ...lifecycleExtrasFromDeps(deps),
+      };
+      if (input.force !== undefined) request.force = input.force;
+      const discardSliceFn = resolveLifecycleFunction(deps, 'discardSlice');
+      const result = await Promise.resolve(discardSliceFn(request));
+      return formatSliceRecordResult('discarded', sliceId, result);
+    } catch (err) {
+      throw wrapSliceToolError(err, 'sowa_slice_discard');
+    }
+  },
+});
+
+const createStatusToolDefinition = ({ deps }) => ({
+  name: 'sowa_slice_status',
+  description:
+    'Return slice status rows as JSON; omit sliceId to list all recorded slices or pass sliceId for one slice.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      sliceId: {
+        type: 'string',
+        minLength: 1,
+        description: 'Optional slice id for a single status row',
+      },
+    },
+    required: [],
+    additionalProperties: false,
+  },
+  async execute(input, context) {
+    try {
+      assertToolInputObject(input, 'sowa_slice_status');
+      const sliceId = optionalToolString(input, 'sliceId', 'sowa_slice_status');
+      const mainRoot = await resolveToolMainRoot(context, deps);
+      const request = {
+        mainRoot,
+        ...(sliceId !== undefined ? { sliceId } : {}),
+        ...lifecycleExtrasFromDeps(deps),
+      };
+      const listStatusFn = resolveLifecycleFunction(deps, 'listStatus');
+      const listed = await Promise.resolve(listStatusFn(request));
+      const rows = Array.isArray(listed) ? listed : isPlainObject(listed) ? [listed] : [];
+      if (sliceId !== undefined) {
+        if (rows.length === 0) {
+          throw new Error(`Slice "${sliceId}" does not exist`);
+        }
+        return JSON.stringify(rows[0], null, 2);
+      }
+      return JSON.stringify(rows, null, 2);
+    } catch (err) {
+      throw wrapSliceToolError(err, 'sowa_slice_status');
+    }
+  },
+});
+
+const buildSliceToolDefinitions = ({ ctx, deps }) => [
+  createStartToolDefinition({ ctx, deps }),
+  createSliceActionToolDefinition({
+    ctx,
+    deps,
+    toolName: 'sowa_slice_resume',
+    description:
+      'Reattach this session to an active or aborted slice worktree and ensure its sandbox stack and portproxy rules are running.',
+    lifecycleName: 'resumeSlice',
+    actionLabel: 'resumed',
+  }),
+  createSliceActionToolDefinition({
+    ctx,
+    deps,
+    toolName: 'sowa_slice_close',
+    description:
+      'Close an active slice after verification passes by fast-forward merging its branch and applying the configured teardown.',
+    lifecycleName: 'closeSlice',
+    actionLabel: 'closed',
+  }),
+  createSliceActionToolDefinition({
+    ctx,
+    deps,
+    toolName: 'sowa_slice_abort',
+    description:
+      'Abort an active slice before verification without merging and apply the configured failed-slice teardown.',
+    lifecycleName: 'abortSlice',
+    actionLabel: 'aborted',
+  }),
+  createDiscardToolDefinition({ ctx, deps }),
+  createSliceActionToolDefinition({
+    ctx,
+    deps,
+    toolName: 'sowa_slice_recover',
+    description:
+      'Reconcile an interrupted slice transition idempotently from its persisted phase and cleanup checkpoints.',
+    lifecycleName: 'recoverSlice',
+    actionLabel: 'recovered',
+  }),
+  createStatusToolDefinition({ deps }),
+];
+
+/**
+ * Register the slice lifecycle tools through the OpenCode V2 tool transform API.
+ * Registration failures are isolated per tool; a missing tool API only warns.
+ */
+export async function registerSliceTools(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const logger = opts.logger ?? console;
+  const deps = isPlainObject(opts.deps) ? opts.deps : {};
+  if (!ctx?.tool || typeof ctx.tool.transform !== 'function') {
+    logger.warn?.('[sowa] ctx.tool.transform is unavailable; skipping slice tool registration');
+    return { registered: [] };
+  }
+
+  const registered = [];
+  const definitions = buildSliceToolDefinitions({ ctx, deps });
+  const transformResult = await ctx.tool.transform((draft) => {
+    if (!draft || typeof draft.add !== 'function') {
+      logger.warn?.('[sowa] tool draft API unsupported; skipped slice tool registration');
+      return;
+    }
+    for (const definition of definitions) {
+      try {
+        draft.add(definition);
+        registered.push(definition.name);
+      } catch (err) {
+        logger.error?.(
+          `[sowa] slice tool "${definition.name}" rejected by host, skipping:`,
+          err,
+        );
+      }
+    }
+  });
+
+  const result = { registered };
+  if (typeof transformResult === 'function') {
+    result.dispose = transformResult;
+  } else if (isPlainObject(transformResult) && typeof transformResult.dispose === 'function') {
+    result.dispose = () => transformResult.dispose();
+  }
+  return result;
+}
+
+const readGuardSessionId = (event) => {
+  for (const candidate of [event?.sessionID, event?.session?.id]) {
+    if (isNonEmptyString(candidate)) return candidate;
+  }
+  return null;
+};
+
+const resolveGuardProjectRoot = (ctx, event, deps) => {
+  for (const candidate of [
+    ctx?.worktree,
+    ctx?.directory,
+    deps?.projectRoot,
+    deps?.cwd,
+    event?.directory,
+  ]) {
+    if (isNonEmptyString(candidate)) return candidate;
+  }
+  return process.cwd();
+};
+
+const resolveGuardMainRoot = async (ctx, event, deps) => {
+  if (isNonEmptyString(deps?.mainRoot)) return path.resolve(deps.mainRoot);
+  const projectRoot = resolveGuardProjectRoot(ctx, event, deps);
+  if (typeof deps?.mainRoot === 'function') {
+    const raw = await Promise.resolve(deps.mainRoot(projectRoot));
+    return validateMainRootValue(raw, 'deps.mainRoot');
+  }
+  if (typeof deps?.resolveMainRoot === 'function') {
+    const raw = await Promise.resolve(deps.resolveMainRoot(projectRoot));
+    return validateMainRootValue(raw, 'deps.resolveMainRoot');
+  }
+  try {
+    const raw = await Promise.resolve(gitModule.resolveMainRoot(projectRoot));
+    return validateMainRootValue(raw, 'git resolveMainRoot');
+  } catch {
+    return null;
+  }
+};
+
+const createGuardSessionAdapter = (ctx, deps) => {
+  if (
+    isPlainObject(deps?.sessionController) &&
+    typeof deps.sessionController.getDirectory === 'function' &&
+    typeof deps.sessionController.move === 'function'
+  ) {
+    return deps.sessionController;
+  }
+  if (
+    deps?.session &&
+    typeof deps.session.getDirectory === 'function' &&
+    typeof deps.session.move === 'function'
+  ) {
+    return deps.session;
+  }
+  if (deps?.session && typeof deps.session === 'object') {
+    return createSessionController({
+      ...(isPlainObject(ctx) ? ctx : {}),
+      session: deps.session,
+    });
+  }
+  return createSessionController(ctx);
+};
+
+const isSessionBoundToSlice = async ({ mainRoot, sessionId, deps }) => {
+  if (typeof deps?.isSessionBound === 'function') {
+    return Boolean(await Promise.resolve(deps.isSessionBound({ mainRoot, sessionId })));
+  }
+
+  let commonDir = deps?.commonDir;
+  if (!isNonEmptyString(commonDir)) {
+    const getCommonDirFn =
+      typeof deps?.getGitCommonDir === 'function'
+        ? deps.getGitCommonDir
+        : gitModule.getGitCommonDir;
+    try {
+      commonDir = await Promise.resolve(getCommonDirFn(mainRoot));
+    } catch {
+      return false;
+    }
+  }
+  if (!isNonEmptyString(commonDir)) return false;
+
+  const resolvePathsFn =
+    typeof deps?.resolveStatePaths === 'function'
+      ? deps.resolveStatePaths
+      : stateModule.resolveStatePaths;
+  const paths = await Promise.resolve(resolvePathsFn(mainRoot, { commonDir }));
+  const listSlicesFn =
+    typeof deps?.listSlices === 'function'
+      ? deps.listSlices
+      : isPlainObject(deps?.lifecycle) && typeof deps.lifecycle.listSlices === 'function'
+        ? deps.lifecycle.listSlices
+        : stateModule.listSlices;
+  const records = await Promise.resolve(listSlicesFn(paths));
+  if (!Array.isArray(records)) return false;
+  return records.some((record) => {
+    if (!isPlainObject(record)) return false;
+    if (record.sessionId === sessionId) return true;
+    return (
+      isPlainObject(record.pendingMove) && record.pendingMove.sessionId === sessionId
+    );
+  });
+};
+
+/**
+ * Create a session hook guard that validates a bound session boundary before
+ * generation continues and throws blocking errors without swallowing them.
+ */
+export function createSliceGuard({ ctx, logger = console, deps = {} } = {}) {
+  const guardDeps = isPlainObject(deps) ? deps : {};
+
+  return async (event) => {
+    const sessionId = readGuardSessionId(event);
+    if (!sessionId) return;
+
+    const mainRoot = await resolveGuardMainRoot(ctx, event, guardDeps);
+    if (!mainRoot) return;
+
+    const bound = await isSessionBoundToSlice({
+      mainRoot,
+      sessionId,
+      deps: guardDeps,
+    });
+    if (!bound) return;
+
+    const session = createGuardSessionAdapter(ctx, guardDeps);
+    let directory;
+    try {
+      directory = await Promise.resolve(session.getDirectory(sessionId));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Slice session guard blocked session "${sessionId}": cannot read the session directory (${detail}). Resolve the session lookup or run slice recover.`,
+      );
+    }
+    if (!isNonEmptyString(directory)) {
+      throw new Error(
+        `Slice session guard blocked session "${sessionId}": the session directory is unavailable. Resolve the session directory or run slice recover.`,
+      );
+    }
+
+    const handleBoundaryFn =
+      isPlainObject(guardDeps.lifecycle) &&
+      typeof guardDeps.lifecycle.handleSessionBoundary === 'function'
+        ? guardDeps.lifecycle.handleSessionBoundary
+        : typeof guardDeps.handleSessionBoundary === 'function'
+          ? guardDeps.handleSessionBoundary
+          : lifecycleModule.handleSessionBoundary;
+    const request = {
+      mainRoot,
+      sessionId,
+      directory,
+      env: guardDeps.env,
+      stateHome: guardDeps.stateHome,
+      session,
+      deps: guardDeps.lifecycleDeps,
+    };
+
+    let result;
+    try {
+      result = await Promise.resolve(handleBoundaryFn(request));
+    } catch (err) {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+    if (isPlainObject(result) && isNonEmptyString(result.blocked)) {
+      throw new Error(result.blocked);
+    }
+  };
+}
+
 /**
  * OpenCode V2 plugin setup entry point.
  */
@@ -270,20 +992,40 @@ export async function setup(ctx, options = {}) {
   const logger = options.logger ?? console;
   const agentsDir = options.agentsDir ?? DEFAULT_AGENTS_DIR;
   const workflowPath = options.workflowPath ?? DEFAULT_WORKFLOW_PATH;
+  const sowaRoot = options.sowaRoot ?? __dirname;
+  const deps = isPlainObject(options.deps) ? options.deps : {};
 
   try {
-    const agents = loadAgents(agentsDir);
+    const agents = loadAgents(agentsDir, { sowaRoot });
     await registerAgents(ctx, agents, { logger });
   } catch (err) {
     logger.error('[sowa] agent registration failed:', err);
   }
 
-  const hook = createBootstrapHook({
+  try {
+    await registerSliceTools(ctx, { sowaRoot, logger, deps });
+  } catch (err) {
+    logger.error('[sowa] slice tool registration failed:', err);
+  }
+
+  const bootstrapHook = createBootstrapHook({
     ctx,
-    getBootstrap: () => loadWorkflowBootstrap(workflowPath),
+    getBootstrap: () => loadWorkflowBootstrap(workflowPath, { sowaRoot }),
     useChildCache: options.useChildCache ?? true,
     logger,
   });
+
+  let guard = null;
+  try {
+    guard = createSliceGuard({ ctx, logger, deps });
+  } catch (err) {
+    logger.error('[sowa] slice session guard creation failed:', err);
+  }
+
+  const hook = async (event) => {
+    if (guard) await guard(event);
+    await bootstrapHook(event);
+  };
 
   for (const hookName of SESSION_HOOK_NAMES) {
     try {
