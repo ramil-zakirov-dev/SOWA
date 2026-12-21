@@ -832,79 +832,30 @@ const cleanupDerivedComposeExclude = async (
   );
 };
 
-const regenerationFailedError = (sliceId, derivedRel, err) => {
-  const detail = err instanceof Error ? err.message : String(err);
-  const label = derivedRel ?? '(unknown)';
-  return new SliceError(
-    `Cannot regenerate generated compose file "${label}" for slice "${sliceId}" during rollback: ${detail}. Worktree and state were kept in phase rolling_back; restore the original compose file and run slice recover --slice ${sliceId}.`,
-    {
-      code: 'COMPOSE_DERIVED_REGENERATION_FAILED',
-      details: { sliceId, path: derivedRel ?? null, error: detail },
-    },
-  );
-};
-
 const ensureDerivedComposeForRollback = async (
   ctx,
   { mainRoot, paths, sliceId, record, sandboxRecord },
 ) => {
-  if (
-    !isPlainObject(sandboxRecord) ||
-    sandboxRecord.derivedComposeFile === undefined ||
-    sandboxRecord.derivedComposeFile === null
-  ) {
-    return;
+  if (!isPlainObject(sandboxRecord) || sandboxRecord.stackStatus === 'destroyed') {
+    return sandboxRecord;
   }
-  let derivedRel = null;
-  try {
-    derivedRel = normalizeRepoRelPath(sandboxRecord.derivedComposeFile);
-    if (!derivedRel) {
-      throw new Error('recorded derived compose path is invalid');
-    }
-    const worktreePath = recordWorktreePath(record, mainRoot, sliceId);
-    const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
-    if (lstatEntryExists(derivedAbs)) return;
-    const composeFile =
-      typeof sandboxRecord.composeFile === 'string' &&
-      sandboxRecord.composeFile.trim().length > 0
-        ? sandboxRecord.composeFile
-        : record?.config?.sandbox?.composeFile ?? record?.config?.sandbox?.compose_file;
-    if (typeof composeFile !== 'string' || composeFile.trim().length === 0) {
-      throw new Error('original compose file path is unavailable');
-    }
-    const projectName =
-      typeof sandboxRecord.projectName === 'string' &&
-      sandboxRecord.projectName.trim().length > 0
-        ? sandboxRecord.projectName
-        : ctx.config.composeProjectName(sliceId, mainRoot);
-    const derived = await Promise.resolve(
-      ctx.compose.deriveCompose({
-        root: worktreePath,
-        composeFile,
-        projectName,
-      }),
-    );
-    const resultRel = assertDerivedComposeResult(derived);
-    if (!sameNormalizedRepoRel(resultRel, derivedRel)) {
-      throw new Error(
-        `generated compose path "${resultRel}" does not match the recorded path "${derivedRel}"`,
-      );
-    }
-    if (!isPathInsideRoot(worktreePath, derived.derivedAbs)) {
-      throw new Error('generated compose path resolves outside the slice worktree');
-    }
-    await Promise.resolve(
-      withLocalExcludeLock(ctx, paths, async () => {
-        await Promise.resolve(ctx.git.ensureLocalExclude(worktreePath, derivedRel));
-      }),
-    );
-    if (lstatEntryExists(derivedAbs)) return;
-    writeDerivedComposeFileExclusive(derivedAbs, derived.content, derivedRel, {
-      skipIfExists: true,
-    });
-  } catch (err) {
-    throw regenerationFailedError(sliceId, derivedRel, err);
-  }
+  const projectName =
+    typeof sandboxRecord.projectName === 'string' &&
+    sandboxRecord.projectName.trim().length > 0
+      ? sandboxRecord.projectName
+      : ctx.config.composeProjectName(sliceId, mainRoot);
+  const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+    mainRoot,
+    paths,
+    sliceId,
+    record,
+    sandboxRecord,
+    worktreePath: recordWorktreePath(record, mainRoot, sliceId),
+    operation: 'rollback',
+    projectName,
+    onWritten: () => {},
+  });
+  return ensured.sandboxRecord;
 };
 
 const readRecordedDerivedPath = ({ source, record, field, sliceId }) => {
@@ -1774,12 +1725,12 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
         sessionConfirmed: true,
       });
 
-      const sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+      let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
       const hadSandboxRecord = Boolean(sandboxRecord);
       if (sandboxRecord) {
         persistRollbackProgress(ctx, paths, sliceId, { step: 'stop_sandbox' });
         if (sandboxRecord.stackStatus !== 'destroyed') {
-          await ensureDerivedComposeForRollback(ctx, {
+          sandboxRecord = await ensureDerivedComposeForRollback(ctx, {
             mainRoot,
             paths,
             sliceId,
@@ -1894,14 +1845,20 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
       );
       removeEmptySliceStateDir(paths, sliceId);
 
-      await cleanupDerivedComposeExclude(ctx, {
-        mainRoot,
-        paths,
-        sliceId,
-        record: current,
-        sandboxRecord,
-        worktreePath: recordWorktreePath(current, mainRoot, sliceId),
-      });
+      const rollbackCheckpoint = isPlainObject(current.cleanup?.rollback)
+        ? current.cleanup.rollback
+        : {};
+      if (rollbackCheckpoint.derivedComposeCleaned !== true) {
+        await cleanupDerivedComposeExclude(ctx, {
+          mainRoot,
+          paths,
+          sliceId,
+          record: current,
+          sandboxRecord,
+          worktreePath: recordWorktreePath(current, mainRoot, sliceId),
+        });
+        persistRollbackProgress(ctx, paths, sliceId, { derivedComposeCleaned: true });
+      }
 
       persistRollbackProgress(ctx, paths, sliceId, { step: 'delete_state' });
       ctx.state.deleteSlice(paths, sliceId);
@@ -5577,6 +5534,17 @@ const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
     if (hasSandboxWork) {
       if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
         await update({ step: 'stop_sandbox', mode: 'volumes' });
+        const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+          mainRoot,
+          paths,
+          sliceId,
+          record: current,
+          sandboxRecord,
+          worktreePath,
+          operation: 'discard',
+        });
+        current = ensured.record;
+        sandboxRecord = ensured.sandboxRecord;
         let stopped;
         try {
           stopped = await Promise.resolve(
@@ -5657,6 +5625,19 @@ const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
       await update({ worktreeRemoved: true, branchRemoved: true });
     }
 
+    if (checkpoint().derivedComposeCleaned !== true) {
+      await update({ step: 'cleanup_derived' });
+      await cleanupDerivedComposeExclude(ctx, {
+        mainRoot,
+        paths,
+        sliceId,
+        record: current,
+        sandboxRecord,
+        worktreePath,
+      });
+      await update({ derivedComposeCleaned: true });
+    }
+
     if (checkpoint().docsBackupDeleted !== true) {
       await update({ step: 'delete_docs_backup' });
       try {
@@ -5715,6 +5696,20 @@ export async function discardSlice(options = {}) {
     assertOperationsSessionAdapter(ctx, sliceId, snapshot, 'discard');
     if (!force) {
       const worktreePath = recordWorktreePath(snapshot, mainRoot, sliceId);
+      if (snapshot.sandboxEnabled === true && fs.existsSync(worktreePath)) {
+        await invokeWithLock(ctx, paths, sliceId, async () => {
+          const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+          await ensureDerivedComposeWithOwnershipLocked(ctx, {
+            mainRoot,
+            paths,
+            sliceId,
+            record: current,
+            sandboxRecord: ctx.state.readSandbox(paths, sliceId, null),
+            worktreePath,
+            operation: 'discard',
+          });
+        });
+      }
       let dirty;
       try {
         dirty = await Promise.resolve(ctx.git.getDirty(worktreePath));

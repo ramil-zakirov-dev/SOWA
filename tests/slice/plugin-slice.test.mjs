@@ -29,7 +29,12 @@ import {
   resolveStatePaths,
   writeSlice,
 } from '../../scripts/slice/state.mjs';
-import { abortSlice, closeSlice, startSlice } from '../../scripts/slice/lifecycle.mjs';
+import {
+  abortSlice,
+  closeSlice,
+  discardSlice,
+  startSlice,
+} from '../../scripts/slice/lifecycle.mjs';
 import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const SLICE_ID = 'demo-slice';
@@ -1726,6 +1731,120 @@ test('sowa_slice_close runs real lifecycle with derived compose and confirms ses
         call.op === 'move' &&
         call.sessionId === 'session-1' &&
         call.directory === path.resolve(fixture.repo),
+    ),
+    true,
+  );
+});
+
+test('sowa_slice_discard and sowa_slice_recover run real lifecycle with derived compose cleanup', async (t) => {
+  const registerTools = async (fixture, lifecycleDeps) => {
+    const definitions = new Map();
+    const ctx = {
+      tool: {
+        transform: async (fn) => {
+          fn({ add: (definition) => definitions.set(definition.name, definition) });
+        },
+      },
+    };
+    await registerSliceTools(ctx, {
+      logger: silentLogger,
+      deps: {
+        mainRoot: fixture.repo,
+        env: fixture.env,
+        stateHome: fixture.stateHome,
+        lifecycleDeps,
+        sessionController: fixture.session,
+      },
+    });
+    return definitions;
+  };
+
+  const discardFixture = await setupDerivedSliceFixture(t, { withSession: true });
+  const expectedContent = fs.readFileSync(discardFixture.derivedPath, 'utf8');
+  fs.rmSync(discardFixture.derivedPath, { force: true });
+  let stopSawContent = null;
+  const discardDeps = {
+    ...discardFixture.deps,
+    sandbox: {
+      ...discardFixture.deps.sandbox,
+      stopSandbox: (args) => {
+        stopSawContent = fs.existsSync(discardFixture.derivedPath)
+          ? fs.readFileSync(discardFixture.derivedPath, 'utf8')
+          : null;
+        return discardFixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+  const discardDefinitions = await registerTools(discardFixture, discardDeps);
+  const discardContent = readToolContent(
+    await discardDefinitions
+      .get('sowa_slice_discard')
+      .execute({ sliceId: discardFixture.sliceId, force: true }, { sessionID: 'session-1' }),
+  );
+
+  assert.match(discardContent, /discarded|removed/i);
+  assert.equal(stopSawContent, expectedContent);
+  assert.equal(discardFixture.exists(discardFixture.worktreePath), false);
+  assert.equal(discardFixture.exists(discardFixture.derivedPath), false);
+  assert.equal(discardFixture.readSliceRecord(), null);
+  assert.equal(discardFixture.readSandboxRecord(), null);
+  assert.equal(discardFixture.session.state.directory, path.resolve(discardFixture.repo));
+  const discardExcludeText = discardFixture.readExcludeText();
+  assert.equal(discardExcludeText.includes(discardFixture.derivedRel), false);
+  assert.equal(discardExcludeText.includes('# >>> sowa derived compose >>>'), false);
+
+  const recoverFixture = await setupDerivedSliceFixture(t, { withSession: true });
+  let cleanupAttempts = 0;
+  const failingDeps = {
+    ...recoverFixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        cleanupAttempts += 1;
+        if (cleanupAttempts === 1) throw new Error('exclude removal failed');
+        return removeLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      discardSlice({
+        mainRoot: recoverFixture.repo,
+        sliceId: SLICE_ID,
+        sessionId: 'session-1',
+        session: recoverFixture.session,
+        deps: failingDeps,
+      }),
+    /exclude removal failed|discard/i,
+  );
+  const failedRecord = recoverFixture.readSliceRecord();
+  assert.ok(failedRecord);
+  assert.equal(failedRecord.phase, 'discarding');
+  assert.equal(failedRecord.cleanup?.discard?.worktreeRemoved, true);
+  assert.notEqual(failedRecord.cleanup?.discard?.derivedComposeCleaned, true);
+  assert.equal(recoverFixture.session.state.directory, path.resolve(recoverFixture.repo));
+
+  const recoverDefinitions = await registerTools(recoverFixture, recoverFixture.deps);
+  const recoverContent = readToolContent(
+    await recoverDefinitions
+      .get('sowa_slice_recover')
+      .execute({ sliceId: SLICE_ID }, { sessionID: 'session-1' }),
+  );
+
+  assert.match(recoverContent, /recovered|removed/i);
+  assert.equal(recoverFixture.exists(recoverFixture.worktreePath), false);
+  assert.equal(recoverFixture.exists(recoverFixture.derivedPath), false);
+  assert.equal(recoverFixture.readSliceRecord(), null);
+  assert.equal(recoverFixture.readSandboxRecord(), null);
+  assert.equal(
+    fs.existsSync(recoverFixture.statePaths.docsBackupDir(SLICE_ID)),
+    false,
+  );
+  const recoverExcludeText = recoverFixture.readExcludeText();
+  assert.equal(recoverExcludeText.includes(recoverFixture.derivedRel), false);
+  assert.equal(recoverExcludeText.includes('# >>> sowa derived compose >>>'), false);
+  assert.equal(
+    recoverFixture.writeSnapshots.some(
+      (record) => record.cleanup?.discard?.derivedComposeCleaned === true,
     ),
     true,
   );

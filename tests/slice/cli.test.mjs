@@ -12,7 +12,13 @@ import {
   writeSandbox,
   writeSlice,
 } from '../../scripts/slice/state.mjs';
-import { abortSlice, closeSlice, resumeSlice } from '../../scripts/slice/lifecycle.mjs';
+import {
+  abortSlice,
+  closeSlice,
+  discardSlice,
+  recoverSlice,
+  resumeSlice,
+} from '../../scripts/slice/lifecycle.mjs';
 import { main, runCli } from '../../scripts/slice.mjs';
 import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
@@ -1019,6 +1025,107 @@ test('CLI slice close runs real lifecycle with derived compose and removes deriv
   assert.equal(excludeText.includes(fixture.derivedRel), false);
   assert.equal(excludeText.includes('# >>> sowa derived compose >>>'), false);
   assert.deepEqual(getDirty(fixture.repo), []);
+});
+
+test('CLI slice discard and recover run real lifecycle and clean derived/exclude state', async (t) => {
+  const discardFixture = await setupDerivedSliceFixture(t, {});
+  const expectedContent = fs.readFileSync(discardFixture.derivedPath, 'utf8');
+  fs.rmSync(discardFixture.derivedPath, { force: true });
+  let stopSawContent = null;
+  const discardDeps = {
+    ...discardFixture.deps,
+    sandbox: {
+      ...discardFixture.deps.sandbox,
+      stopSandbox: (args) => {
+        stopSawContent = fs.existsSync(discardFixture.derivedPath)
+          ? fs.readFileSync(discardFixture.derivedPath, 'utf8')
+          : null;
+        return discardFixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  const discardResult = await captureCli(
+    ['slice', 'discard', '--slice', discardFixture.sliceId, '--force'],
+    {
+      cwd: discardFixture.repo,
+      env: discardFixture.env,
+      stateHome: discardFixture.stateHome,
+      discardSlice: (request) =>
+        discardSlice({
+          ...request,
+          deps: discardDeps,
+        }),
+    },
+  );
+
+  assert.equal(discardResult.code, 0, discardResult.stderr);
+  assert.equal(discardResult.stderr, '');
+  assert.match(discardResult.stdout, /discarded|removed/i);
+  assert.equal(stopSawContent, expectedContent);
+  assert.equal(discardFixture.exists(discardFixture.worktreePath), false);
+  assert.equal(discardFixture.exists(discardFixture.derivedPath), false);
+  assert.equal(discardFixture.readSliceRecord(), null);
+  assert.equal(discardFixture.readSandboxRecord(), null);
+  const discardExcludeText = discardFixture.readExcludeText();
+  assert.equal(discardExcludeText.includes(discardFixture.derivedRel), false);
+  assert.equal(discardExcludeText.includes('# >>> sowa derived compose >>>'), false);
+  assert.deepEqual(getDirty(discardFixture.repo), []);
+
+  const recoverFixture = await setupDerivedSliceFixture(t, {});
+  let cleanupAttempts = 0;
+  const failingDeps = {
+    ...recoverFixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        cleanupAttempts += 1;
+        if (cleanupAttempts === 1) throw new Error('exclude removal failed');
+        return removeLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  await assert.rejects(
+    () =>
+      discardSlice({
+        mainRoot: recoverFixture.repo,
+        sliceId: recoverFixture.sliceId,
+        deps: failingDeps,
+      }),
+    /exclude removal failed|discard/i,
+  );
+  const failedRecord = recoverFixture.readSliceRecord();
+  assert.ok(failedRecord);
+  assert.equal(failedRecord.phase, 'discarding');
+  assert.equal(failedRecord.cleanup?.discard?.worktreeRemoved, true);
+  assert.notEqual(failedRecord.cleanup?.discard?.derivedComposeCleaned, true);
+  assert.equal(recoverFixture.readExcludeText().includes(recoverFixture.derivedRel), true);
+
+  const recoverResult = await captureCli(
+    ['slice', 'recover', '--slice', recoverFixture.sliceId],
+    {
+      cwd: recoverFixture.repo,
+      env: recoverFixture.env,
+      stateHome: recoverFixture.stateHome,
+      recoverSlice: (request) =>
+        recoverSlice({
+          ...request,
+          deps: recoverFixture.deps,
+        }),
+    },
+  );
+
+  assert.equal(recoverResult.code, 0, recoverResult.stderr);
+  assert.equal(recoverResult.stderr, '');
+  assert.match(recoverResult.stdout, /recovered|removed/i);
+  assert.equal(recoverFixture.exists(recoverFixture.worktreePath), false);
+  assert.equal(recoverFixture.exists(recoverFixture.derivedPath), false);
+  assert.equal(recoverFixture.readSliceRecord(), null);
+  assert.equal(recoverFixture.readSandboxRecord(), null);
+  assert.equal(fs.existsSync(recoverFixture.statePaths.docsBackupDir(recoverFixture.sliceId)), false);
+  const recoverExcludeText = recoverFixture.readExcludeText();
+  assert.equal(recoverExcludeText.includes(recoverFixture.derivedRel), false);
+  assert.equal(recoverExcludeText.includes('# >>> sowa derived compose >>>'), false);
+  assert.deepEqual(getDirty(recoverFixture.repo), []);
 });
 
 test('CLI module exports runCli and main', () => {

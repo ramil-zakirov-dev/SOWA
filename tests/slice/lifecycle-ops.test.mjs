@@ -17,6 +17,7 @@ import {
 import {
   allocateSandbox as realAllocateSandbox,
   releaseSandboxAllocation as realReleaseSandboxAllocation,
+  stopSandbox as realStopSandbox,
 } from '../../scripts/slice/sandbox.mjs';
 import * as stateModule from '../../scripts/slice/state.mjs';
 import {
@@ -1244,6 +1245,446 @@ test('discardSlice returns the bound session to main before removing worktree, b
   assert.ok(stopIndex > moveIndex, `events: ${activeEvents.join(', ')}`);
   const phases = activeFixture.writeSnapshots.map((record) => record.phase);
   assert.ok(phases.includes('discarding'));
+});
+
+test('discardSlice repairs a lost exclude entry before the non-force cleanliness gate and still rejects real dirty worktrees', async (t) => {
+  const cleanFixture = await setupDerivedSliceFixture(t, {});
+  realRemoveLocalExclude(cleanFixture.repo, cleanFixture.derivedRel);
+  assert.equal(cleanFixture.readExcludeText().includes(cleanFixture.derivedRel), false);
+  const cleanGateObservations = [];
+  const cleanDeps = {
+    ...cleanFixture.deps,
+    git: {
+      getDirty: (root) => {
+        if (path.resolve(root) === path.resolve(cleanFixture.worktreePath)) {
+          const excludeText = cleanFixture.readExcludeText();
+          cleanGateObservations.push(excludeText);
+          assert.match(excludeText, /# >>> sowa derived compose >>>/);
+          assert.ok(excludeText.includes(`/${cleanFixture.derivedRel}`));
+        }
+        return getDirty(root);
+      },
+    },
+  };
+
+  const discarded = await discardSlice({
+    mainRoot: cleanFixture.repo,
+    sliceId: cleanFixture.sliceId,
+    deps: cleanDeps,
+  });
+  assert.deepEqual(discarded, { deleted: true });
+  assert.ok(cleanGateObservations.length >= 1);
+  assert.equal(fs.existsSync(cleanFixture.worktreePath), false);
+  assert.equal(cleanFixture.exists(cleanFixture.derivedPath), false);
+  assert.equal(cleanFixture.readSliceRecord(), null);
+  assert.equal(cleanFixture.readSandboxRecord(), null);
+  const cleanedExclude = cleanFixture.readExcludeText();
+  assert.equal(cleanedExclude.includes(cleanFixture.derivedRel), false);
+  assert.equal(cleanedExclude.includes('# >>> sowa derived compose >>>'), false);
+  assert.ok(
+    cleanFixture.writeSnapshots.some(
+      (record) =>
+        record.phase === 'discarding' &&
+        record.cleanup?.discard?.derivedComposeCleaned === true,
+    ),
+  );
+
+  const dirtyFixture = await setupDerivedSliceFixture(t, {});
+  realRemoveLocalExclude(dirtyFixture.repo, dirtyFixture.derivedRel);
+  dirtyFixture.writeWorktreeFile('dirty.txt', 'uncommitted\n');
+  const callsBefore = dirtyFixture.sandboxCalls.length;
+
+  await assertSliceError(
+    discardSlice({
+      mainRoot: dirtyFixture.repo,
+      sliceId: dirtyFixture.sliceId,
+      deps: dirtyFixture.deps,
+    }),
+    /not clean|dirty/i,
+    'WORKTREE_DIRTY',
+  );
+  const dirtyRecord = dirtyFixture.readSliceRecord();
+  assert.equal(dirtyRecord.phase, 'active');
+  assert.equal(fs.existsSync(dirtyFixture.worktreePath), true);
+  assert.equal(fs.existsSync(dirtyFixture.derivedPath), true);
+  assert.equal(dirtyFixture.exists('dirty.txt'), true);
+  const repairedExclude = dirtyFixture.readExcludeText();
+  assert.match(repairedExclude, /# >>> sowa derived compose >>>/);
+  assert.ok(repairedExclude.includes(`/${dirtyFixture.derivedRel}`));
+  assert.equal(
+    dirtyFixture.sandboxCalls
+      .slice(callsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+
+  const forced = await discardSlice({
+    mainRoot: dirtyFixture.repo,
+    sliceId: dirtyFixture.sliceId,
+    force: true,
+    deps: dirtyFixture.deps,
+  });
+  assert.deepEqual(forced, { deleted: true });
+  assert.equal(dirtyFixture.readSliceRecord(), null);
+  assert.equal(fs.existsSync(dirtyFixture.worktreePath), false);
+  assert.equal(dirtyFixture.exists(dirtyFixture.derivedPath), false);
+  assert.equal(dirtyFixture.readExcludeText().includes(dirtyFixture.derivedRel), false);
+});
+
+test('discardSlice regenerates missing/stale derived before down -v and fails closed on invalid original compose', async (t) => {
+  for (const derivedState of ['missing', 'stale']) {
+    const fixture = await setupDerivedSliceFixture(t, {});
+    const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+    if (derivedState === 'missing') {
+      fs.rmSync(fixture.derivedPath, { force: true });
+    } else {
+      fixture.writeWorktreeFile(fixture.derivedRel, 'corrupt derived content\n');
+    }
+    realRemoveLocalExclude(fixture.repo, fixture.derivedRel);
+    const spawnCalls = [];
+    const discardDeps = {
+      ...fixture.deps,
+      sandbox: { ...fixture.deps.sandbox, stopSandbox: realStopSandbox },
+      sandboxDeps: {
+        ...fixture.deps.sandboxDeps,
+        spawn: (command, args) => {
+          const derivedContent = fs.existsSync(fixture.derivedPath)
+            ? fs.readFileSync(fixture.derivedPath, 'utf8')
+            : null;
+          spawnCalls.push({ command, args, derivedContent });
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      },
+    };
+
+    const result = await discardSlice({
+      mainRoot: fixture.repo,
+      sliceId: fixture.sliceId,
+      force: true,
+      deps: discardDeps,
+    });
+
+    assert.deepEqual(result, { deleted: true }, derivedState);
+    assert.equal(spawnCalls.length, 1, derivedState);
+    const args = spawnCalls[0].args;
+    const fileIndex = args.indexOf('-f');
+    assert.ok(fileIndex >= 0, `${derivedState}: missing -f in ${args.join(' ')}`);
+    assert.equal(args[fileIndex + 1], fixture.derivedRel, derivedState);
+    assert.ok(args.includes('down'), derivedState);
+    assert.ok(args.includes('-v'), derivedState);
+    assert.equal(spawnCalls[0].derivedContent, expectedContent, derivedState);
+    assert.equal(fs.existsSync(fixture.worktreePath), false, derivedState);
+    assert.equal(fixture.exists(fixture.derivedPath), false, derivedState);
+    assert.equal(fixture.readSliceRecord(), null, derivedState);
+    assert.equal(fixture.readSandboxRecord(), null, derivedState);
+    const excludeText = fixture.readExcludeText();
+    assert.equal(excludeText.includes(fixture.derivedRel), false, derivedState);
+    assert.equal(excludeText.includes('# >>> sowa derived compose >>>'), false, derivedState);
+    assert.ok(
+      fixture.writeSnapshots.some(
+        (record) =>
+          record.phase === 'discarding' &&
+          record.cleanup?.discard?.derivedComposeCleaned === true,
+      ),
+      derivedState,
+    );
+  }
+
+  const invalidFixture = await setupDerivedSliceFixture(t, {});
+  const invalidDerivedBefore = fs.readFileSync(invalidFixture.derivedPath, 'utf8');
+  const invalidSandboxBefore = invalidFixture.readSandboxRecord();
+  const invalidCompose =
+    'services:\n  postgres:\n    image: postgres:16\n    extends: base.yml\n';
+  invalidFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    invalidCompose,
+    'invalid original compose',
+  );
+  const invalidCallsBefore = invalidFixture.sandboxCalls.length;
+  await assertSliceError(
+    discardSlice({
+      mainRoot: invalidFixture.repo,
+      sliceId: SLICE_ID,
+      force: true,
+      deps: invalidFixture.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /discard/i);
+      assert.equal(err.details?.operation, 'discard');
+      assert.equal(err.details?.path, DERIVED_BASENAME);
+      return true;
+    },
+    'COMPOSE_DERIVED_REGENERATION_FAILED',
+  );
+  const invalidFailed = invalidFixture.readSliceRecord();
+  assert.ok(invalidFailed);
+  assert.equal(invalidFailed.phase, 'discarding');
+  assert.equal(invalidFailed.cleanup?.discard?.step, 'stop_sandbox');
+  assert.notEqual(invalidFailed.cleanup?.discard?.derivedComposeCleaned, true);
+  assert.equal(fs.existsSync(invalidFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(invalidFixture.derivedPath, 'utf8'), invalidDerivedBefore);
+  assert.deepEqual(invalidFixture.readSandboxRecord(), invalidSandboxBefore);
+  assert.match(invalidFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.equal(
+    invalidFixture.sandboxCalls
+      .slice(invalidCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+  invalidFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE,
+    'restore original compose',
+  );
+  const invalidRecovered = await recoverSlice({
+    mainRoot: invalidFixture.repo,
+    sliceId: SLICE_ID,
+    deps: invalidFixture.deps,
+  });
+  assert.deepEqual(invalidRecovered, { deleted: true });
+  assert.equal(invalidFixture.readSliceRecord(), null);
+  assert.equal(fs.existsSync(invalidFixture.worktreePath), false);
+  assert.equal(invalidFixture.readExcludeText().includes(DERIVED_BASENAME), false);
+  assert.equal(
+    invalidFixture.sandboxCalls
+      .slice(invalidCallsBefore)
+      .filter((call) => call.name === 'stopSandbox').length,
+    1,
+  );
+
+  const driftFixture = await setupDerivedSliceFixture(t, {});
+  const driftDerivedBefore = fs.readFileSync(driftFixture.derivedPath, 'utf8');
+  const driftSandboxBefore = driftFixture.readSandboxRecord();
+  driftFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE.replace('8234:5432', '8235:5432'),
+    'drift logical port',
+  );
+  const driftCallsBefore = driftFixture.sandboxCalls.length;
+  await assertSliceError(
+    discardSlice({
+      mainRoot: driftFixture.repo,
+      sliceId: SLICE_ID,
+      force: true,
+      deps: driftFixture.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /logical|port|mismatch/i);
+      assert.deepEqual(err.details?.recordedPorts, [8234]);
+      assert.deepEqual(err.details?.composePorts, [8235]);
+      return true;
+    },
+    'COMPOSE_PORTS_MISMATCH',
+  );
+  const driftFailed = driftFixture.readSliceRecord();
+  assert.ok(driftFailed);
+  assert.equal(driftFailed.phase, 'discarding');
+  assert.equal(driftFailed.cleanup?.discard?.step, 'stop_sandbox');
+  assert.notEqual(driftFailed.cleanup?.discard?.derivedComposeCleaned, true);
+  assert.equal(fs.existsSync(driftFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(driftFixture.derivedPath, 'utf8'), driftDerivedBefore);
+  assert.deepEqual(driftFixture.readSandboxRecord(), driftSandboxBefore);
+  assert.match(driftFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.equal(
+    driftFixture.sandboxCalls
+      .slice(driftCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+  driftFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE,
+    'restore original compose ports',
+  );
+  const driftRecovered = await recoverSlice({
+    mainRoot: driftFixture.repo,
+    sliceId: SLICE_ID,
+    deps: driftFixture.deps,
+  });
+  assert.deepEqual(driftRecovered, { deleted: true });
+  assert.equal(driftFixture.readSliceRecord(), null);
+  assert.equal(fs.existsSync(driftFixture.worktreePath), false);
+  assert.equal(driftFixture.readExcludeText().includes(DERIVED_BASENAME), false);
+  assert.equal(
+    driftFixture.sandboxCalls
+      .slice(driftCallsBefore)
+      .filter((call) => call.name === 'stopSandbox').length,
+    1,
+  );
+});
+
+test('discardSlice cleanup failure after worktree removal stays discarding and retries idempotently', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, {});
+  let attempts = 0;
+  const removeCalls = [];
+  const failingDeps = {
+    ...fixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        attempts += 1;
+        removeCalls.push({ root, derivedRel });
+        if (attempts === 1) throw new Error('exclude removal failed');
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  await assertSliceError(
+    discardSlice({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      deps: failingDeps,
+    }),
+    /exclude removal failed|discard/i,
+  );
+  const failed = fixture.readSliceRecord();
+  assert.ok(failed);
+  assert.equal(failed.phase, 'discarding');
+  assert.equal(failed.cleanup?.discard?.worktreeRemoved, true);
+  assert.notEqual(failed.cleanup?.discard?.derivedComposeCleaned, true);
+  assert.equal(fs.existsSync(fixture.worktreePath), false);
+  assert.equal(fixture.exists(fixture.derivedPath), false);
+  assert.equal(readSandbox(fixture.statePaths, SLICE_ID), null);
+  assert.equal(fs.existsSync(fixture.statePaths.docsBackupDir(SLICE_ID)), true);
+  assert.equal(fixture.readExcludeText().includes(DERIVED_BASENAME), true);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(
+    fixture.writeSnapshots.some(
+      (record) => record.cleanup?.discard?.derivedComposeCleaned === true,
+    ),
+    false,
+  );
+
+  const retryRemoves = [];
+  const retryDeps = {
+    ...fixture.deps,
+    git: {
+      removeWorktree: () => {
+        throw new Error('removeWorktree must not be called when already checkpointed');
+      },
+      removeLocalExclude: (root, derivedRel) => {
+        retryRemoves.push({ root, derivedRel });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  const retried = await recoverSlice({
+    mainRoot: fixture.repo,
+    sliceId: SLICE_ID,
+    deps: retryDeps,
+  });
+  assert.deepEqual(retried, { deleted: true });
+  assert.equal(fixture.readSliceRecord(), null);
+  assert.equal(fs.existsSync(fixture.statePaths.docsBackupDir(SLICE_ID)), false);
+  assert.equal(fixture.readExcludeText().includes(DERIVED_BASENAME), false);
+  assert.equal(fixture.readExcludeText().includes('# >>> sowa derived compose >>>'), false);
+  assert.equal(retryRemoves.length, 1);
+  assert.equal(path.resolve(retryRemoves[0].root), path.resolve(fixture.repo));
+  assert.equal(retryRemoves[0].derivedRel, DERIVED_BASENAME);
+  const checkpointSnapshot = fixture.writeSnapshots.find(
+    (record) =>
+      record.phase === 'discarding' &&
+      record.cleanup?.discard?.derivedComposeCleaned === true,
+  );
+  assert.ok(checkpointSnapshot);
+
+  const boundaryFixture = await setupDerivedSliceFixture(t, { withSession: true });
+  let boundaryAttempts = 0;
+  const boundaryFailingDeps = {
+    ...boundaryFixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        boundaryAttempts += 1;
+        if (boundaryAttempts === 1) throw new Error('exclude removal boundary failed');
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  await assertSliceError(
+    discardSlice({
+      mainRoot: boundaryFixture.repo,
+      sliceId: SLICE_ID,
+      sessionId: 'session-1',
+      session: boundaryFixture.session,
+      deps: boundaryFailingDeps,
+    }),
+    /exclude removal boundary failed|discard/i,
+  );
+  const boundaryFailed = boundaryFixture.readSliceRecord();
+  assert.ok(boundaryFailed);
+  assert.equal(boundaryFailed.phase, 'discarding');
+  assert.equal(boundaryFailed.cleanup?.discard?.sessionConfirmed, true);
+  assert.equal(boundaryFailed.cleanup?.discard?.worktreeRemoved, true);
+  assert.notEqual(boundaryFailed.cleanup?.discard?.derivedComposeCleaned, true);
+  assert.equal(
+    boundaryFixture.session.state.directory,
+    path.resolve(boundaryFixture.repo),
+  );
+  writeSlice(boundaryFixture.statePaths, SLICE_ID, {
+    ...boundaryFailed,
+    sessionId: 'session-1',
+  });
+  const boundaryRetryRemoves = [];
+  const boundaryRetryDeps = {
+    ...boundaryFixture.deps,
+    session: boundaryFixture.session,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        boundaryRetryRemoves.push({ root, derivedRel });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  const boundaryResult = await handleSessionBoundary({
+    mainRoot: boundaryFixture.repo,
+    sessionId: 'session-1',
+    directory: path.resolve(boundaryFixture.repo),
+    env: boundaryFixture.env,
+    stateHome: boundaryFixture.stateHome,
+    deps: boundaryRetryDeps,
+  });
+  assert.deepEqual(boundaryResult, {});
+  assert.equal(boundaryFixture.readSliceRecord(), null);
+  assert.equal(fs.existsSync(boundaryFixture.statePaths.docsBackupDir(SLICE_ID)), false);
+  assert.equal(boundaryFixture.readExcludeText().includes(DERIVED_BASENAME), false);
+  assert.equal(boundaryRetryRemoves.length, 1);
+  assert.equal(boundaryRetryRemoves[0].derivedRel, DERIVED_BASENAME);
+
+  for (const otherKind of ['slice', 'sandbox']) {
+    const sharedFixture = await setupDerivedSliceFixture(t, {});
+    const otherRecord = {
+      schemaVersion: 1,
+      sliceId: 'other-slice',
+      derivedComposeFile: `./${DERIVED_BASENAME}`,
+    };
+    if (otherKind === 'slice') {
+      writeSlice(sharedFixture.statePaths, 'other-slice', otherRecord);
+    } else {
+      writeSandbox(sharedFixture.statePaths, 'other-slice', otherRecord);
+    }
+    const sharedRemoves = [];
+    const sharedDeps = {
+      ...sharedFixture.deps,
+      git: {
+        removeLocalExclude: (root, derivedRel) => {
+          sharedRemoves.push({ root, derivedRel });
+          return realRemoveLocalExclude(root, derivedRel);
+        },
+      },
+    };
+    const sharedResult = await discardSlice({
+      mainRoot: sharedFixture.repo,
+      sliceId: SLICE_ID,
+      deps: sharedDeps,
+    });
+    assert.deepEqual(sharedResult, { deleted: true });
+    assert.equal(sharedRemoves.length, 0, otherKind);
+    const sharedExcludeText = sharedFixture.readExcludeText();
+    assert.match(sharedExcludeText, /# >>> sowa derived compose >>>/, otherKind);
+    assert.ok(sharedExcludeText.includes(`/${DERIVED_BASENAME}`), otherKind);
+    assert.equal(sharedFixture.readSliceRecord(), null, otherKind);
+    assert.equal(fs.existsSync(sharedFixture.worktreePath), false, otherKind);
+  }
 });
 
 test('destructive lifecycle operations refuse live session bindings when no session adapter is supplied', async (t) => {

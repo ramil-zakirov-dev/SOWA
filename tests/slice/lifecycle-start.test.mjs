@@ -26,6 +26,7 @@ import {
   writeSlice,
 } from '../../scripts/slice/state.mjs';
 import { startSlice, recoverStartPhases } from '../../scripts/slice/lifecycle.mjs';
+import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const FIXED_MS = Date.parse('2026-12-20T10:00:00.000Z');
 const FIXED_ISO = new Date(FIXED_MS).toISOString();
@@ -2170,114 +2171,126 @@ test('startSlice rollback keeps a shared exclude entry when another slice or san
 });
 
 test('startSlice rollback before down regenerates a missing derived compose file including starting stacks', async (t) => {
-  const { repo } = setupSandboxRepo(t, { composeText: STANDARD_COMPOSE });
-  const docs = writeDocs(repo);
-  const stateHome = makeTempDir(t, 'sowa-lifecycle-home-');
-  const statePaths = statePathsFor(repo);
-  const sliceId = 'demo-slice';
-  const env = { PG_PASS: 'secret' };
-  const portproxy = createFakePortproxy();
-  const startCalls = [];
-  const startSandboxApi = createFakeSandboxRuntime({
-    paths: statePaths,
-    calls: startCalls,
-    sliceId,
-  });
-  const ensureCalls = [];
-  const startRecord = await startSlice({
-    mainRoot: repo,
-    specPath: docs.specPath,
-    planPath: docs.planPath,
-    sliceId,
-    env,
-    stateHome,
-    deps: {
+  for (const variant of ['missing', 'stale', 'lost-exclude']) {
+    const { repo } = setupSandboxRepo(t, { composeText: STANDARD_COMPOSE });
+    const docs = writeDocs(repo);
+    const stateHome = makeTempDir(t, 'sowa-lifecycle-home-');
+    const statePaths = statePathsFor(repo);
+    const sliceId = 'demo-slice';
+    const env = { PG_PASS: 'secret' };
+    const portproxy = createFakePortproxy();
+    const startCalls = [];
+    const startSandboxApi = createFakeSandboxRuntime({
+      paths: statePaths,
+      calls: startCalls,
+      sliceId,
+    });
+    const startRecord = await startSlice({
+      mainRoot: repo,
+      specPath: docs.specPath,
+      planPath: docs.planPath,
+      sliceId,
+      env,
+      stateHome,
+      deps: {
+        env,
+        stateHome,
+        now: () => FIXED_MS,
+        sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
+        sandbox: startSandboxApi,
+        portproxy,
+      },
+    });
+    assert.equal(startRecord.derivedComposeFile, DERIVED_BASENAME);
+    const projectName = composeProjectName(sliceId, repo);
+    const expectedContent = expectedStandardDerived(projectName);
+    const worktreePath = path.join(repo, '.worktrees', sliceId);
+    const derivedPath = path.join(worktreePath, DERIVED_BASENAME);
+    assert.equal(fs.readFileSync(derivedPath, 'utf8'), expectedContent);
+    if (variant === 'missing') {
+      fs.rmSync(derivedPath);
+      realRemoveLocalExclude(repo, DERIVED_BASENAME);
+    } else if (variant === 'stale') {
+      writeFile(worktreePath, DERIVED_BASENAME, 'stale derived content\n');
+    } else {
+      realRemoveLocalExclude(repo, DERIVED_BASENAME);
+    }
+
+    const sandboxRecord = readSandbox(statePaths, sliceId);
+    const { projectName: _removedProjectName, ...sandboxWithoutProjectName } = sandboxRecord;
+    writeSandbox(statePaths, sliceId, {
+      ...sandboxWithoutProjectName,
+      stackStatus: 'starting',
+    });
+    writeSlice(statePaths, sliceId, {
+      ...readSlice(statePaths, sliceId),
+      phase: 'starting',
+    });
+
+    const ensureCalls = [];
+    const stopCalls = [];
+    const stopContents = [];
+    const stopExcludes = [];
+    const stopDerivedRels = [];
+    const stopSandboxApi = createFakeSandboxRuntime({
+      paths: statePaths,
+      calls: stopCalls,
+      sliceId,
+      onStop: (args) => {
+        stopDerivedRels.push(args.sandboxRecord.derivedComposeFile);
+        stopContents.push(
+          fs.existsSync(derivedPath) ? fs.readFileSync(derivedPath, 'utf8') : null,
+        );
+        stopExcludes.push(readExcludeText(repo));
+        return { ...args.sandboxRecord, stackStatus: 'destroyed' };
+      },
+    });
+    const recoverDeps = {
       env,
       stateHome,
       now: () => FIXED_MS,
       sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
-      sandbox: startSandboxApi,
-      portproxy,
+      sandbox: stopSandboxApi,
+      portproxy: createFakePortproxy(),
       git: {
         ensureLocalExclude: (root, derivedRel) => {
-          ensureCalls.push({ root, derivedRel });
+          ensureCalls.push({
+            root,
+            derivedRel,
+            derivedExisted: fs.existsSync(derivedPath),
+            lockExists: fs.existsSync(path.join(statePaths.locksDir, 'local-exclude.lock')),
+          });
           return realEnsureLocalExclude(root, derivedRel);
         },
       },
-    },
-  });
-  assert.equal(startRecord.derivedComposeFile, DERIVED_BASENAME);
-  const projectName = composeProjectName(sliceId, repo);
-  const worktreePath = path.join(repo, '.worktrees', sliceId);
-  const derivedPath = path.join(worktreePath, DERIVED_BASENAME);
-  assert.equal(fs.readFileSync(derivedPath, 'utf8'), expectedStandardDerived(projectName));
-  fs.rmSync(derivedPath);
-  realRemoveLocalExclude(repo, DERIVED_BASENAME);
+    };
 
-  const sandboxRecord = readSandbox(statePaths, sliceId);
-  const { projectName: _removedProjectName, ...sandboxWithoutProjectName } = sandboxRecord;
-  writeSandbox(statePaths, sliceId, {
-    ...sandboxWithoutProjectName,
-    stackStatus: 'starting',
-  });
-  writeSlice(statePaths, sliceId, {
-    ...readSlice(statePaths, sliceId),
-    phase: 'starting',
-  });
-  ensureCalls.length = 0;
+    const result = await recoverStartPhases({
+      mainRoot: repo,
+      sliceId,
+      env,
+      stateHome,
+      deps: recoverDeps,
+    });
 
-  const stopCalls = [];
-  const stopContents = [];
-  const stopSandboxApi = createFakeSandboxRuntime({
-    paths: statePaths,
-    calls: stopCalls,
-    sliceId,
-    onStop: (args) => {
-      assert.equal(args.sandboxRecord.derivedComposeFile, DERIVED_BASENAME);
-      assert.equal(fs.existsSync(derivedPath), true, 'derived file must exist before down');
-      stopContents.push(fs.readFileSync(derivedPath, 'utf8'));
-      return { ...args.sandboxRecord, stackStatus: 'destroyed' };
-    },
-  });
-  const recoverDeps = {
-    env,
-    stateHome,
-    now: () => FIXED_MS,
-    sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
-    sandbox: stopSandboxApi,
-    portproxy: createFakePortproxy(),
-    git: {
-      ensureLocalExclude: (root, derivedRel) => {
-        ensureCalls.push({
-          root,
-          derivedRel,
-          derivedExisted: fs.existsSync(derivedPath),
-          lockExists: fs.existsSync(path.join(statePaths.locksDir, 'local-exclude.lock')),
-        });
-        return realEnsureLocalExclude(root, derivedRel);
-      },
-    },
-  };
-
-  const result = await recoverStartPhases({
-    mainRoot: repo,
-    sliceId,
-    env,
-    stateHome,
-    deps: recoverDeps,
-  });
-
-  assert.deepEqual(result, { deleted: true });
-  assert.equal(stopCalls.filter((entry) => entry.name === 'stopSandbox').length, 1);
-  assert.deepEqual(stopContents, [expectedStandardDerived(projectName)]);
-  assert.ok(ensureCalls.length >= 1);
-  assert.equal(path.resolve(ensureCalls[0].root), path.resolve(worktreePath));
-  assert.equal(ensureCalls[0].derivedRel, DERIVED_BASENAME);
-  assert.equal(ensureCalls[0].derivedExisted, false);
-  assert.equal(ensureCalls[0].lockExists, true);
-  const excludeText = readExcludeText(repo);
-  assert.equal(excludeText.includes(DERIVED_BASENAME), false);
-  assert.equal(fs.existsSync(worktreePath), false);
+    assert.deepEqual(result, { deleted: true }, variant);
+    assert.equal(stopCalls.filter((entry) => entry.name === 'stopSandbox').length, 1, variant);
+    assert.deepEqual(stopDerivedRels, [DERIVED_BASENAME], variant);
+    assert.deepEqual(stopContents, [expectedContent], variant);
+    assert.match(stopExcludes[0], /# >>> sowa derived compose >>>/, variant);
+    assert.ok(stopExcludes[0].includes(`/${DERIVED_BASENAME}`), variant);
+    assert.ok(ensureCalls.length >= 1, variant);
+    assert.equal(path.resolve(ensureCalls[0].root), path.resolve(worktreePath), variant);
+    assert.equal(ensureCalls[0].derivedRel, DERIVED_BASENAME, variant);
+    assert.equal(ensureCalls[0].derivedExisted, variant !== 'missing', variant);
+    assert.equal(ensureCalls[0].lockExists, true, variant);
+    const excludeText = readExcludeText(repo);
+    assert.equal(excludeText.includes(DERIVED_BASENAME), false, variant);
+    assert.equal(excludeText.includes('# >>> sowa derived compose >>>'), false, variant);
+    assert.equal(fs.existsSync(worktreePath), false, variant);
+    assert.equal(fs.existsSync(derivedPath), false, variant);
+    assert.equal(readSlice(statePaths, sliceId), null, variant);
+  }
 });
 
 test('startSlice rollback regeneration failure keeps rolling_back and does not call down', async (t) => {
@@ -2335,7 +2348,13 @@ test('startSlice rollback regeneration failure keeps rolling_back and does not c
         },
       },
     }),
-    /regenerat|compose/i,
+    (err) => {
+      assert.match(err.message, /regenerat|compose/i);
+      assert.match(err.message, /rollback/i);
+      assert.equal(err.details?.operation, 'rollback');
+      assert.equal(err.details?.path, DERIVED_BASENAME);
+      return true;
+    },
     'COMPOSE_DERIVED_REGENERATION_FAILED',
   );
 
@@ -2346,6 +2365,217 @@ test('startSlice rollback regeneration failure keeps rolling_back and does not c
   assert.equal(stopCalls.some((entry) => entry.name === 'stopSandbox'), false);
   assert.equal(fs.existsSync(derivedPath), false);
   assert.equal(fs.existsSync(worktreePath), true);
+});
+
+test('startSlice rollback propagates COMPOSE_PORTS_MISMATCH and COMPOSE_DERIVED_PATH_CONFLICT unwrapped without down', async (t) => {
+  const cases = [
+    {
+      name: 'logical port drift',
+      code: 'COMPOSE_PORTS_MISMATCH',
+      pattern: /logical|port|mismatch/i,
+      mutate: ({ repo, worktreePath }) => {
+        writeFile(
+          worktreePath,
+          'docker-compose.yml',
+          STANDARD_COMPOSE.replace('8234:5432', '8235:5432'),
+        );
+      },
+    },
+    {
+      name: 'tracked derived compose path',
+      code: 'COMPOSE_DERIVED_PATH_CONFLICT',
+      pattern: /tracked|generated|conflict/i,
+      mutate: ({ repo, worktreePath }) => {
+        runGit(worktreePath, ['add', '-f', '--', DERIVED_BASENAME]);
+        runGit(worktreePath, ['commit', '-m', 'track derived compose']);
+      },
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { repo } = setupSandboxRepo(t, { composeText: STANDARD_COMPOSE });
+    const docs = writeDocs(repo);
+    const stateHome = makeTempDir(t, 'sowa-lifecycle-home-');
+    const statePaths = statePathsFor(repo);
+    const sliceId = 'demo-slice';
+    const env = { PG_PASS: 'secret' };
+    const startRecord = await startSlice({
+      mainRoot: repo,
+      specPath: docs.specPath,
+      planPath: docs.planPath,
+      sliceId,
+      env,
+      stateHome,
+      deps: {
+        env,
+        stateHome,
+        now: () => FIXED_MS,
+        sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
+        sandbox: createFakeSandboxRuntime({ paths: statePaths, calls: [], sliceId }),
+        portproxy: createFakePortproxy(),
+      },
+    });
+    assert.equal(startRecord.derivedComposeFile, DERIVED_BASENAME);
+    const worktreePath = path.join(repo, '.worktrees', sliceId);
+    const derivedPath = path.join(worktreePath, DERIVED_BASENAME);
+    const derivedBefore = fs.readFileSync(derivedPath, 'utf8');
+    const sandboxRecord = readSandbox(statePaths, sliceId);
+    writeSandbox(statePaths, sliceId, { ...sandboxRecord, stackStatus: 'starting' });
+    writeSlice(statePaths, sliceId, {
+      ...readSlice(statePaths, sliceId),
+      phase: 'starting',
+    });
+    testCase.mutate({ repo, worktreePath, derivedPath });
+    const stopCalls = [];
+
+    await assertSliceError(
+      recoverStartPhases({
+        mainRoot: repo,
+        sliceId,
+        env,
+        stateHome,
+        deps: {
+          env,
+          stateHome,
+          now: () => FIXED_MS,
+          sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
+          sandbox: createFakeSandboxRuntime({ paths: statePaths, calls: stopCalls, sliceId }),
+          portproxy: createFakePortproxy(),
+        },
+      }),
+      testCase.pattern,
+      testCase.code,
+    );
+
+    const record = readSlice(statePaths, sliceId);
+    assert.ok(record, testCase.name);
+    assert.equal(record.phase, 'rolling_back', testCase.name);
+    assert.equal(readSandbox(statePaths, sliceId).stackStatus, 'starting', testCase.name);
+    assert.equal(stopCalls.some((entry) => entry.name === 'stopSandbox'), false, testCase.name);
+    assert.equal(fs.existsSync(worktreePath), true, testCase.name);
+    assert.equal(branchExists(repo, `feat/${sliceId}`), true, testCase.name);
+    if (testCase.code === 'COMPOSE_PORTS_MISMATCH') {
+      assert.equal(fs.readFileSync(derivedPath, 'utf8'), derivedBefore, testCase.name);
+      assert.match(readExcludeText(repo), /# >>> sowa derived compose >>>/, testCase.name);
+    } else {
+      assert.equal(fs.existsSync(derivedPath), true, testCase.name);
+    }
+  }
+});
+
+test('rollback cleanup failure after worktree removal stays rolling_back and recoverStartPhases retries idempotently', async (t) => {
+  const SLICE_ID = 'demo-slice';
+  const fixture = await setupDerivedSliceFixture(t, {});
+  writeSlice(fixture.statePaths, SLICE_ID, {
+    ...fixture.readSliceRecord(),
+    phase: 'rolling_back',
+  });
+  let attempts = 0;
+  const removeCalls = [];
+  const failingDeps = {
+    ...fixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        attempts += 1;
+        removeCalls.push({ root, derivedRel });
+        if (attempts === 1) throw new Error('exclude removal failed');
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  await assertSliceError(
+    recoverStartPhases({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      env: fixture.env,
+      stateHome: fixture.stateHome,
+      deps: failingDeps,
+    }),
+    /exclude removal failed|rollback/i,
+  );
+
+  const failed = readSlice(fixture.statePaths, SLICE_ID);
+  assert.ok(failed);
+  assert.equal(failed.phase, 'rolling_back');
+  assert.notEqual(failed.cleanup?.rollback?.derivedComposeCleaned, true);
+  assert.equal(fs.existsSync(fixture.worktreePath), false);
+  assert.equal(branchExists(fixture.repo, `feat/${SLICE_ID}`), false);
+  assert.equal(fs.existsSync(fixture.derivedPath), false);
+  assert.equal(readSandbox(fixture.statePaths, SLICE_ID), null);
+  assert.equal(fixture.readExcludeText().includes(DERIVED_BASENAME), true);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(
+    fixture.writeSnapshots.some(
+      (snap) => snap.cleanup?.rollback?.derivedComposeCleaned === true,
+    ),
+    false,
+  );
+
+  const retryRemoves = [];
+  const retryDeps = {
+    ...fixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        retryRemoves.push({ root, derivedRel });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  const recovered = await recoverStartPhases({
+    mainRoot: fixture.repo,
+    sliceId: SLICE_ID,
+    env: fixture.env,
+    stateHome: fixture.stateHome,
+    deps: retryDeps,
+  });
+  assert.deepEqual(recovered, { deleted: true });
+  assert.equal(readSlice(fixture.statePaths, SLICE_ID), null);
+  assert.equal(fixture.readExcludeText().includes(DERIVED_BASENAME), false);
+  assert.equal(fixture.readExcludeText().includes('# >>> sowa derived compose >>>'), false);
+  assert.equal(retryRemoves.length, 1);
+  assert.equal(path.resolve(retryRemoves[0].root), path.resolve(fixture.repo));
+  assert.equal(retryRemoves[0].derivedRel, DERIVED_BASENAME);
+  const checkpointSnapshot = fixture.writeSnapshots.find(
+    (snap) =>
+      snap.phase === 'rolling_back' && snap.cleanup?.rollback?.derivedComposeCleaned === true,
+  );
+  assert.ok(checkpointSnapshot);
+
+  const sharedFixture = await setupDerivedSliceFixture(t, {});
+  writeSlice(sharedFixture.statePaths, 'other-slice', {
+    schemaVersion: 1,
+    sliceId: 'other-slice',
+    derivedComposeFile: `./${DERIVED_BASENAME}`,
+  });
+  writeSlice(sharedFixture.statePaths, SLICE_ID, {
+    ...sharedFixture.readSliceRecord(),
+    phase: 'rolling_back',
+  });
+  const sharedRemoves = [];
+  const sharedDeps = {
+    ...sharedFixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        sharedRemoves.push({ root, derivedRel });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+  const sharedRecovered = await recoverStartPhases({
+    mainRoot: sharedFixture.repo,
+    sliceId: SLICE_ID,
+    env: sharedFixture.env,
+    stateHome: sharedFixture.stateHome,
+    deps: sharedDeps,
+  });
+  assert.deepEqual(sharedRecovered, { deleted: true });
+  assert.equal(sharedRemoves.length, 0);
+  const sharedExcludeText = sharedFixture.readExcludeText();
+  assert.match(sharedExcludeText, /# >>> sowa derived compose >>>/);
+  assert.match(sharedExcludeText, /\/\.sowa-compose\.generated\.yml/);
+  assert.equal(readSlice(sharedFixture.statePaths, SLICE_ID), null);
+  assert.ok(readSlice(sharedFixture.statePaths, 'other-slice'));
 });
 
 test('startSlice derived compose write failure never unlinks an existing file and maps later write failures', async (t) => {
