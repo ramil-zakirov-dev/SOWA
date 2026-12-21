@@ -180,6 +180,29 @@ test('resolveSessionDirectory rejects lookup failures and malformed responses', 
 
   const nullDataCtx = makeSessionCtx(async () => ({ data: null }));
   await assert.rejects(() => resolveSessionDirectory(nullDataCtx, 'ses_1'), /usable|session/i);
+
+  const responseEnvelopeFailureCtx = makeSessionCtx(async () => ({
+    response: { ok: false, error: 'not ok' },
+  }));
+  await assert.rejects(
+    () => resolveSessionDirectory(responseEnvelopeFailureCtx, 'ses_1'),
+    /failed|not ok/i,
+  );
+
+  const notOkCtx = makeSessionCtx(async () => ({ ok: false, error: 'denied' }));
+  await assert.rejects(() => resolveSessionDirectory(notOkCtx, 'ses_1'), /failed|denied/i);
+
+  const okFalseWithDataCtx = makeSessionCtx(async () => ({
+    data: { id: 'ses_1', location: { directory: root } },
+    ok: false,
+  }));
+  await assert.rejects(() => resolveSessionDirectory(okFalseWithDataCtx, 'ses_1'), /failed/i);
+
+  const okWrappedCtx = makeSessionCtx(async () => ({
+    data: { id: 'ses_1', location: { directory: root } },
+    ok: true,
+  }));
+  assert.equal(await resolveSessionDirectory(okWrappedCtx, 'ses_1'), path.resolve(root));
 });
 
 test('resolveEventDirectory reads event.location.directory', (t) => {
