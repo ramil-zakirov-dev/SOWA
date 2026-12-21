@@ -39,6 +39,10 @@ const DEFAULT_SKILLS_DIR = path.join(__dirname, 'skills');
 export const BOOTSTRAP_MARKER = '<!-- sowa:workflow-bootstrap -->';
 export const SESSION_HOOK_NAMES = ['context', 'compaction', 'generate'];
 export const COMPACTION_TOOL_NAME = 'sowa_compact';
+export const SOWA_INIT_COMMAND_NAME = 'sowa-init';
+export const SOWA_INIT_SKILL_ID = 'sowa-config';
+export const SOWA_INIT_PROMPT =
+  'Help configure SOWA in this project by following the sowa-config skill workflow.';
 
 const CHILD_SESSION_CACHE_MAX = 512;
 const _childSessionCache = new Map();
@@ -1065,6 +1069,90 @@ export async function registerSliceTools(ctx, options = {}) {
           err,
         );
       }
+    }
+  });
+
+  const result = { registered };
+  if (typeof transformResult === 'function') {
+    result.dispose = transformResult;
+  } else if (isPlainObject(transformResult) && typeof transformResult.dispose === 'function') {
+    result.dispose = () => transformResult.dispose();
+  }
+  return result;
+}
+
+/**
+ * Register the `sowa-init` slash command through the OpenCode V2 command
+ * transform API. Missing host capabilities warn and skip registration.
+ */
+export async function registerInitCommand(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const logger = opts.logger ?? console;
+  if (typeof ctx?.command?.transform !== 'function') {
+    logger.warn?.(
+      '[sowa] ctx.command.transform is unavailable; skipping sowa-init command registration',
+    );
+    return { registered: false };
+  }
+  if (typeof ctx?.session?.prompt !== 'function') {
+    logger.warn?.(
+      '[sowa] ctx.session.prompt is unavailable; skipping sowa-init command registration',
+    );
+    return { registered: false };
+  }
+
+  let registered = false;
+  const execute = async (input) => {
+    if (!isPlainObject(input) || !isNonEmptyString(input.sessionID)) {
+      throw new Error('sowa-init requires a non-empty sessionID');
+    }
+    if (typeof ctx?.session?.prompt !== 'function') {
+      throw new Error('sowa-init requires ctx.session.prompt');
+    }
+    const prompt = isPlainObject(input.prompt) ? input.prompt : {};
+    let skills;
+    if (Array.isArray(prompt.skills)) {
+      skills = [...prompt.skills];
+      const hasSkill = skills.some(
+        (entry) =>
+          entry !== null && typeof entry === 'object' && entry.id === SOWA_INIT_SKILL_ID,
+      );
+      if (!hasSkill) {
+        skills.push({ id: SOWA_INIT_SKILL_ID });
+      }
+    } else {
+      skills = [{ id: SOWA_INIT_SKILL_ID }];
+    }
+    await ctx.session.prompt({
+      ...prompt,
+      sessionID: input.sessionID,
+      text: SOWA_INIT_PROMPT,
+      skills,
+      ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
+    });
+  };
+
+  const definition = {
+    name: SOWA_INIT_COMMAND_NAME,
+    description: 'Configure SOWA in this project using the sowa-config skill',
+    execute,
+  };
+
+  const transformResult = await ctx.command.transform((draft) => {
+    if (!draft || typeof draft.add !== 'function') {
+      logger.warn?.(
+        `[sowa] command draft API unsupported; skipped "${SOWA_INIT_COMMAND_NAME}"`,
+      );
+      return;
+    }
+    try {
+      draft.add(definition);
+      registered = true;
+    } catch (err) {
+      logger.error?.(
+        `[sowa] command "${SOWA_INIT_COMMAND_NAME}" rejected by host, skipping:`,
+        err,
+      );
     }
   });
 
