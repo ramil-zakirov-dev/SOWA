@@ -21,6 +21,11 @@ import { normalizePlanPath, normalizeRepositoryFilePath } from './scripts/compac
 import { countPlanTasks, shouldSkipPlanCompaction } from './scripts/compaction/plan-tasks.mjs';
 import { resolvePolicyForDirectory } from './scripts/compaction/policy.mjs';
 import { resolveRepositoryRoot, resolveSessionDirectory } from './scripts/root.mjs';
+import {
+  DEFAULT_SHELL_TIMEOUT_POLICY,
+  applyShellTimeoutRule,
+  loadShellTimeoutPolicy,
+} from './scripts/subagents/shell-timeout.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
 import * as gitModule from './scripts/slice/git.mjs';
 import * as lifecycleModule from './scripts/slice/lifecycle.mjs';
@@ -210,6 +215,10 @@ const replaceCliPlaceholder = (text, cliInvocation) =>
 export function loadAgents(agentsDir = DEFAULT_AGENTS_DIR, options = {}) {
   if (!fs.existsSync(agentsDir)) return [];
   const cliInvocation = resolveCliForLoadOptions(options);
+  const shellTimeoutPolicy =
+    isPlainObject(options) && isPlainObject(options.shellTimeoutPolicy)
+      ? options.shellTimeoutPolicy
+      : DEFAULT_SHELL_TIMEOUT_POLICY;
 
   return fs
     .readdirSync(agentsDir, { withFileTypes: true })
@@ -218,7 +227,8 @@ export function loadAgents(agentsDir = DEFAULT_AGENTS_DIR, options = {}) {
     .map((entry) => {
       const id = entry.name.slice(0, -3);
       const raw = fs.readFileSync(path.join(agentsDir, entry.name), 'utf8');
-      return parseAgentMarkdown(replaceCliPlaceholder(raw, cliInvocation), id);
+      const agent = parseAgentMarkdown(replaceCliPlaceholder(raw, cliInvocation), id);
+      return applyShellTimeoutRule(agent, shellTimeoutPolicy);
     });
 }
 
@@ -1872,6 +1882,15 @@ const createUnavailableCompactionController = () => ({
   dispose() {},
 });
 
+const resolveSetupProjectRoot = (ctx, options) => {
+  if (isPlainObject(options) && isNonEmptyString(options.projectRoot)) {
+    return options.projectRoot;
+  }
+  const locationDirectory = ctx?.location?.directory;
+  if (isNonEmptyString(locationDirectory)) return locationDirectory;
+  return null;
+};
+
 /**
  * OpenCode V2 plugin setup entry point.
  */
@@ -1888,8 +1907,21 @@ export async function setup(ctx, options = {}) {
   const skillsDir = options.skillsDir ?? DEFAULT_SKILLS_DIR;
   const deps = isPlainObject(options.deps) ? options.deps : {};
 
+  const setupProjectRoot = resolveSetupProjectRoot(ctx, options);
+  let shellTimeoutPolicy = DEFAULT_SHELL_TIMEOUT_POLICY;
   try {
-    const agents = loadAgents(agentsDir, { sowaRoot });
+    shellTimeoutPolicy = loadShellTimeoutPolicy(setupProjectRoot, { logger });
+  } catch (err) {
+    warnCompaction(
+      logger,
+      '[sowa] failed to resolve subagent shell timeout policy; using the default policy',
+      err,
+    );
+    shellTimeoutPolicy = DEFAULT_SHELL_TIMEOUT_POLICY;
+  }
+
+  try {
+    const agents = loadAgents(agentsDir, { sowaRoot, shellTimeoutPolicy });
     await registerAgents(ctx, agents, { logger });
   } catch (err) {
     logger.error('[sowa] agent registration failed:', err);

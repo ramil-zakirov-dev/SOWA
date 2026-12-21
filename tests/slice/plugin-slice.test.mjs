@@ -16,6 +16,7 @@ import {
   setup,
 } from '../../index.js';
 import { SliceError } from '../../scripts/slice/errors.mjs';
+import { SHELL_TIMEOUT_RULE_MARKER } from '../../scripts/subagents/shell-timeout.mjs';
 import {
   getBranchTip,
   getGitCommonDir,
@@ -243,12 +244,12 @@ test('loadAgents replaces {{SOWA_CLI}} in agent prompts at load time', (t) => {
     ].join('\n'),
   );
   const cli = resolveCliInvocation(root);
+  const basePrompt = `Run ${cli} slice status.\nThen ${cli} slice recover --slice demo.`;
   const agents = loadAgents(agentsDir, { sowaRoot: root });
   assert.equal(agents.length, 1);
-  assert.equal(
-    agents[0].prompt,
-    `Run ${cli} slice status.\nThen ${cli} slice recover --slice demo.`,
-  );
+  assert.ok(agents[0].prompt.startsWith(`${basePrompt}\n\n---\n\n`));
+  assert.ok(agents[0].prompt.includes(SHELL_TIMEOUT_RULE_MARKER));
+  assert.ok(agents[0].prompt.includes(basePrompt));
   assert.equal(JSON.stringify(agents).includes('{{SOWA_CLI}}'), false);
 });
 
