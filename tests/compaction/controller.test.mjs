@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   AUTO_EXECUTE_METADATA_SOURCE,
   COMPACTION_EVENT_TYPES,
@@ -35,11 +38,26 @@ const makeHarness = (options = {}) => {
   let currentTime = options.startTime ?? 1_000_000;
   const compactCalls = [];
   const promptCalls = [];
+  const sessionGetCalls = [];
   const snapshotsAtPrompt = [];
   let controllerRef = null;
 
   const ctx = {
     session: {
+      ...(options.sessionDirectory !== undefined
+        ? {
+            get: async (request) => {
+              sessionGetCalls.push(request);
+              if (typeof options.getSession === 'function') return options.getSession(request);
+              return {
+                data: {
+                  id: request.sessionID,
+                  location: { directory: options.sessionDirectory },
+                },
+              };
+            },
+          }
+        : {}),
       compact: (args) => {
         compactCalls.push(args);
         if (typeof options.compact === 'function') {
@@ -89,6 +107,7 @@ const makeHarness = (options = {}) => {
     warnings,
     compactCalls,
     promptCalls,
+    sessionGetCalls,
     resolveCalls,
     snapshotsAtPrompt,
     policyState,
@@ -725,6 +744,8 @@ test('policy resolution failures on scheduling and post-compaction fail closed w
     type: 'session.execution.succeeded',
     data: { sessionID: 'session-1' },
   });
+  await flush();
+  await flush();
   assert.equal(missingLocation.controller.inspect('session-1'), null);
   assert.equal(missingLocation.compactCalls.length, 0);
   assert.ok(missingLocation.warnings.some((w) => /^\[sowa\]/.test(w)));
@@ -846,4 +867,162 @@ test('dispose clears all pending state and prevents later automation or registra
 
   h.controller.setSubscriptionActive(true);
   assert.equal(h.controller.canAutomate(), false);
+});
+
+const makeTempDir = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sowa-controller-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  return dir;
+};
+
+const executionWithoutLocation = (type, sessionID) => ({
+  type,
+  data: { sessionID },
+});
+
+const compactionStartedWithoutLocation = (sessionID, inputID) => ({
+  type: 'session.compaction.started',
+  data: { sessionID, reason: 'user', inputID },
+});
+
+const compactionEndedWithoutLocation = (sessionID) => ({
+  type: 'session.compaction.ended',
+  data: { sessionID, reason: 'user' },
+});
+
+test('execution.succeeded without event location resolves session directory and requests compaction', async (t) => {
+  const sessionDirectory = makeTempDir(t);
+  const h = makeHarness({ sessionDirectory });
+  registerPending(h, 'session-1');
+
+  h.controller.handleEvent(
+    executionWithoutLocation('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+  await flush();
+
+  assert.deepEqual(h.sessionGetCalls, [{ sessionID: 'session-1' }]);
+  assert.deepEqual(h.resolveCalls, [path.resolve(sessionDirectory)]);
+  assert.deepEqual(h.compactCalls, [{ sessionID: 'session-1' }]);
+  assert.deepEqual(h.controller.inspect('session-1'), {
+    phase: 'awaiting_compaction',
+    gate: 'plan_ready',
+    planPath: PLAN_PATH,
+    requestId: 'req-1',
+    correlated: false,
+  });
+  assert.deepEqual(h.warnings, []);
+});
+
+test('compaction.ended without event location resolves session directory and injects the auto-execute prompt', async (t) => {
+  const sessionDirectory = makeTempDir(t);
+  const h = makeHarness({ sessionDirectory });
+  registerPending(h, 'session-1');
+
+  h.controller.handleEvent(
+    executionWithoutLocation('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+  await flush();
+  h.controller.handleEvent(compactionStartedWithoutLocation('session-1', 'req-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'correlated');
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  await flush();
+  await flush();
+
+  assert.deepEqual(h.sessionGetCalls, [{ sessionID: 'session-1' }, { sessionID: 'session-1' }]);
+  assert.deepEqual(h.resolveCalls, [path.resolve(sessionDirectory), path.resolve(sessionDirectory)]);
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.deepEqual(h.promptCalls, [
+    {
+      sessionID: 'session-1',
+      text: buildAutoExecutePrompt(PLAN_PATH),
+      metadata: {
+        source: AUTO_EXECUTE_METADATA_SOURCE,
+        gate: 'plan_ready',
+        plan_path: PLAN_PATH,
+      },
+      delivery: 'steer',
+      resume: true,
+    },
+  ]);
+  assert.deepEqual(h.snapshotsAtPrompt, [null]);
+  assert.deepEqual(h.warnings, []);
+});
+
+test('event location takes precedence over session lookup when present', async (t) => {
+  const sessionDirectory = makeTempDir(t);
+  const h = makeHarness({ sessionDirectory });
+  registerPending(h, 'session-1');
+
+  h.controller.handleEvent(
+    executionEvent('session.execution.succeeded', 'session-1', '/repo/from-event'),
+  );
+  await flush();
+
+  assert.deepEqual(h.sessionGetCalls, []);
+  assert.deepEqual(h.resolveCalls, ['/repo/from-event']);
+  assert.deepEqual(h.compactCalls, [{ sessionID: 'session-1' }]);
+});
+
+test('missing event location fails closed with warning when session lookup is unavailable or fails', async (t) => {
+  const noLookup = makeHarness();
+  registerPending(noLookup, 'session-1');
+  noLookup.controller.handleEvent(
+    executionWithoutLocation('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+  await flush();
+  assert.equal(noLookup.controller.inspect('session-1'), null);
+  assert.equal(noLookup.compactCalls.length, 0);
+  assert.ok(
+    noLookup.warnings.some(
+      (warning) => /^\[sowa\]/.test(warning) && /failed to resolve session directory/i.test(warning),
+    ),
+  );
+
+  const failingLookup = makeHarness({
+    sessionDirectory: makeTempDir(t),
+    getSession: async () => {
+      throw new Error('session lookup exploded');
+    },
+  });
+  registerPending(failingLookup, 'session-1');
+  failingLookup.controller.handleEvent(
+    executionWithoutLocation('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+  await flush();
+  assert.equal(failingLookup.controller.inspect('session-1'), null);
+  assert.equal(failingLookup.compactCalls.length, 0);
+  assert.ok(
+    failingLookup.warnings.some(
+      (warning) =>
+        /^\[sowa\]/.test(warning) && /failed to resolve session directory/i.test(warning),
+    ),
+  );
+  assert.ok(failingLookup.warnings.some((warning) => /session lookup exploded/.test(warning)));
+});
+
+test('malformed event location fails closed without falling back to session lookup', async (t) => {
+  const sessionDirectory = makeTempDir(t);
+  const h = makeHarness({ sessionDirectory });
+  registerPending(h, 'session-1');
+
+  h.controller.handleEvent({
+    type: 'session.execution.succeeded',
+    data: { sessionID: 'session-1' },
+    location: { directory: 'relative/dir' },
+  });
+  await flush();
+
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.sessionGetCalls.length, 0);
+  assert.ok(
+    h.warnings.some(
+      (warning) => /^\[sowa\]/.test(warning) && /location\.directory/i.test(warning),
+    ),
+  );
 });

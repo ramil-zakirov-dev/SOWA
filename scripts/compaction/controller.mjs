@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { resolvePolicyForDirectory } from './policy.mjs';
+import { resolveSessionDirectory } from './root.mjs';
 
 export const COMPACTION_EVENT_TYPES = Object.freeze([
   'session.execution.started',
@@ -202,8 +203,7 @@ export function createCompactionController(options = {}) {
     return true;
   };
 
-  const readPolicy = (event, sessionID) => {
-    const directory = event?.location?.directory;
+  const readPolicyForDirectory = (directory, sessionID) => {
     if (
       !isNonEmptyString(directory) ||
       directory.includes('\0') ||
@@ -241,6 +241,19 @@ export function createCompactionController(options = {}) {
       method: policy.method,
       autoStart: policy.autoStart === true,
     };
+  };
+
+  const readPolicy = (event, sessionID) => {
+    if (event?.location === undefined || event?.location === null) {
+      return resolveSessionDirectory(ctx, sessionID).then(
+        (directory) => readPolicyForDirectory(directory, sessionID),
+        (err) => {
+          warn(`failed to resolve session directory for session "${sessionID}"`, err);
+          return null;
+        },
+      );
+    }
+    return readPolicyForDirectory(event.location?.directory, sessionID);
   };
 
   const extractRequestId = (response) => {
@@ -353,22 +366,40 @@ export function createCompactionController(options = {}) {
       return;
     }
 
-    const policy = readPolicy(event, sessionID);
-    if (!policy || policy.mode !== 'auto') {
-      clearRecord(sessionID, record, null);
-      return;
-    }
+    const token = record.generation;
+    const applyPolicy = (policy) => {
+      if (!isCurrent(sessionID, record, token) || record.phase !== 'awaiting_turn_end') return;
+      if (!policy || policy.mode !== 'auto') {
+        clearRecord(sessionID, record, null);
+        return;
+      }
 
-    if (!canAutomate()) {
+      if (!canAutomate()) {
+        clearRecord(
+          sessionID,
+          record,
+          `automatic compaction capabilities are unavailable for session "${sessionID}"; pending gate cleared`,
+        );
+        return;
+      }
+
+      requestCompaction(sessionID, record);
+    };
+    const failClosed = (err) => {
+      if (!isCurrent(sessionID, record, token) || record.phase !== 'awaiting_turn_end') return;
       clearRecord(
         sessionID,
         record,
-        `automatic compaction capabilities are unavailable for session "${sessionID}"; pending gate cleared`,
+        `failed to evaluate compaction policy for session "${sessionID}": ${describeError(err)}`,
       );
+    };
+
+    const policy = readPolicy(event, sessionID);
+    if (policy && typeof policy.then === 'function') {
+      policy.then((value) => applyPolicy(value)).catch(failClosed);
       return;
     }
-
-    requestCompaction(sessionID, record);
+    applyPolicy(policy);
   };
 
   const handleExecutionCancel = (type, sessionID) => {
@@ -446,41 +477,54 @@ export function createCompactionController(options = {}) {
     pending.delete(sessionID);
     invalidateRecord(record);
 
-    const policy = readPolicy(event, sessionID);
-    if (!policy || gate !== 'plan_ready' || policy.mode !== 'auto' || policy.autoStart !== true) {
-      return;
-    }
-    if (!isNonEmptyString(planPath)) return;
-    if (!canAutomate()) {
-      warn(
-        `automatic execution prompt is unavailable for session "${sessionID}"; pending gate cleared`,
-      );
-      return;
-    }
+    const applyPolicy = (policy) => {
+      if (!policy || gate !== 'plan_ready' || policy.mode !== 'auto' || policy.autoStart !== true) {
+        return;
+      }
+      if (!isNonEmptyString(planPath)) return;
+      if (!canAutomate()) {
+        warn(
+          `automatic execution prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+        );
+        return;
+      }
 
-    const payload = {
-      sessionID,
-      text: buildAutoExecutePrompt(planPath),
-      metadata: {
-        source: AUTO_EXECUTE_METADATA_SOURCE,
-        gate: 'plan_ready',
-        plan_path: planPath,
-      },
-      delivery: 'steer',
-      resume: true,
+      const payload = {
+        sessionID,
+        text: buildAutoExecutePrompt(planPath),
+        metadata: {
+          source: AUTO_EXECUTE_METADATA_SOURCE,
+          gate: 'plan_ready',
+          plan_path: planPath,
+        },
+        delivery: 'steer',
+        resume: true,
+      };
+
+      let promptResult;
+      try {
+        const sessionApi = ctx.session;
+        promptResult = sessionApi.prompt.call(sessionApi, payload);
+      } catch (err) {
+        warn(`failed to inject automatic execution prompt for session "${sessionID}"`, err);
+        return;
+      }
+      Promise.resolve(promptResult).catch((err) => {
+        warn(`failed to inject automatic execution prompt for session "${sessionID}"`, err);
+      });
     };
 
-    let promptResult;
-    try {
-      const sessionApi = ctx.session;
-      promptResult = sessionApi.prompt.call(sessionApi, payload);
-    } catch (err) {
-      warn(`failed to inject automatic execution prompt for session "${sessionID}"`, err);
+    const policy = readPolicy(event, sessionID);
+    if (policy && typeof policy.then === 'function') {
+      policy.then((value) => applyPolicy(value)).catch((err) => {
+        warn(
+          `failed to evaluate compaction policy after compaction for session "${sessionID}"`,
+          err,
+        );
+      });
       return;
     }
-    Promise.resolve(promptResult).catch((err) => {
-      warn(`failed to inject automatic execution prompt for session "${sessionID}"`, err);
-    });
+    applyPolicy(policy);
   };
 
   const handleCompactionFailed = (sessionID) => {
