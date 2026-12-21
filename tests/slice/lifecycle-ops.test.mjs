@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +11,7 @@ import {
   getDirty,
   getGitCommonDir,
   getHead,
+  removeLocalExclude as realRemoveLocalExclude,
   removeWorktree as realRemoveWorktree,
 } from '../../scripts/slice/git.mjs';
 import {
@@ -36,6 +37,7 @@ import {
   listStatus,
   handleSessionBoundary,
 } from '../../scripts/slice/lifecycle.mjs';
+import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const FIXED_MS = Date.parse('2026-12-20T10:00:00.000Z');
 const DEFAULT_COMPOSE =
@@ -2114,83 +2116,662 @@ const stripSandboxDerivedComposeFile = (statePaths, sliceId) => {
   return rest;
 };
 
-test('resumeSlice fails closed with COMPOSE_DERIVED_RECORD_MISSING when a standard compose has no derived compose record', async (t) => {
-  const assertResumeFailsWithoutStackCalls = async (fixture) => {
-    const callsBefore = fixture.sandboxCalls.length;
-    await assertSliceError(
-      resumeSlice({
-        mainRoot: fixture.repo,
-        sliceId: SLICE_ID,
-        deps: fixture.deps,
-      }),
-      /derived|compose|resume/i,
-      'COMPOSE_DERIVED_RECORD_MISSING',
-    );
-    const newCalls = fixture.sandboxCalls.slice(callsBefore).map((call) => call.name);
-    assert.equal(newCalls.includes('allocateSandbox'), false);
-    assert.equal(newCalls.includes('startSandbox'), false);
-    assert.equal(newCalls.includes('waitForHealth'), false);
-  };
+const stripSliceDerivedComposeFile = (fixture, { clearWritten = false } = {}) => {
+  const current = fixture.readSliceRecord();
+  const { derivedComposeFile: _removedDerived, ...rest } = current;
+  if (!clearWritten) {
+    writeSlice(fixture.statePaths, fixture.sliceId, rest);
+    return rest;
+  }
+  const cleanup = { ...(rest.cleanup ?? {}) };
+  for (const key of ['start', 'resume']) {
+    if (cleanup[key] && typeof cleanup[key] === 'object') {
+      const checkpoint = { ...cleanup[key] };
+      delete checkpoint.derivedComposeWritten;
+      delete checkpoint.derivedComposePrepared;
+      cleanup[key] = checkpoint;
+    }
+  }
+  const next = { ...rest, cleanup };
+  writeSlice(fixture.statePaths, fixture.sliceId, next);
+  return next;
+};
 
-  const stopped = await setupActiveSlice(t, {
-    sandbox: true,
-    composeText: STANDARD_COMPOSE,
-  });
+test('resumeSlice regenerates missing derived records and files for standard compose', async (t) => {
+  const stopped = await setupDerivedSliceFixture(t, { onFailed: 'containers' });
+  const expectedStopped = fs.readFileSync(stopped.derivedPath, 'utf8');
   await abortSlice({
     mainRoot: stopped.repo,
     sliceId: SLICE_ID,
     deps: stopped.deps,
   });
-  const stoppedSandbox = stripSandboxDerivedComposeFile(stopped.statePaths, SLICE_ID);
-  await assertResumeFailsWithoutStackCalls(stopped);
-  assert.deepEqual(readSandbox(stopped.statePaths, SLICE_ID), stoppedSandbox);
-  assert.equal(readSlice(stopped.statePaths, SLICE_ID).phase, 'aborted');
-
-  const containerOnly = await setupActiveSlice(t, {
-    sandbox: true,
-    composeText: CONTAINER_NAME_ONLY_COMPOSE,
+  stripSandboxDerivedComposeFile(stopped.statePaths, SLICE_ID);
+  stripSliceDerivedComposeFile(stopped);
+  fs.rmSync(stopped.derivedPath, { force: true });
+  realRemoveLocalExclude(stopped.repo, DERIVED_BASENAME);
+  const stoppedCallsBefore = stopped.sandboxCalls.length;
+  const stoppedResumed = await resumeSlice({
+    mainRoot: stopped.repo,
+    sliceId: SLICE_ID,
+    deps: stopped.deps,
   });
+  assert.equal(stoppedResumed.phase, 'active');
+  assert.equal(
+    stopped.sandboxCalls.slice(stoppedCallsBefore).filter((call) => call.name === 'allocateSandbox')
+      .length,
+    0,
+  );
+  const stoppedNewCalls = stopped.sandboxCalls.slice(stoppedCallsBefore);
+  assert.equal(stoppedNewCalls.filter((call) => call.name === 'startSandbox').length, 1);
+  assert.equal(stoppedNewCalls.filter((call) => call.name === 'waitForHealth').length, 1);
+  assert.equal(stoppedNewCalls.find((call) => call.name === 'startSandbox').args.sandboxRecord.derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(fs.readFileSync(stopped.derivedPath, 'utf8'), expectedStopped);
+  const stoppedSlice = stopped.readSliceRecord();
+  assert.equal(stoppedSlice.derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(stoppedSlice.cleanup.resume.derivedComposePrepared, true);
+  assert.equal(stoppedSlice.cleanup.resume.derivedComposeWritten, true);
+  assert.equal(stopped.readSandboxRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.deepEqual(getDirty(stopped.worktreePath), []);
+  assert.match(stopped.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.ok(stopped.readExcludeText().includes(`/${DERIVED_BASENAME}`));
+
+  const destroyed = await setupDerivedSliceFixture(t, {});
+  const expectedDestroyed = fs.readFileSync(destroyed.derivedPath, 'utf8');
+  const destroyedSandbox = destroyed.readSandboxRecord();
+  const { derivedComposeFile: _destroyedSandboxDerived, ...destroyedSandboxRest } = destroyedSandbox;
+  writeSandbox(destroyed.statePaths, SLICE_ID, {
+    ...destroyedSandboxRest,
+    stackStatus: 'destroyed',
+  });
+  const { derivedComposeFile: _destroyedSliceDerived, ...destroyedSliceRest } =
+    destroyed.readSliceRecord();
+  writeSlice(destroyed.statePaths, SLICE_ID, { ...destroyedSliceRest, phase: 'aborted' });
+  fs.rmSync(destroyed.derivedPath, { force: true });
+  realRemoveLocalExclude(destroyed.repo, DERIVED_BASENAME);
+  const destroyedCallsBefore = destroyed.sandboxCalls.length;
+  const destroyedResumed = await resumeSlice({
+    mainRoot: destroyed.repo,
+    sliceId: SLICE_ID,
+    deps: destroyed.deps,
+  });
+  assert.equal(destroyedResumed.phase, 'active');
+  const destroyedNewCalls = destroyed.sandboxCalls.slice(destroyedCallsBefore);
+  assert.equal(destroyedNewCalls.filter((call) => call.name === 'releaseSandboxAllocation').length, 1);
+  assert.equal(destroyedNewCalls.filter((call) => call.name === 'allocateSandbox').length, 1);
+  assert.equal(destroyedNewCalls.filter((call) => call.name === 'startSandbox').length, 1);
+  assert.equal(destroyedNewCalls.filter((call) => call.name === 'waitForHealth').length, 1);
+  assert.equal(
+    destroyedNewCalls.find((call) => call.name === 'allocateSandbox').args.derivedComposeFile,
+    DERIVED_BASENAME,
+  );
+  assert.equal(
+    destroyedNewCalls.find((call) => call.name === 'startSandbox').args.sandboxRecord
+      .derivedComposeFile,
+    DERIVED_BASENAME,
+  );
+  assert.equal(fs.readFileSync(destroyed.derivedPath, 'utf8'), expectedDestroyed);
+  assert.equal(destroyed.readSliceRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(destroyed.readSliceRecord().cleanup.resume.derivedComposePrepared, true);
+  assert.equal(destroyed.readSliceRecord().cleanup.resume.derivedComposeWritten, true);
+  assert.equal(destroyed.readSandboxRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.ok(
+    destroyed.readAllocations().allocations[`${repoHash(destroyed.repo)}:${SLICE_ID}`],
+  );
+  assert.deepEqual(getDirty(destroyed.worktreePath), []);
+
+  const absent = await setupDerivedSliceFixture(t, { onFailed: 'volumes' });
+  const expectedAbsent = fs.readFileSync(absent.derivedPath, 'utf8');
+  await abortSlice({
+    mainRoot: absent.repo,
+    sliceId: SLICE_ID,
+    deps: absent.deps,
+  });
+  assert.equal(absent.readSandboxRecord(), null);
+  assert.deepEqual(absent.readAllocations().allocations, {});
+  stripSliceDerivedComposeFile(absent);
+  fs.rmSync(absent.derivedPath, { force: true });
+  realRemoveLocalExclude(absent.repo, DERIVED_BASENAME);
+  const absentCallsBefore = absent.sandboxCalls.length;
+  const absentResumed = await resumeSlice({
+    mainRoot: absent.repo,
+    sliceId: SLICE_ID,
+    deps: absent.deps,
+  });
+  assert.equal(absentResumed.phase, 'active');
+  assert.equal(
+    absent.sandboxCalls.slice(absentCallsBefore).filter((call) => call.name === 'allocateSandbox')
+      .length,
+    1,
+  );
+  assert.equal(fs.readFileSync(absent.derivedPath, 'utf8'), expectedAbsent);
+  const absentAllocates = absent.sandboxCalls
+    .slice(absentCallsBefore)
+    .filter((call) => call.name === 'allocateSandbox');
+  assert.equal(absentAllocates[0].args.derivedComposeFile, DERIVED_BASENAME);
+  const absentStarts = absent.sandboxCalls
+    .slice(absentCallsBefore)
+    .filter((call) => call.name === 'startSandbox');
+  assert.equal(absentStarts.length, 1);
+  assert.equal(absentStarts[0].args.sandboxRecord.derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(absent.readSliceRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(absent.readSliceRecord().cleanup.resume.derivedComposePrepared, true);
+  assert.equal(absent.readSliceRecord().cleanup.resume.derivedComposeWritten, true);
+  assert.equal(absent.readSandboxRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.ok(absent.readAllocations().allocations[`${repoHash(absent.repo)}:${SLICE_ID}`]);
+  assert.deepEqual(getDirty(absent.worktreePath), []);
+
+  const containerOnly = await setupDerivedSliceFixture(t, {
+    composeText: CONTAINER_NAME_ONLY_COMPOSE,
+    onFailed: 'containers',
+  });
+  const expectedContainerOnly = fs.readFileSync(containerOnly.derivedPath, 'utf8');
   await abortSlice({
     mainRoot: containerOnly.repo,
     sliceId: SLICE_ID,
     deps: containerOnly.deps,
   });
   stripSandboxDerivedComposeFile(containerOnly.statePaths, SLICE_ID);
-  await assertResumeFailsWithoutStackCalls(containerOnly);
-  assert.equal(readSlice(containerOnly.statePaths, SLICE_ID).phase, 'aborted');
+  stripSliceDerivedComposeFile(containerOnly);
+  fs.rmSync(containerOnly.derivedPath, { force: true });
+  realRemoveLocalExclude(containerOnly.repo, DERIVED_BASENAME);
+  const containerOnlyCallsBefore = containerOnly.sandboxCalls.length;
+  const containerOnlyResumed = await resumeSlice({
+    mainRoot: containerOnly.repo,
+    sliceId: SLICE_ID,
+    deps: containerOnly.deps,
+  });
+  assert.equal(containerOnlyResumed.phase, 'active');
+  const containerOnlyNewCalls = containerOnly.sandboxCalls.slice(containerOnlyCallsBefore);
+  assert.equal(containerOnlyNewCalls.filter((call) => call.name === 'startSandbox').length, 1);
+  assert.equal(
+    containerOnlyNewCalls.find((call) => call.name === 'startSandbox').args.sandboxRecord
+      .derivedComposeFile,
+    DERIVED_BASENAME,
+  );
+  assert.equal(fs.readFileSync(containerOnly.derivedPath, 'utf8'), expectedContainerOnly);
+  assert.equal(containerOnly.readSliceRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(containerOnly.readSliceRecord().cleanup.resume.derivedComposePrepared, true);
+  assert.equal(containerOnly.readSliceRecord().cleanup.resume.derivedComposeWritten, true);
+  assert.equal(containerOnly.readSandboxRecord().derivedComposeFile, DERIVED_BASENAME);
+  assert.deepEqual(getDirty(containerOnly.worktreePath), []);
+});
 
-  const destroyed = await setupActiveSlice(t, {
-    sandbox: true,
-    composeText: STANDARD_COMPOSE,
-  });
-  writeSlice(destroyed.statePaths, SLICE_ID, {
-    ...readSlice(destroyed.statePaths, SLICE_ID),
-    phase: 'aborted',
-  });
-  writeSandbox(destroyed.statePaths, SLICE_ID, {
-    ...readSandbox(destroyed.statePaths, SLICE_ID),
+test('resumeSlice fails closed before stack mutation on invalid portMap, logical-port drift, recorded path mismatch, tracked derived path, and unowned existing derived file', async (t) => {
+  const invalidPortFixture = await setupDerivedSliceFixture(t, {});
+  const invalidBaseSandbox = invalidPortFixture.readSandboxRecord();
+  const invalidVariants = [
+    {
+      code: 'SANDBOX_INVALID_RECORD',
+      mutate: (record) => {
+        const { portMap: _removed, ...rest } = record;
+        return rest;
+      },
+    },
+    {
+      code: 'SANDBOX_INVALID_RECORD',
+      mutate: (record) => ({ ...record, portMap: null }),
+    },
+    {
+      code: 'SANDBOX_INVALID_RECORD',
+      mutate: (record) => ({ ...record, portMap: [] }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({
+        ...record,
+        portMap: { '08234': record.portMap['8234'] },
+      }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({ ...record, portMap: { ...record.portMap, abc: 12345 } }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({ ...record, portMap: { ...record.portMap, '70000': 12345 } }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({ ...record, portMap: { ...record.portMap, '8234': 0 } }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({ ...record, portMap: { ...record.portMap, '8234': '12345' } }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({ ...record, portMap: { ...record.portMap, '8234': 12345.5 } }),
+    },
+    {
+      code: 'SANDBOX_INVALID_PORT_MAP',
+      mutate: (record) => ({ ...record, portMap: { ...record.portMap, '8234': 65536 } }),
+    },
+  ];
+  for (const variant of invalidVariants) {
+    const mutated = variant.mutate(invalidBaseSandbox);
+    writeSandbox(invalidPortFixture.statePaths, SLICE_ID, mutated);
+    const callsBefore = invalidPortFixture.sandboxCalls.length;
+    await assertSliceError(
+      resumeSlice({
+        mainRoot: invalidPortFixture.repo,
+        sliceId: SLICE_ID,
+        deps: invalidPortFixture.deps,
+      }),
+      /port|allocation|map/i,
+      variant.code,
+    );
+    assert.equal(invalidPortFixture.sandboxCalls.length, callsBefore);
+    assert.deepEqual(invalidPortFixture.readSandboxRecord(), mutated);
+    assert.equal(invalidPortFixture.readSliceRecord().phase, 'active');
+  }
+
+  const destroyedFailure = await setupDerivedSliceFixture(t, {});
+  const destroyedBase = destroyedFailure.readSandboxRecord();
+  writeSandbox(destroyedFailure.statePaths, SLICE_ID, {
+    ...destroyedBase,
     stackStatus: 'destroyed',
+    portMap: { ...destroyedBase.portMap, '8234': 0 },
   });
-  await assertResumeFailsWithoutStackCalls(destroyed);
-  assert.equal(readSandbox(destroyed.statePaths, SLICE_ID), null);
-  assert.deepEqual(readAllocations(destroyed.stateHome).allocations, {});
-  assert.equal(readSlice(destroyed.statePaths, SLICE_ID).phase, 'aborted');
+  const destroyedBefore = destroyedFailure.readSandboxRecord();
+  const destroyedCallsBefore = destroyedFailure.sandboxCalls.length;
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: destroyedFailure.repo,
+      sliceId: SLICE_ID,
+      deps: destroyedFailure.deps,
+    }),
+    /port|allocation|map/i,
+    'SANDBOX_INVALID_PORT_MAP',
+  );
+  assert.equal(destroyedFailure.sandboxCalls.length, destroyedCallsBefore);
+  assert.deepEqual(destroyedFailure.readSandboxRecord(), destroyedBefore);
+  assert.ok(
+    destroyedFailure.readAllocations().allocations[
+      `${repoHash(destroyedFailure.repo)}:${SLICE_ID}`
+    ],
+  );
 
-  const absent = await setupActiveSlice(t, {
-    sandbox: true,
-    onFailed: 'volumes',
-    composeText: STANDARD_COMPOSE,
+  const drift = await setupDerivedSliceFixture(t, {});
+  const driftedCompose = STANDARD_COMPOSE.replace('8234:5432', '8235:5432');
+  drift.commitWorktreeFile('docker-compose.yml', driftedCompose, 'drift logical port');
+  const driftCallsBefore = drift.sandboxCalls.length;
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: drift.repo,
+      sliceId: SLICE_ID,
+      deps: drift.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /logical ports|recorded/i);
+      assert.deepEqual(err.details?.recordedPorts, [8234]);
+      assert.deepEqual(err.details?.composePorts, [8235]);
+      return true;
+    },
+    'COMPOSE_PORTS_MISMATCH',
+  );
+  assert.equal(drift.sandboxCalls.length, driftCallsBefore);
+  assert.equal(drift.readSliceRecord().phase, 'active');
+
+  const pathFixture = await setupDerivedSliceFixture(t, {});
+  const pathBaseSandbox = pathFixture.readSandboxRecord();
+  const pathBaseSlice = pathFixture.readSliceRecord();
+  const pathCallsBefore = pathFixture.sandboxCalls.length;
+  const sandboxMismatch = {
+    ...pathBaseSandbox,
+    derivedComposeFile: 'other/.sowa-compose.generated.yml',
+  };
+  writeSandbox(pathFixture.statePaths, SLICE_ID, sandboxMismatch);
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: pathFixture.repo,
+      sliceId: SLICE_ID,
+      deps: pathFixture.deps,
+    }),
+    (err) => {
+      assert.equal(err.details?.expected, DERIVED_BASENAME);
+      assert.equal(err.details?.actual, 'other/.sowa-compose.generated.yml');
+      return true;
+    },
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+  assert.equal(pathFixture.sandboxCalls.length, pathCallsBefore);
+  assert.deepEqual(pathFixture.readSandboxRecord(), sandboxMismatch);
+
+  const invalidSandboxPath = { ...pathBaseSandbox, derivedComposeFile: '../outside.yml' };
+  writeSandbox(pathFixture.statePaths, SLICE_ID, invalidSandboxPath);
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: pathFixture.repo,
+      sliceId: SLICE_ID,
+      deps: pathFixture.deps,
+    }),
+    /generated|path|field/i,
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+  assert.equal(pathFixture.sandboxCalls.length, pathCallsBefore);
+
+  const { derivedComposeFile: _pathSandboxDerived, ...pathSandboxWithoutDerived } =
+    pathBaseSandbox;
+  writeSandbox(pathFixture.statePaths, SLICE_ID, pathSandboxWithoutDerived);
+  writeSlice(pathFixture.statePaths, SLICE_ID, {
+    ...pathBaseSlice,
+    derivedComposeFile: 'other/.sowa-compose.generated.yml',
+  });
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: pathFixture.repo,
+      sliceId: SLICE_ID,
+      deps: pathFixture.deps,
+    }),
+    (err) => {
+      assert.equal(err.details?.expected, DERIVED_BASENAME);
+      assert.equal(err.details?.actual, 'other/.sowa-compose.generated.yml');
+      return true;
+    },
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+  assert.equal(pathFixture.sandboxCalls.length, pathCallsBefore);
+
+  const tracked = await setupDerivedSliceFixture(t, {});
+  tracked.writeWorktreeFile(DERIVED_BASENAME, 'tracked user content\n');
+  tracked.runGit(['add', '-f', '--', DERIVED_BASENAME]);
+  tracked.runGit(['commit', '-m', 'track derived compose']);
+  const trackedCallsBefore = tracked.sandboxCalls.length;
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: tracked.repo,
+      sliceId: SLICE_ID,
+      deps: tracked.deps,
+    }),
+    /tracked|generated|conflict/i,
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+  assert.equal(tracked.sandboxCalls.length, trackedCallsBefore);
+  assert.equal(fs.readFileSync(tracked.derivedPath, 'utf8'), 'tracked user content\n');
+  assert.equal(tracked.readSliceRecord().phase, 'active');
+
+  const unowned = await setupDerivedSliceFixture(t, {});
+  stripSandboxDerivedComposeFile(unowned.statePaths, SLICE_ID);
+  stripSliceDerivedComposeFile(unowned, { clearWritten: true });
+  unowned.writeWorktreeFile(DERIVED_BASENAME, 'unowned user content\n');
+  const unownedCallsBefore = unowned.sandboxCalls.length;
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: unowned.repo,
+      sliceId: SLICE_ID,
+      deps: unowned.deps,
+    }),
+    /generated|conflict|owned/i,
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+  assert.equal(unowned.sandboxCalls.length, unownedCallsBefore);
+  assert.equal(fs.readFileSync(unowned.derivedPath, 'utf8'), 'unowned user content\n');
+
+  fs.rmSync(unowned.derivedPath, { force: true });
+  fs.mkdirSync(unowned.derivedPath);
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: unowned.repo,
+      sliceId: SLICE_ID,
+      deps: unowned.deps,
+    }),
+    /generated|conflict|regular/i,
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+  assert.equal(unowned.sandboxCalls.length, unownedCallsBefore);
+  assert.equal(fs.lstatSync(unowned.derivedPath).isDirectory(), true);
+});
+
+test('resumeSlice refreshes stale and missing derived compose before health/start and repairs lost exclude', async (t) => {
+  const assertRefreshResume = async (fixture, expectedContent, { expectStart }) => {
+    const callsBefore = fixture.sandboxCalls.length;
+    const resumed = await resumeSlice({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      deps: fixture.deps,
+    });
+    assert.equal(resumed.phase, 'active');
+    assert.equal(fs.readFileSync(fixture.derivedPath, 'utf8'), expectedContent);
+    assert.deepEqual(getDirty(fixture.worktreePath), []);
+    const newCalls = fixture.sandboxCalls.slice(callsBefore);
+    assert.equal(newCalls.filter((call) => call.name === 'startSandbox').length, expectStart ? 1 : 0);
+    if (expectStart) {
+      assert.equal(
+        newCalls.find((call) => call.name === 'startSandbox').args.sandboxRecord.derivedComposeFile,
+        DERIVED_BASENAME,
+      );
+    }
+    const health = newCalls.filter((call) => call.name === 'waitForHealth');
+    assert.equal(health.length, 1);
+    assert.equal(health[0].args.sandboxRecord.derivedComposeFile, DERIVED_BASENAME);
+    const excludeText = fixture.readExcludeText();
+    assert.match(excludeText, /# >>> sowa derived compose >>>/);
+    assert.ok(excludeText.includes(`/${DERIVED_BASENAME}`));
+    const sliceRecord = fixture.readSliceRecord();
+    assert.equal(sliceRecord.derivedComposeFile, DERIVED_BASENAME);
+    assert.equal(sliceRecord.cleanup.resume.derivedComposePrepared, true);
+    assert.equal(sliceRecord.cleanup.resume.derivedComposeWritten, true);
+    assert.equal(fixture.readSandboxRecord().derivedComposeFile, DERIVED_BASENAME);
+  };
+
+  const running = await setupDerivedSliceFixture(t, {});
+  const expectedRunning = fs.readFileSync(running.derivedPath, 'utf8');
+  running.writeWorktreeFile(DERIVED_BASENAME, 'corrupt derived content\n');
+  realRemoveLocalExclude(running.repo, DERIVED_BASENAME);
+  await assertRefreshResume(running, expectedRunning, { expectStart: false });
+  fs.rmSync(running.derivedPath, { force: true });
+  realRemoveLocalExclude(running.repo, DERIVED_BASENAME);
+  await assertRefreshResume(running, expectedRunning, { expectStart: false });
+
+  const stopped = await setupDerivedSliceFixture(t, { onFailed: 'containers' });
+  const expectedStopped = fs.readFileSync(stopped.derivedPath, 'utf8');
+  await abortSlice({ mainRoot: stopped.repo, sliceId: SLICE_ID, deps: stopped.deps });
+  stopped.writeWorktreeFile(DERIVED_BASENAME, 'corrupt derived content\n');
+  realRemoveLocalExclude(stopped.repo, DERIVED_BASENAME);
+  await assertRefreshResume(stopped, expectedStopped, { expectStart: true });
+
+  const stoppedMissing = await setupDerivedSliceFixture(t, { onFailed: 'containers' });
+  const expectedStoppedMissing = fs.readFileSync(stoppedMissing.derivedPath, 'utf8');
+  await abortSlice({
+    mainRoot: stoppedMissing.repo,
+    sliceId: SLICE_ID,
+    deps: stoppedMissing.deps,
+  });
+  fs.rmSync(stoppedMissing.derivedPath, { force: true });
+  realRemoveLocalExclude(stoppedMissing.repo, DERIVED_BASENAME);
+  await assertRefreshResume(stoppedMissing, expectedStoppedMissing, { expectStart: true });
+});
+
+test('resumeSlice after destroyed/absent sandbox reallocates host port values while derived content stays unchanged', async (t) => {
+  const runReallocationCase = async ({ mode }) => {
+    const fixture = await setupDerivedSliceFixture(t, { onFailed: 'volumes' });
+    const oldSandbox = fixture.readSandboxRecord();
+    const oldPort = oldSandbox.portMap['8234'];
+    const derivedBefore = fs.readFileSync(fixture.derivedPath);
+    if (mode === 'absent') {
+      await abortSlice({
+        mainRoot: fixture.repo,
+        sliceId: SLICE_ID,
+        deps: fixture.deps,
+      });
+      assert.equal(fixture.readSandboxRecord(), null);
+      assert.deepEqual(fixture.readAllocations().allocations, {});
+    } else {
+      writeSandbox(fixture.statePaths, SLICE_ID, {
+        ...oldSandbox,
+        stackStatus: 'destroyed',
+      });
+      writeSlice(fixture.statePaths, SLICE_ID, {
+        ...fixture.readSliceRecord(),
+        phase: 'aborted',
+      });
+    }
+    const baseSandboxApi = fixture.deps.sandbox;
+    const resumeDeps = {
+      ...fixture.deps,
+      sandbox: {
+        ...baseSandboxApi,
+        allocateSandbox: (args) =>
+          baseSandboxApi.allocateSandbox({
+            ...args,
+            deps: {
+              ...(args.deps ?? {}),
+              probePort: (port) => port !== oldPort,
+            },
+          }),
+      },
+    };
+    const callsBefore = fixture.sandboxCalls.length;
+    const resumed = await resumeSlice({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      deps: resumeDeps,
+    });
+    assert.equal(resumed.phase, 'active');
+    const derivedAfter = fs.readFileSync(fixture.derivedPath);
+    assert.equal(Buffer.compare(derivedAfter, derivedBefore), 0);
+    const newSandbox = fixture.readSandboxRecord();
+    assert.ok(newSandbox);
+    assert.notEqual(newSandbox.portMap['8234'], oldPort);
+    assert.equal(newSandbox.derivedComposeFile, DERIVED_BASENAME);
+    assert.equal(fixture.readSliceRecord().derivedComposeFile, DERIVED_BASENAME);
+    assert.equal(fixture.readSliceRecord().cleanup.resume.derivedComposePrepared, true);
+    assert.equal(fixture.readSliceRecord().cleanup.resume.derivedComposeWritten, true);
+    const newCalls = fixture.sandboxCalls.slice(callsBefore);
+    const allocates = newCalls.filter((call) => call.name === 'allocateSandbox');
+    assert.equal(allocates.length, 1);
+    assert.equal(allocates[0].args.derivedComposeFile, DERIVED_BASENAME);
+    const starts = newCalls.filter((call) => call.name === 'startSandbox');
+    assert.equal(starts.length, 1);
+    assert.equal(starts[0].args.sandboxRecord.portMap['8234'], newSandbox.portMap['8234']);
+    assert.notEqual(starts[0].args.sandboxRecord.portMap['8234'], oldPort);
+    assert.equal(starts[0].args.sandboxRecord.derivedComposeFile, DERIVED_BASENAME);
+    assert.equal(
+      fixture.readAllocations().allocations[`${repoHash(fixture.repo)}:${SLICE_ID}`].ports['8234'],
+      newSandbox.portMap['8234'],
+    );
+    assert.deepEqual(getDirty(fixture.worktreePath), []);
+    assert.match(fixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+    return { mode, oldPort, newPort: newSandbox.portMap['8234'] };
+  };
+
+  const absentResult = await runReallocationCase({ mode: 'absent' });
+  assert.notEqual(absentResult.newPort, absentResult.oldPort);
+  const destroyedResult = await runReallocationCase({ mode: 'destroyed' });
+  assert.notEqual(destroyedResult.newPort, destroyedResult.oldPort);
+});
+
+test('resumeSlice wraps stale-refresh unlink failure as COMPOSE_DERIVED_WRITE_FAILED', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, {});
+  fixture.writeWorktreeFile(DERIVED_BASENAME, 'corrupt derived content\n');
+  const originalUnlink = fs.unlinkSync;
+  const unlinkTargets = [];
+  const unlinkMock = mock.method(fs, 'unlinkSync', (target) => {
+    if (path.resolve(String(target)) === path.resolve(fixture.derivedPath)) {
+      unlinkTargets.push(String(target));
+      const err = new Error('simulated unlink failure');
+      err.code = 'EPERM';
+      throw err;
+    }
+    return originalUnlink(target);
+  });
+  t.after(() => unlinkMock.mock.restore());
+  const callsBefore = fixture.sandboxCalls.length;
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      deps: fixture.deps,
+    }),
+    (err) => {
+      assert.equal(err.details?.path, DERIVED_BASENAME);
+      assert.equal(err.details?.causeCode, 'EPERM');
+      assert.match(err.details?.error ?? '', /simulated unlink failure/);
+      assert.match(err.message, /generated compose|write/i);
+      return true;
+    },
+    'COMPOSE_DERIVED_WRITE_FAILED',
+  );
+  assert.equal(unlinkTargets.length, 1);
+  assert.equal(fixture.sandboxCalls.length, callsBefore);
+  assert.equal(fs.readFileSync(fixture.derivedPath, 'utf8'), 'corrupt derived content\n');
+  const sliceRecord = fixture.readSliceRecord();
+  assert.equal(sliceRecord.phase, 'active');
+  assert.notEqual(sliceRecord.cleanup?.resume?.derivedComposeWritten, true);
+});
+
+test('resumeSlice keeps legacy tokenized compose with long literal container_name on the original path', async (t) => {
+  const legacyBaseCompose = [
+    'services:',
+    '  postgres:',
+    '    image: postgres:16',
+    '    container_name: legacy-postgres',
+    '    ports:',
+    '      - "127.0.0.1:${SOWA_HOST_PORT_5432:?port}:5432"',
+    '',
+  ].join('\n');
+  const longLegacyCompose = [
+    'services:',
+    '  postgres:',
+    '    image: postgres:16',
+    `    container_name: ${'a'.repeat(240)}`,
+    '    ports:',
+    '      - "127.0.0.1:${SOWA_HOST_PORT_5432:?port}:5432"',
+    '',
+  ].join('\n');
+  const fixture = await setupDerivedSliceFixture(t, {
+    composeText: legacyBaseCompose,
+    onFailed: 'containers',
   });
   await abortSlice({
-    mainRoot: absent.repo,
+    mainRoot: fixture.repo,
     sliceId: SLICE_ID,
-    deps: absent.deps,
+    deps: fixture.deps,
   });
-  assert.equal(readSandbox(absent.statePaths, SLICE_ID), null);
-  assert.deepEqual(readAllocations(absent.stateHome).allocations, {});
-  await assertResumeFailsWithoutStackCalls(absent);
-  assert.equal(readSandbox(absent.statePaths, SLICE_ID), null);
-  assert.equal(readSlice(absent.statePaths, SLICE_ID).phase, 'aborted');
+  stripSandboxDerivedComposeFile(fixture.statePaths, SLICE_ID);
+  assert.equal(fixture.readSliceRecord().derivedComposeFile, DERIVED_BASENAME);
+  fixture.commitWorktreeFile(
+    'docker-compose.yml',
+    longLegacyCompose,
+    'use long legacy container name',
+  );
+  let deriveCalls = 0;
+  const resumeDeps = {
+    ...fixture.deps,
+    compose: {
+      deriveCompose: () => {
+        deriveCalls += 1;
+        throw new Error('deriveCompose must not be called for legacy compose');
+      },
+    },
+  };
+  const callsBefore = fixture.sandboxCalls.length;
+  const resumed = await resumeSlice({
+    mainRoot: fixture.repo,
+    sliceId: SLICE_ID,
+    deps: resumeDeps,
+  });
+  assert.equal(resumed.phase, 'active');
+  assert.equal(deriveCalls, 0);
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  const starts = newCalls.filter((call) => call.name === 'startSandbox');
+  assert.equal(starts.length, 1);
+  assert.equal(
+    Object.hasOwn(starts[0].args.sandboxRecord, 'derivedComposeFile'),
+    false,
+  );
+  assert.equal(starts[0].args.sandboxRecord.composeFile, 'docker-compose.yml');
+  const health = newCalls.filter((call) => call.name === 'waitForHealth');
+  assert.equal(health.length, 1);
+  assert.equal(Object.hasOwn(health[0].args.sandboxRecord, 'derivedComposeFile'), false);
+  const running = fixture.readSandboxRecord();
+  assert.equal(running.stackStatus, 'running');
+  assert.equal(running.composeFile, 'docker-compose.yml');
+  assert.equal(Object.hasOwn(running, 'derivedComposeFile'), false);
+  const sliceRecord = fixture.readSliceRecord();
+  assert.equal(sliceRecord.phase, 'active');
+  assert.notEqual(sliceRecord.cleanup?.resume?.derivedComposePrepared, true);
+  assert.notEqual(sliceRecord.cleanup?.resume?.derivedComposeWritten, true);
 });
 
 test('resumeSlice keeps legacy tokenized compose compatible without a derived compose record including literal container_name', async (t) => {

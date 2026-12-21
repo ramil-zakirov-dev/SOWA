@@ -6,13 +6,15 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SliceError } from '../../scripts/slice/errors.mjs';
-import { getGitCommonDir } from '../../scripts/slice/git.mjs';
+import { getDirty, getGitCommonDir, removeLocalExclude } from '../../scripts/slice/git.mjs';
 import {
   resolveStatePaths,
   writeSandbox,
   writeSlice,
 } from '../../scripts/slice/state.mjs';
+import { abortSlice, resumeSlice } from '../../scripts/slice/lifecycle.mjs';
 import { main, runCli } from '../../scripts/slice.mjs';
+import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI_PATH = path.join(REPO_ROOT, 'scripts', 'slice.mjs');
@@ -932,6 +934,47 @@ test('CLI slice exec fails closed when a template variable is missing', (t) => {
   assert.equal(result.status, 1, `stderr: ${result.stderr}`);
   assert.match(result.stderr, /SOWA_CLI_MISSING_VAR_XYZ/);
   assert.equal(result.stdout, '');
+});
+
+test('CLI slice resume regenerates a missing derived compose file through real lifecycle', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, { onFailed: 'volumes' });
+  const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+  await abortSlice({
+    mainRoot: fixture.repo,
+    sliceId: fixture.sliceId,
+    deps: fixture.deps,
+  });
+  assert.equal(fixture.readSandboxRecord(), null);
+  fs.rmSync(fixture.derivedPath, { force: true });
+  removeLocalExclude(fixture.repo, fixture.derivedRel);
+  const callsBefore = fixture.sandboxCalls.length;
+
+  const result = await captureCli(['slice', 'resume', '--slice', fixture.sliceId], {
+    cwd: fixture.repo,
+    env: fixture.env,
+    stateHome: fixture.stateHome,
+    resumeSlice: (request) =>
+      resumeSlice({
+        ...request,
+        deps: fixture.deps,
+      }),
+  });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /phase active/);
+  assert.equal(fixture.readSliceRecord().phase, 'active');
+  assert.equal(fs.readFileSync(fixture.derivedPath, 'utf8'), expectedContent);
+  const excludeText = fixture.readExcludeText();
+  assert.match(excludeText, /# >>> sowa derived compose >>>/);
+  assert.ok(excludeText.includes(`/${fixture.derivedRel}`));
+  assert.deepEqual(getDirty(fixture.worktreePath), []);
+  const starts = fixture.sandboxCalls
+    .slice(callsBefore)
+    .filter((call) => call.name === 'startSandbox');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].args.sandboxRecord.derivedComposeFile, fixture.derivedRel);
+  assert.equal(fixture.readSandboxRecord().derivedComposeFile, fixture.derivedRel);
 });
 
 test('CLI module exports runCli and main', () => {

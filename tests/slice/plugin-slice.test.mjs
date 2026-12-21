@@ -19,15 +19,18 @@ import { SliceError } from '../../scripts/slice/errors.mjs';
 import { SHELL_TIMEOUT_RULE_MARKER } from '../../scripts/subagents/shell-timeout.mjs';
 import {
   getBranchTip,
+  getDirty,
   getGitCommonDir,
   getHead,
+  removeLocalExclude,
 } from '../../scripts/slice/git.mjs';
 import {
   readSlice,
   resolveStatePaths,
   writeSlice,
 } from '../../scripts/slice/state.mjs';
-import { closeSlice, startSlice } from '../../scripts/slice/lifecycle.mjs';
+import { abortSlice, closeSlice, startSlice } from '../../scripts/slice/lifecycle.mjs';
+import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const SLICE_ID = 'demo-slice';
 const TOOL_NAMES = [
@@ -1585,6 +1588,78 @@ test('setup isolates tool registration failures but still registers agents and h
   assert.ok(
     errors.some((args) => String(args[0]).includes('slice tool registration failed')),
   );
+});
+
+test('sowa_slice_resume regenerates derived compose through real lifecycle and confirms session move', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, {
+    onFailed: 'volumes',
+    withSession: true,
+  });
+  const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+  await abortSlice({
+    mainRoot: fixture.repo,
+    sliceId: fixture.sliceId,
+    sessionId: 'session-1',
+    session: fixture.session,
+    deps: fixture.deps,
+  });
+  assert.equal(fixture.readSandboxRecord(), null);
+  assert.equal(fixture.session.state.directory, path.resolve(fixture.repo));
+  fs.rmSync(fixture.derivedPath, { force: true });
+  removeLocalExclude(fixture.repo, fixture.derivedRel);
+
+  const definitions = new Map();
+  const ctx = {
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (definition) => definitions.set(definition.name, definition) });
+      },
+    },
+  };
+  await registerSliceTools(ctx, {
+    logger: silentLogger,
+    deps: {
+      mainRoot: fixture.repo,
+      env: fixture.env,
+      stateHome: fixture.stateHome,
+      lifecycleDeps: fixture.deps,
+      sessionController: fixture.session,
+    },
+  });
+
+  const callsBefore = fixture.sandboxCalls.length;
+  const content = readToolContent(
+    await definitions
+      .get('sowa_slice_resume')
+      .execute({ sliceId: fixture.sliceId }, { sessionID: 'session-1' }),
+  );
+
+  assert.match(content, /phase active/);
+  const activeRecord = fixture.readSliceRecord();
+  assert.equal(activeRecord.phase, 'active');
+  assert.equal(activeRecord.sessionId, 'session-1');
+  assert.equal(activeRecord.pendingMove, null);
+  assert.equal(fixture.session.state.directory, fixture.worktreePath);
+  assert.equal(
+    fixture.session.calls.some(
+      (call) =>
+        call.op === 'move' &&
+        call.sessionId === 'session-1' &&
+        call.directory === fixture.worktreePath,
+    ),
+    true,
+  );
+  assert.equal(fs.readFileSync(fixture.derivedPath, 'utf8'), expectedContent);
+  const excludeText = fixture.readExcludeText();
+  assert.match(excludeText, /# >>> sowa derived compose >>>/);
+  assert.ok(excludeText.includes(`/${fixture.derivedRel}`));
+  assert.deepEqual(getDirty(fixture.worktreePath), []);
+  const starts = fixture.sandboxCalls
+    .slice(callsBefore)
+    .filter((call) => call.name === 'startSandbox');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].args.sandboxRecord.derivedComposeFile, fixture.derivedRel);
+  assert.equal(fixture.readSandboxRecord().derivedComposeFile, fixture.derivedRel);
 });
 
 test('setup still works when ctx.tool.transform is unavailable and warns', async () => {

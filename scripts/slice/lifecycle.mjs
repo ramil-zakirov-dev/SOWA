@@ -898,6 +898,451 @@ const ensureDerivedComposeForRollback = async (
   }
 };
 
+const readRecordedDerivedPath = ({ source, record, field, sliceId }) => {
+  if (!isPlainObject(record) || !hasOwn(record, field) || record[field] === undefined) {
+    return { present: false, normalized: null };
+  }
+  const raw = record[field];
+  const normalized = normalizeRepoRelPath(raw);
+  if (normalized === null) {
+    throw new SliceError(
+      `Recorded generated compose path in ${source}.${field} is invalid; expected a canonical repo-relative path`,
+      {
+        code: 'COMPOSE_DERIVED_PATH_CONFLICT',
+        details: {
+          ...(sliceId !== undefined && sliceId !== null ? { sliceId } : {}),
+          field,
+          source,
+          path: raw,
+        },
+      },
+    );
+  }
+  return { present: true, raw, normalized };
+};
+
+const assertRecordedDerivedPathMatches = ({
+  recorded,
+  source,
+  field,
+  sliceId,
+  derivedRel,
+}) => {
+  if (!recorded.present) return;
+  if (sameNormalizedRepoRel(recorded.normalized, derivedRel)) return;
+  throw new SliceError(
+    `Recorded generated compose path "${recorded.normalized}" in ${source}.${field} conflicts with the derived compose path "${derivedRel}" for slice "${sliceId}"`,
+    {
+      code: 'COMPOSE_DERIVED_PATH_CONFLICT',
+      details: {
+        sliceId,
+        field,
+        source,
+        expected: derivedRel,
+        actual: recorded.normalized,
+      },
+    },
+  );
+};
+
+const assertComposeValidationResult = (compose) => {
+  if (
+    !isPlainObject(compose) ||
+    !Array.isArray(compose.logicalPorts) ||
+    !compose.logicalPorts.every(
+      (port) => Number.isInteger(port) && port >= 1 && port <= 65535,
+    ) ||
+    typeof compose.composeAbs !== 'string' ||
+    compose.composeAbs.trim().length === 0 ||
+    typeof compose.baseDir !== 'string' ||
+    compose.baseDir.trim().length === 0 ||
+    typeof compose.derivedRel !== 'string' ||
+    !Array.isArray(compose.interpolatedVars) ||
+    !compose.interpolatedVars.every((item) => typeof item === 'string') ||
+    typeof compose.requiresDerivation !== 'boolean'
+  ) {
+    throw new SliceError('Compose validation returned an invalid result', {
+      code: 'COMPOSE_INVALID_RESULT',
+    });
+  }
+  const derivedRel = normalizeRepoRelPath(compose.derivedRel);
+  if (derivedRel === null) {
+    throw new SliceError('Compose validation returned an invalid result', {
+      code: 'COMPOSE_INVALID_RESULT',
+    });
+  }
+  return derivedRel;
+};
+
+const assertSandboxRecordPortMap = (sandboxRecord, logicalPorts) => {
+  if (!isPlainObject(sandboxRecord)) return;
+  if (!isPlainObject(sandboxRecord.portMap)) {
+    throw new SliceError('Sandbox record is missing its port allocation map', {
+      code: 'SANDBOX_INVALID_RECORD',
+    });
+  }
+  const recordedPorts = [];
+  for (const key of Object.keys(sandboxRecord.portMap)) {
+    if (!LOGICAL_PORT_PATTERN.test(key)) {
+      throw new SliceError(`Invalid logical port key "${key}"`, {
+        code: 'SANDBOX_INVALID_PORT_MAP',
+        details: { key },
+      });
+    }
+    const logicalPort = Number(key);
+    if (logicalPort < 1 || logicalPort > 65535) {
+      throw new SliceError(`Logical port ${logicalPort} is outside 1..65535`, {
+        code: 'SANDBOX_INVALID_PORT_MAP',
+        details: { key },
+      });
+    }
+    recordedPorts.push(logicalPort);
+  }
+  recordedPorts.sort((left, right) => left - right);
+  for (const logicalPort of recordedPorts) {
+    const hostPort = sandboxRecord.portMap[String(logicalPort)];
+    if (!Number.isInteger(hostPort) || hostPort < 1 || hostPort > 65535) {
+      throw new SliceError(
+        `Invalid host port for logical port ${logicalPort}; expected integer 1..65535`,
+        {
+          code: 'SANDBOX_INVALID_PORT_MAP',
+          details: { logicalPort, hostPort },
+        },
+      );
+    }
+  }
+  const composePorts = (Array.isArray(logicalPorts) ? [...logicalPorts] : []).sort(
+    (left, right) => left - right,
+  );
+  if (
+    recordedPorts.length !== composePorts.length ||
+    recordedPorts.some((port, index) => port !== composePorts[index])
+  ) {
+    throw new SliceError(
+      `Compose logical ports (${composePorts.join(', ') || 'none'}) do not match the recorded sandbox allocation (${recordedPorts.join(', ') || 'none'}); restore the original compose file to the recorded logical ports and retry, or discard or recreate the slice sandbox instead of resuming`,
+      {
+        code: 'COMPOSE_PORTS_MISMATCH',
+        details: { recordedPorts, composePorts },
+      },
+    );
+  }
+};
+
+const derivedWriteFailedError = (derivedRel, err) => {
+  const detail = err instanceof Error ? err.message : String(err);
+  return new SliceError(
+    `Failed to write generated compose file "${derivedRel}": ${detail}`,
+    {
+      code: 'COMPOSE_DERIVED_WRITE_FAILED',
+      details: {
+        path: derivedRel,
+        ...(err && typeof err.code === 'string' ? { causeCode: err.code } : {}),
+        error: detail,
+      },
+    },
+  );
+};
+
+const ensureDerivedComposeForLifecycle = async (
+  ctx,
+  {
+    mainRoot,
+    paths,
+    sliceId,
+    record,
+    sandboxRecord,
+    worktreePath,
+    operation,
+    projectName,
+    onPrepared,
+    onWritten,
+  },
+) => {
+  const sandboxConfig = record?.config?.sandbox;
+  const composeFile =
+    isPlainObject(sandboxRecord) &&
+    typeof sandboxRecord.composeFile === 'string' &&
+    sandboxRecord.composeFile.trim().length > 0
+      ? sandboxRecord.composeFile
+      : sandboxConfig?.composeFile ?? sandboxConfig?.compose_file;
+  if (typeof composeFile !== 'string' || composeFile.trim().length === 0) {
+    throw new SliceError('Sandbox compose file path is invalid', {
+      code: 'CONFIG_INVALID',
+    });
+  }
+
+  const sandboxDerived = readRecordedDerivedPath({
+    source: 'sandbox',
+    record: sandboxRecord,
+    field: 'derivedComposeFile',
+    sliceId,
+  });
+
+  const validation = await Promise.resolve(
+    ctx.compose.validateCompose({ root: worktreePath, composeFile }),
+  );
+  assertComposeValidationResult(validation);
+
+  const needsDerived =
+    sandboxDerived.present || validation.requiresDerivation === true;
+  if (!needsDerived) {
+    assertSandboxRecordPortMap(sandboxRecord, validation.logicalPorts);
+    return {
+      used: false,
+      derivedRel: null,
+      content: null,
+      changed: false,
+      requiresDerivation: false,
+      sandboxRecord,
+    };
+  }
+
+  const sliceDerived = readRecordedDerivedPath({
+    source: 'slice',
+    record,
+    field: 'derivedComposeFile',
+    sliceId,
+  });
+
+  const effectiveProjectName =
+    typeof projectName === 'string' && projectName.trim().length > 0
+      ? projectName
+      : ctx.config.composeProjectName(sliceId, mainRoot);
+  const derived = await Promise.resolve(
+    ctx.compose.deriveCompose({
+      root: worktreePath,
+      composeFile,
+      projectName: effectiveProjectName,
+    }),
+  );
+  const derivedRel = assertDerivedComposeResult(derived);
+  if (!isPathInsideRoot(worktreePath, derived.derivedAbs)) {
+    throw new SliceError(
+      'Compose derivation returned a derived compose path outside the slice worktree',
+      { code: 'COMPOSE_INVALID_RESULT' },
+    );
+  }
+  assertRecordedDerivedPathMatches({
+    recorded: sandboxDerived,
+    source: 'sandbox',
+    field: 'derivedComposeFile',
+    sliceId,
+    derivedRel,
+  });
+  assertRecordedDerivedPathMatches({
+    recorded: sliceDerived,
+    source: 'slice',
+    field: 'derivedComposeFile',
+    sliceId,
+    derivedRel,
+  });
+  assertSandboxRecordPortMap(sandboxRecord, derived.logicalPorts);
+
+  const branch =
+    isPlainObject(record) &&
+    typeof record.branch === 'string' &&
+    record.branch.trim().length > 0
+      ? record.branch
+      : null;
+  const tracked =
+    branch !== null
+      ? await Promise.resolve(ctx.git.isTrackedAtRef(mainRoot, branch, derivedRel))
+      : await Promise.resolve(ctx.git.isTrackedAtHead(worktreePath, derivedRel));
+  if (tracked === true) {
+    throw new SliceError(
+      branch !== null
+        ? `Generated compose path "${derivedRel}" is tracked on branch "${branch}" for slice "${sliceId}"; remove it from the branch before continuing`
+        : `Generated compose path "${derivedRel}" is tracked in the slice worktree for slice "${sliceId}"; remove it before continuing`,
+      {
+        code: 'COMPOSE_DERIVED_PATH_CONFLICT',
+        details: {
+          sliceId,
+          path: derivedRel,
+          ...(branch !== null ? { branch } : {}),
+        },
+      },
+    );
+  }
+
+  const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
+  let existingStat = null;
+  try {
+    existingStat = fs.lstatSync(derivedAbs);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  const owned =
+    sandboxDerived.present ||
+    sliceDerived.present ||
+    record?.cleanup?.start?.derivedComposeWritten === true ||
+    record?.cleanup?.resume?.derivedComposeWritten === true;
+  if (existingStat !== null) {
+    if (!existingStat.isFile()) {
+      throw new SliceError(
+        `Generated compose path "${derivedRel}" already exists in the slice worktree and is not a regular file; refusing to overwrite it`,
+        {
+          code: 'COMPOSE_DERIVED_PATH_CONFLICT',
+          details: { sliceId, path: derivedRel },
+        },
+      );
+    }
+    if (!owned) {
+      throw new SliceError(
+        `Generated compose path "${derivedRel}" already exists in the slice worktree and is not owned by SOWA; refusing to overwrite it`,
+        {
+          code: 'COMPOSE_DERIVED_PATH_CONFLICT',
+          details: { sliceId, path: derivedRel },
+        },
+      );
+    }
+  }
+
+  if (typeof onPrepared === 'function') {
+    await Promise.resolve(onPrepared({ derivedRel }));
+  }
+
+  await Promise.resolve(
+    withLocalExcludeLock(ctx, paths, async () => {
+      await Promise.resolve(ctx.git.ensureLocalExclude(worktreePath, derivedRel));
+    }),
+  );
+
+  let changed = false;
+  if (existingStat === null) {
+    writeDerivedComposeFileExclusive(derivedAbs, derived.content, derivedRel);
+    changed = true;
+  } else {
+    let existingContent;
+    try {
+      existingContent = fs.readFileSync(derivedAbs, 'utf8');
+    } catch (err) {
+      throw derivedWriteFailedError(derivedRel, err);
+    }
+    if (existingContent !== derived.content) {
+      try {
+        fs.unlinkSync(derivedAbs);
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') {
+          throw derivedWriteFailedError(derivedRel, err);
+        }
+      }
+      writeDerivedComposeFileExclusive(derivedAbs, derived.content, derivedRel);
+      changed = true;
+    }
+  }
+
+  const dirty = await Promise.resolve(ctx.git.getDirty(worktreePath));
+  if (!Array.isArray(dirty)) {
+    throw new SliceError('Git status returned an invalid result', {
+      code: 'GIT_INVALID_OUTPUT',
+    });
+  }
+  const derivedIsDirty = dirty.some((entry) => {
+    const dirtyPath = isPlainObject(entry) ? entry.path : null;
+    const normalizedDirty = normalizeRepoRelPath(dirtyPath);
+    return normalizedDirty !== null && sameNormalizedRepoRel(normalizedDirty, derivedRel);
+  });
+  if (derivedIsDirty) {
+    throw new SliceError(
+      `Generated compose file "${derivedRel}" is still reported as dirty in the slice worktree; the local git exclude entry was not applied`,
+      { code: 'COMPOSE_DERIVED_NOT_IGNORED', details: { path: derivedRel } },
+    );
+  }
+
+  if (typeof onWritten === 'function') {
+    await Promise.resolve(onWritten({ derivedRel, changed }));
+  }
+
+  const updatedSandboxRecord = isPlainObject(sandboxRecord)
+    ? { ...sandboxRecord, derivedComposeFile: derivedRel }
+    : sandboxRecord;
+  return {
+    used: true,
+    derivedRel,
+    content: derived.content,
+    changed,
+    requiresDerivation: derived.requiresDerivation === true,
+    sandboxRecord: updatedSandboxRecord,
+  };
+};
+
+const derivedLifecycleFailedError = (sliceId, derivedRel, err, operation) => {
+  const detail = err instanceof Error ? err.message : String(err);
+  const label = derivedRel ?? '(unknown)';
+  const op =
+    typeof operation === 'string' && operation.trim().length > 0 ? operation : 'lifecycle';
+  const causeCode = err && typeof err.code === 'string' && err.code.length > 0 ? err.code : null;
+  return new SliceError(
+    `Cannot regenerate generated compose file "${label}" for slice "${sliceId}" during ${op}: ${detail}. Worktree and state were kept; restore the original compose file and run slice recover --slice ${sliceId}.`,
+    {
+      code: 'COMPOSE_DERIVED_REGENERATION_FAILED',
+      details: {
+        sliceId,
+        path: derivedRel ?? null,
+        operation: op,
+        ...(causeCode !== null ? { causeCode } : {}),
+        error: detail,
+      },
+    },
+  );
+};
+
+const resolveLifecycleDerivedRelFallback = (ctx, args) => {
+  if (!isPlainObject(args)) return null;
+  if (isPlainObject(args.sandboxRecord)) {
+    const fromSandbox = normalizeRepoRelPath(args.sandboxRecord.derivedComposeFile);
+    if (fromSandbox !== null) return fromSandbox;
+  }
+  if (isPlainObject(args.record)) {
+    const fromSlice = normalizeRepoRelPath(args.record.derivedComposeFile);
+    if (fromSlice !== null) return fromSlice;
+  }
+  const composeFile =
+    isPlainObject(args.sandboxRecord) &&
+    typeof args.sandboxRecord.composeFile === 'string' &&
+    args.sandboxRecord.composeFile.trim().length > 0
+      ? args.sandboxRecord.composeFile
+      : args.record?.config?.sandbox?.composeFile ??
+        args.record?.config?.sandbox?.compose_file;
+  if (typeof composeFile === 'string' && composeFile.trim().length > 0) {
+    try {
+      const derived = normalizeRepoRelPath(ctx.compose.deriveComposePath(composeFile));
+      if (derived !== null) return derived;
+    } catch {
+      // Best-effort fallback when the configured compose path is invalid.
+    }
+  }
+  return null;
+};
+
+const ensureDerivedComposeOrThrow = async (ctx, args) => {
+  try {
+    return await ensureDerivedComposeForLifecycle(ctx, args);
+  } catch (err) {
+    if (
+      err instanceof SliceError &&
+      (err.code === 'COMPOSE_PORTS_MISMATCH' ||
+        err.code === 'COMPOSE_DERIVED_PATH_CONFLICT')
+    ) {
+      throw err;
+    }
+    const fallback = resolveLifecycleDerivedRelFallback(ctx, args);
+    const detailPath =
+      err instanceof SliceError &&
+      isPlainObject(err.details) &&
+      typeof err.details.path === 'string'
+        ? normalizeRepoRelPath(err.details.path)
+        : null;
+    const derivedRel = fallback ?? detailPath;
+    throw derivedLifecycleFailedError(
+      args?.sliceId ?? null,
+      derivedRel,
+      err,
+      args?.operation,
+    );
+  }
+};
+
 const updateSliceUnderLock = (ctx, paths, sliceId, mutate) => {
   const current = ctx.state.readSlice(paths, sliceId, null);
   if (!current) {
@@ -1524,7 +1969,7 @@ const validateSandboxPreflight = async (ctx, { mainRoot, config, sliceId }) => {
 
 const validateResumeSandboxPreflight = async (
   ctx,
-  { worktreePath, config, sandboxRecord },
+  { worktreePath, config, sandboxRecord, sliceId },
 ) => {
   const sandbox = config.sandbox;
   if (!isPlainObject(sandbox)) {
@@ -1545,28 +1990,7 @@ const validateResumeSandboxPreflight = async (
   const compose = await Promise.resolve(
     ctx.compose.validateCompose({ root: worktreePath, composeFile }),
   );
-  if (
-    !isPlainObject(compose) ||
-    !Array.isArray(compose.logicalPorts) ||
-    typeof compose.composeAbs !== 'string' ||
-    compose.composeAbs.trim().length === 0 ||
-    typeof compose.baseDir !== 'string' ||
-    compose.baseDir.trim().length === 0 ||
-    typeof compose.derivedRel !== 'string' ||
-    !Array.isArray(compose.interpolatedVars) ||
-    !compose.interpolatedVars.every((item) => typeof item === 'string') ||
-    typeof compose.requiresDerivation !== 'boolean'
-  ) {
-    throw new SliceError('Compose validation returned an invalid result', {
-      code: 'COMPOSE_INVALID_RESULT',
-    });
-  }
-  const derivedRel = normalizeRepoRelPath(compose.derivedRel);
-  if (derivedRel === null) {
-    throw new SliceError('Compose validation returned an invalid result', {
-      code: 'COMPOSE_INVALID_RESULT',
-    });
-  }
+  const derivedRel = assertComposeValidationResult(compose);
   const composeRelRaw = path.relative(worktreePath, path.resolve(compose.composeAbs));
   if (
     !composeRelRaw ||
@@ -1585,30 +2009,20 @@ const validateResumeSandboxPreflight = async (
     }),
   );
 
-  if (isPlainObject(sandboxRecord)) {
-    if (!isPlainObject(sandboxRecord.portMap)) {
-      throw new SliceError('Sandbox record is missing its port allocation map', {
-        code: 'SANDBOX_INVALID_RECORD',
-      });
-    }
-    const recordedPorts = Object.keys(sandboxRecord.portMap)
-      .map((key) => Number(key))
-      .filter((port) => Number.isInteger(port) && port >= 1 && port <= 65535)
-      .sort((left, right) => left - right);
-    const composePorts = [...compose.logicalPorts].sort((left, right) => left - right);
-    if (
-      recordedPorts.length !== composePorts.length ||
-      recordedPorts.some((port, index) => port !== composePorts[index])
-    ) {
-      throw new SliceError(
-        `Compose logical ports (${composePorts.join(', ') || 'none'}) do not match the recorded sandbox allocation (${recordedPorts.join(', ') || 'none'}); discard or recreate the slice sandbox instead of resuming`,
-        {
-          code: 'COMPOSE_PORTS_MISMATCH',
-          details: { recordedPorts, composePorts },
-        },
-      );
-    }
-  }
+  assertSandboxRecordPortMap(sandboxRecord, compose.logicalPorts);
+  const recordedDerived = readRecordedDerivedPath({
+    source: 'sandbox',
+    record: sandboxRecord,
+    field: 'derivedComposeFile',
+    sliceId,
+  });
+  assertRecordedDerivedPathMatches({
+    recorded: recordedDerived,
+    source: 'sandbox',
+    field: 'derivedComposeFile',
+    sliceId,
+    derivedRel,
+  });
 
   return {
     logicalPorts: compose.logicalPorts,
@@ -4454,8 +4868,46 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
     worktreePath,
     config: current.config,
     sandboxRecord: initialSandboxRecord,
+    sliceId,
   });
+  const recordedProjectName =
+    isPlainObject(initialSandboxRecord) &&
+    typeof initialSandboxRecord.projectName === 'string' &&
+    initialSandboxRecord.projectName.trim().length > 0
+      ? initialSandboxRecord.projectName
+      : ctx.config.composeProjectName(sliceId, mainRoot);
+  const ensureResult = await ensureDerivedComposeForLifecycle(ctx, {
+    mainRoot,
+    paths,
+    sliceId,
+    record: current,
+    sandboxRecord: initialSandboxRecord,
+    worktreePath,
+    operation: 'resume',
+    projectName: recordedProjectName,
+    onPrepared: ({ derivedRel }) => {
+      current = updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+        ...withResumeCheckpoint(record, { derivedComposePrepared: true }),
+        derivedComposeFile: derivedRel,
+      }));
+    },
+    onWritten: () => {
+      current = updateSliceUnderLock(ctx, paths, sliceId, (record) =>
+        withResumeCheckpoint(record, { derivedComposeWritten: true }),
+      );
+    },
+  });
+
   let sandboxRecord = initialSandboxRecord;
+  if (ensureResult.used && isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
+    const updatedSandbox = isPlainObject(ensureResult.sandboxRecord)
+      ? ensureResult.sandboxRecord
+      : { ...sandboxRecord, derivedComposeFile: ensureResult.derivedRel };
+    if (updatedSandbox.derivedComposeFile !== sandboxRecord.derivedComposeFile) {
+      ctx.state.writeSandbox(paths, sliceId, updatedSandbox);
+    }
+    sandboxRecord = updatedSandbox;
+  }
   if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus === 'destroyed') {
     try {
       await Promise.resolve(
@@ -4474,20 +4926,6 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
     }
     ctx.state.deleteSandbox(paths, sliceId);
     sandboxRecord = null;
-  }
-
-  const hasDerivedComposeRecord =
-    isPlainObject(sandboxRecord) &&
-    typeof sandboxRecord.derivedComposeFile === 'string' &&
-    sandboxRecord.derivedComposeFile.trim().length > 0;
-  if (resumeCompose.requiresDerivation === true && !hasDerivedComposeRecord) {
-    throw new SliceError(
-      `Cannot resume slice "${sliceId}": the original compose file requires a generated compose file, but no derived compose record is available. Resume does not recreate generated compose files; discard and recreate the slice, or restore the sandbox record with its derived compose file.`,
-      {
-        code: 'COMPOSE_DERIVED_RECORD_MISSING',
-        details: { sliceId, derivedRel: resumeCompose.derivedRel },
-      },
-    );
   }
 
   const startAndWait = async (recordToStart) => {
@@ -4579,6 +5017,7 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
           logicalPorts: resumeCompose.logicalPorts,
           stateHome: ctx.stateHome,
           deps: ctx.sandboxDeps,
+          ...(ensureResult.used ? { derivedComposeFile: ensureResult.derivedRel } : {}),
         }),
       );
     } catch (err) {
