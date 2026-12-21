@@ -798,3 +798,299 @@ test('stopSandbox uses down -v only for volumes and down for containers', () => 
     'SANDBOX_STOP_FAILED',
   );
 });
+
+test('allocateSandbox stores derivedComposeFile when provided and omits it otherwise', (t) => {
+  const mainRoot = makeMainRoot(t);
+  const derivedComposeFile = 'infra/.sowa-compose.generated.yml';
+  const record = allocateSandbox({
+    mainRoot,
+    sliceId: 'derived-slice',
+    branch: 'feat/derived-slice',
+    config: makeConfig({ composeFile: 'infra/docker-compose.yml' }),
+    logicalPorts: [5432],
+    stateHome: makeStateHome(t),
+    deps: freeDeps(),
+    derivedComposeFile,
+  });
+
+  assert.equal(record.composeFile, 'infra/docker-compose.yml');
+  assert.equal(record.derivedComposeFile, derivedComposeFile);
+  assert.equal(Object.hasOwn(record, 'derivedComposeFile'), true);
+
+  const plain = allocateSandbox({
+    mainRoot,
+    sliceId: 'plain-slice',
+    branch: 'feat/plain-slice',
+    config: makeConfig(),
+    logicalPorts: [5432],
+    stateHome: makeStateHome(t),
+    deps: freeDeps(),
+  });
+  assert.equal(Object.hasOwn(plain, 'derivedComposeFile'), false);
+
+  const explicitUndefined = allocateSandbox({
+    mainRoot,
+    sliceId: 'undefined-slice',
+    branch: 'feat/undefined-slice',
+    config: makeConfig(),
+    logicalPorts: [5432],
+    stateHome: makeStateHome(t),
+    deps: freeDeps(),
+    derivedComposeFile: undefined,
+  });
+  assert.equal(Object.hasOwn(explicitUndefined, 'derivedComposeFile'), false);
+});
+
+test('allocateSandbox rejects invalid derivedComposeFile paths without mutating allocations', (t) => {
+  const mainRoot = makeMainRoot(t);
+  const invalidPaths = [
+    '',
+    '   ',
+    null,
+    123,
+    ['x'],
+    '/abs/.sowa-compose.generated.yml',
+    'C:\\repo\\.sowa-compose.generated.yml',
+    'C:/repo/.sowa-compose.generated.yml',
+    '\\\\server\\share\\compose.yml',
+    '..\\outside.yml',
+    'infra\\compose.yml',
+    '../outside.yml',
+    'infra/../outside.yml',
+    '..',
+    'infra//compose.yml',
+    'infra/',
+    'bad\0path',
+    'bad\npath',
+  ];
+
+  for (const derivedComposeFile of invalidPaths) {
+    const stateHome = makeStateHome(t);
+    assertSliceError(
+      () =>
+        allocateSandbox({
+          mainRoot,
+          sliceId: 'invalid-slice',
+          branch: 'feat/invalid-slice',
+          config: makeConfig(),
+          logicalPorts: [5432],
+          stateHome,
+          deps: freeDeps(),
+          derivedComposeFile,
+        }),
+      /derivedComposeFile/,
+      'SANDBOX_INVALID_ARGS',
+    );
+    assert.deepEqual(readAllocations(stateHome), { schemaVersion: 1, allocations: {} });
+    assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
+  }
+});
+
+test('buildComposeCommand resolves -f from derivedComposeFile, composeFile, then config', () => {
+  const worktreePath = 'C:\\repo\\.worktrees\\slice-one';
+  const projectName = 'sowa-slice-one-abcd1234';
+  const portMap = { 5432: 55432 };
+
+  const derived = buildComposeCommand({
+    sandboxRecord: makeRecord({ derivedComposeFile: 'infra/.sowa-compose.generated.yml' }),
+    config: makeConfig({ composeFile: 'other/docker-compose.yml', wslDistro: 'Ubuntu-22.04' }),
+    worktreePath,
+    projectName,
+    portMap,
+    composeArgs: ['up', '-d'],
+  });
+  assert.equal(derived.command, 'wsl');
+  assert.deepEqual(derived.args, [
+    '-d',
+    'Ubuntu-22.04',
+    '--cd',
+    worktreePath,
+    '--',
+    'env',
+    '-u',
+    'LOOPBACK_IP',
+    `COMPOSE_PROJECT_NAME=${projectName}`,
+    'SOWA_HOST_PORT_5432=55432',
+    'podman',
+    'compose',
+    '-p',
+    projectName,
+    '-f',
+    'infra/.sowa-compose.generated.yml',
+    'up',
+    '-d',
+  ]);
+
+  const recordCompose = buildComposeCommand({
+    sandboxRecord: makeRecord({ composeFile: 'compose/stack.yml' }),
+    config: makeConfig({ composeFile: 'other/docker-compose.yml' }),
+    worktreePath,
+    projectName,
+    portMap,
+  });
+  assert.equal(recordCompose.args[recordCompose.args.indexOf('-p') + 1], projectName);
+  assert.equal(recordCompose.args[recordCompose.args.indexOf('-f') + 1], 'compose/stack.yml');
+  assert.ok(recordCompose.args.includes(`COMPOSE_PROJECT_NAME=${projectName}`));
+  assert.ok(recordCompose.args.includes('SOWA_HOST_PORT_5432=55432'));
+
+  const configFallback = buildComposeCommand({
+    sandboxRecord: makeRecord({ composeFile: undefined }),
+    config: makeConfig({ composeFile: 'config/docker-compose.yml' }),
+    worktreePath,
+    projectName,
+    portMap,
+  });
+  assert.equal(configFallback.args[configFallback.args.indexOf('-f') + 1], 'config/docker-compose.yml');
+
+  const noRecord = buildComposeCommand({
+    config: makeConfig({ composeFile: 'config/docker-compose.yml' }),
+    worktreePath,
+    projectName,
+    portMap,
+  });
+  assert.equal(noRecord.args[noRecord.args.indexOf('-f') + 1], 'config/docker-compose.yml');
+
+  const invalidConfigIgnored = buildComposeCommand({
+    sandboxRecord: makeRecord({ derivedComposeFile: '.sowa-compose.generated.yml' }),
+    config: makeConfig({ composeFile: '' }),
+    worktreePath,
+    projectName,
+    portMap,
+  });
+  assert.equal(
+    invalidConfigIgnored.args[invalidConfigIgnored.args.indexOf('-f') + 1],
+    '.sowa-compose.generated.yml',
+  );
+});
+
+test('buildComposeCommand rejects invalid sandbox record paths with SANDBOX_INVALID_RECORD', () => {
+  const baseArgs = {
+    config: makeConfig(),
+    worktreePath: 'C:\\repo\\wt',
+    projectName: 'sowa-slice-one-abcd1234',
+    portMap: { 5432: 55432 },
+  };
+  const invalidPaths = [
+    '',
+    '   ',
+    null,
+    42,
+    '/abs/docker-compose.yml',
+    'C:\\repo\\docker-compose.yml',
+    'C:/repo/docker-compose.yml',
+    '\\\\server\\share\\compose.yml',
+    '..\\docker-compose.yml',
+    'infra\\compose.yml',
+    '../outside.yml',
+    'infra/../outside.yml',
+    '..',
+    'infra//compose.yml',
+    'infra/',
+    'bad\0path',
+    'bad\npath',
+  ];
+
+  for (const invalidPath of invalidPaths) {
+    const derivedRecord = makeRecord({ derivedComposeFile: invalidPath });
+    assertSliceError(
+      () => buildComposeCommand({ ...baseArgs, sandboxRecord: derivedRecord }),
+      /derivedComposeFile/,
+      'SANDBOX_INVALID_RECORD',
+    );
+    const composeRecord = makeRecord({
+      derivedComposeFile: undefined,
+      composeFile: invalidPath,
+    });
+    assertSliceError(
+      () => buildComposeCommand({ ...baseArgs, sandboxRecord: composeRecord }),
+      /composeFile/,
+      'SANDBOX_INVALID_RECORD',
+    );
+  }
+
+  assertSliceError(
+    () => buildComposeCommand({ ...baseArgs, sandboxRecord: 'not-an-object' }),
+    /sandboxRecord/,
+    'SANDBOX_INVALID_RECORD',
+  );
+  assertSliceError(
+    () =>
+      buildComposeCommand({
+        ...baseArgs,
+        sandboxRecord: makeRecord({
+          derivedComposeFile: '../evil.yml',
+          composeFile: 'docker-compose.yml',
+        }),
+      }),
+    /derivedComposeFile/,
+    'SANDBOX_INVALID_RECORD',
+  );
+});
+
+test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path from the record', () => {
+  const derivedComposeFile = 'infra/.sowa-compose.generated.yml';
+  const record = makeRecord({
+    derivedComposeFile,
+    stackStatus: 'starting',
+    branch: 'feat/derived',
+  });
+  const calls = [];
+  const spawn = (command, args) => {
+    calls.push({ command, args });
+    return { status: 0, stdout: '[{"Health":"healthy"}]', stderr: '' };
+  };
+
+  const started = startSandbox({
+    sandboxRecord: record,
+    config: makeConfig({ composeFile: 'ignored/docker-compose.yml' }),
+    worktreePath: 'C:\\repo\\wt',
+    deps: { spawn },
+  });
+  assert.equal(started.stackStatus, 'running');
+  assert.equal(started.derivedComposeFile, derivedComposeFile);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'wsl');
+  assert.equal(calls[0].args[calls[0].args.indexOf('-p') + 1], record.projectName);
+  assert.equal(calls[0].args[calls[0].args.indexOf('-f') + 1], derivedComposeFile);
+  assert.ok(calls[0].args.includes('up'));
+  assert.ok(calls[0].args.includes(`COMPOSE_PROJECT_NAME=${record.projectName}`));
+  assert.ok(calls[0].args.includes('SOWA_HOST_PORT_5432=55432'));
+
+  const health = waitForHealth({
+    sandboxRecord: { ...started, stackStatus: 'running' },
+    config: makeConfig({ healthService: 'postgres', composeFile: 'ignored/docker-compose.yml' }),
+    worktreePath: 'C:\\repo\\wt',
+    deps: { spawn },
+  });
+  assert.equal(health.stackStatus, 'running');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].args[calls[1].args.indexOf('-p') + 1], record.projectName);
+  assert.equal(calls[1].args[calls[1].args.indexOf('-f') + 1], derivedComposeFile);
+  assert.ok(calls[1].args.includes('ps'));
+
+  const stoppedVolumes = stopSandbox({
+    sandboxRecord: health,
+    config: makeConfig({ composeFile: 'ignored/docker-compose.yml' }),
+    worktreePath: 'C:\\repo\\wt',
+    mode: 'volumes',
+    deps: { spawn },
+  });
+  assert.equal(stoppedVolumes.stackStatus, 'destroyed');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].args[calls[2].args.indexOf('-p') + 1], record.projectName);
+  assert.equal(calls[2].args[calls[2].args.indexOf('-f') + 1], derivedComposeFile);
+  assert.deepEqual(calls[2].args.slice(-2), ['down', '-v']);
+  assert.ok(calls[2].args.includes(`COMPOSE_PROJECT_NAME=${record.projectName}`));
+
+  const stoppedContainers = stopSandbox({
+    sandboxRecord: { ...stoppedVolumes, stackStatus: 'running' },
+    config: makeConfig({ composeFile: 'ignored/docker-compose.yml' }),
+    worktreePath: 'C:\\repo\\wt',
+    mode: 'containers',
+    deps: { spawn },
+  });
+  assert.equal(stoppedContainers.stackStatus, 'stopped');
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].args[calls[3].args.indexOf('-f') + 1], derivedComposeFile);
+  assert.equal(calls[3].args.includes('-v'), false);
+});

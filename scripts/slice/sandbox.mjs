@@ -48,6 +48,26 @@ const assertStateHome = (stateHome) =>
     stateHome,
   });
 
+const assertRepoRelativePath = (value, { name, code, details }) => {
+  if (
+    typeof value !== 'string' ||
+    value.trim().length === 0 ||
+    value.includes('\0') ||
+    value.includes('\r') ||
+    value.includes('\n') ||
+    value.includes('\\') ||
+    value.startsWith('/') ||
+    /^[A-Za-z]:/.test(value) ||
+    value.split('/').some((segment) => segment.length === 0 || segment === '..')
+  ) {
+    throw new SliceError(`${name} must be a repo-relative POSIX path`, {
+      code,
+      details,
+    });
+  }
+  return value;
+};
+
 const getSandboxConfig = (config, fnName) => {
   if (!isPlainObject(config)) {
     throw new SliceError(`${fnName} requires a configuration object`, {
@@ -192,6 +212,7 @@ const executeCompose = ({
   const options = normalizeDeps(deps);
   const spawnFn = options.spawn ?? defaultSpawn;
   const { command, args } = buildComposeCommand({
+    sandboxRecord,
     config,
     worktreePath,
     projectName: sandboxRecord.projectName,
@@ -316,6 +337,7 @@ export function wslPath(winPath) {
 }
 
 export function buildComposeCommand({
+  sandboxRecord,
   config,
   worktreePath,
   projectName,
@@ -324,7 +346,28 @@ export function buildComposeCommand({
 } = {}) {
   const sandbox = getSandboxConfig(config, 'buildComposeCommand');
   const wslDistro = readWslDistro(sandbox);
-  const composeFile = readComposeFile(sandbox);
+  let composeFile = null;
+  if (sandboxRecord !== undefined && sandboxRecord !== null) {
+    if (!isPlainObject(sandboxRecord)) {
+      throw new SliceError('sandboxRecord must be an object', {
+        code: 'SANDBOX_INVALID_RECORD',
+      });
+    }
+    if (sandboxRecord.derivedComposeFile !== undefined) {
+      composeFile = assertRepoRelativePath(sandboxRecord.derivedComposeFile, {
+        name: 'sandboxRecord.derivedComposeFile',
+        code: 'SANDBOX_INVALID_RECORD',
+        details: { field: 'derivedComposeFile' },
+      });
+    } else if (sandboxRecord.composeFile !== undefined) {
+      composeFile = assertRepoRelativePath(sandboxRecord.composeFile, {
+        name: 'sandboxRecord.composeFile',
+        code: 'SANDBOX_INVALID_RECORD',
+        details: { field: 'composeFile' },
+      });
+    }
+  }
+  if (composeFile === null) composeFile = readComposeFile(sandbox);
   const managed = buildManagedComposeEnv({ projectName, portMap });
   assertString(worktreePath, 'buildComposeCommand requires a worktree path');
 
@@ -489,6 +532,7 @@ export function allocateSandbox({
   logicalPorts,
   stateHome,
   deps,
+  derivedComposeFile,
 } = {}) {
   assertMainRoot(mainRoot);
   assertSliceId(sliceId);
@@ -504,6 +548,14 @@ export function allocateSandbox({
   }
   const composeFile = readComposeFile(sandbox);
   const wslDistro = readWslDistro(sandbox);
+  const resolvedDerivedComposeFile =
+    derivedComposeFile === undefined
+      ? null
+      : assertRepoRelativePath(derivedComposeFile, {
+          name: 'derivedComposeFile',
+          code: 'SANDBOX_INVALID_ARGS',
+          details: { field: 'derivedComposeFile' },
+        });
   const ports = normalizeLogicalPorts(logicalPorts);
   const projectName = composeProjectName(sliceId, mainRoot);
   const key = allocationKey(mainRoot, sliceId);
@@ -541,6 +593,9 @@ export function allocateSandbox({
       ip,
       portMap,
       composeFile,
+      ...(resolvedDerivedComposeFile === null
+        ? {}
+        : { derivedComposeFile: resolvedDerivedComposeFile }),
       stackStatus: 'starting',
       startedAt,
     };
@@ -633,6 +688,7 @@ export function waitForHealth({ sandboxRecord, config, worktreePath, deps } = {}
   const branch = typeof sandboxRecord.branch === 'string' ? sandboxRecord.branch : '';
   const serviceLabel = `service "${healthService}" for branch "${branch}"`;
   const { command, args } = buildComposeCommand({
+    sandboxRecord,
     config,
     worktreePath,
     projectName: sandboxRecord.projectName,
