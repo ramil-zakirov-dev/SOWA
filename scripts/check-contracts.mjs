@@ -83,6 +83,11 @@ const SKILL_REQUIRED_TOKENS = [
 
 const SKILL_REFERENCE_FILES = ['references/schema.md', 'references/assessment.md'];
 
+export const SKILL_REFERENCE_REQUIRED_TOKENS = {
+  'references/schema.md': ['1-2 task plan', 'compaction is skipped'],
+  'references/assessment.md': ['1-2 task plan', 'compaction is skipped'],
+};
+
 const checkTextHygiene = (errors, relPath, text) => {
   for (const rule of FORBIDDEN_PATTERNS) {
     if (rule.regex.test(text)) {
@@ -268,6 +273,13 @@ export function checkContracts({ root = ROOT } = {}) {
         }
         if (!stat || !stat.isFile()) {
           errors.push(`skills/${id}/${ref}: missing`);
+          continue;
+        }
+        const refRaw = fs.readFileSync(refPath, 'utf8');
+        for (const token of SKILL_REFERENCE_REQUIRED_TOKENS[ref] ?? []) {
+          if (!refRaw.includes(token)) {
+            errors.push(`skills/${id}/${ref}: missing required token "${token}"`);
+          }
         }
       }
     }

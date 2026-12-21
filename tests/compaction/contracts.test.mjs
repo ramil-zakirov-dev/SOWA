@@ -62,6 +62,11 @@ test('workflow rules include compaction gate tokens and stop-gate prohibitions',
   const section5 = normalize(sectionBetween(workflow, '## 5.', '## 6.'));
   assert.ok(section5.includes('sowa_compact'));
   assert.ok(section5.includes('plan_ready'));
+  assert.ok(section5.includes('compaction is skipped for a 1-2 task plan'));
+  assert.ok(section5.includes('plan-executor'));
+  assert.ok(section5.includes('plugin-injected new turn'));
+  assert.ok(section5.includes('same session'));
+  assert.ok(!section5.includes('inline'), 'section 5 must not keep the 1-2 inline route');
   assert.match(
     section5,
     /Do not call `executing-plans`, `subagent-driven-development`, `plan-executor`, or `task-verifier` in the same turn\./,
@@ -94,6 +99,10 @@ test('workflow rules include compaction gate tokens and stop-gate prohibitions',
   assert.match(section6, /ambiguous/i);
   assert.match(section6, /do not call `sowa_compact`/);
   assert.match(section6, /directive returned by `sowa_compact`/);
+  assert.match(section6, /default execution route is `plan-executor` per task/i);
+  assert.match(section6, /owner explicitly overrides the route to inline execution/i);
+  assert.match(section6, /verify each task via `task-verifier`/i);
+  assert.match(section6, /final slice verification[\s\S]*`slice-verifier`/i);
   assert.ok(
     !/compaction\.mode|execution\.auto_start/.test(section6),
     'section 6 must stay config-independent',
@@ -106,6 +115,7 @@ test('workflow rules include compaction gate tokens and stop-gate prohibitions',
     section7,
     /auto-start turn[\s\S]*?sowa_slice_start[\s\S]*?repository-relative spec and plan paths before executing any task/,
   );
+  assert.match(section7, /whether compaction ran or was skipped/i);
 
   assert.ok(!workflow.includes('compaction.mode'), 'workflow text must stay mode-independent');
   assert.ok(!workflow.includes('execution.auto_start'), 'workflow text must stay mode-independent');
@@ -172,6 +182,46 @@ test('README documents compaction and execution configuration and repository sha
   assert.match(readme, /never starts plan execution or slice start directly/i);
   assert.match(readme, /Live OpenCode V2 host behavior/);
   assert.match(readme, /never requests compaction or starts execution itself/);
+
+  assert.ok(
+    readme.includes('For a 1-2 task plan, plan-gate compaction is skipped.'),
+    'README must document the small-plan compaction skip',
+  );
+  assert.ok(
+    readme.includes('^### Task \\d+:'),
+    'README must document the task-heading pattern',
+  );
+  assert.ok(
+    readme.includes('The default execution route is `plan-executor` per task for every plan size.'),
+    'README must document the default execution route for every plan size',
+  );
+  assert.match(readme, /fail-safe/i);
+  assert.match(readme, /0 tasks[\s\S]*3 or more tasks[\s\S]*read failure/i);
+  assert.match(readme, /without compaction/i);
+  assert.ok(readme.includes('skip pending'), 'README must document the skip pending gate');
+  assert.ok(
+    readme.includes('`skipCompaction`'),
+    'README must document the pending skipCompaction field',
+  );
+  assert.match(readme, /skip-aware directive/i);
+  assert.match(readme, /`canAutomate\(\)`/);
+  assert.ok(
+    readme.includes('no task-count route selection'),
+    'README must state that task count does not select the route',
+  );
+  assert.match(
+    readme,
+    /Live OpenCode V2 host behavior[\s\S]*skip-compaction/i,
+    'README must include skip-compaction prompt injection in the live-host caveat',
+  );
+  assert.ok(
+    !/1-2 tasks?.*inline/i.test(readme),
+    'README must not claim that 1-2 tasks run inline',
+  );
+  assert.ok(
+    !/route.*by task count/i.test(readme),
+    'README must not claim that task count selects the route',
+  );
 });
 
 test('checkContracts requires compaction workflow tokens in a fixture root', (t) => {

@@ -69,15 +69,20 @@ Recommend deviations only with observed evidence and explain why:
   exists or is planned, the portproxy helper can be installed, and required
   `${VAR}` environment variables can be provided. Otherwise keep sandbox
   disabled and explain the prerequisites.
-- **Compaction mode:** Default to `"manual"`. Recommend `"auto"` when the owner
-  wants automatic host compaction at workflow gates and accepts host-dependent
-  behavior. Recommend `"off"` only when the owner wants no compaction
-  instruction or mention at gates. `method` stays `"host"`.
+- **Compaction mode:** Default to `"manual"`. For a 1-2 task plan, plan-gate
+  compaction is skipped in every mode: `"manual"` does not ask the owner to
+  compact small plans, and `"auto"` does not request host compaction for them.
+  Recommend `"auto"` when the owner wants host compaction at workflow gates for
+  larger plans and accepts host-dependent behavior. Recommend `"off"` only when
+  the owner wants no compaction instruction or mention at gates. `method` stays
+  `"host"`.
 - **Auto-start execution:** Recommend `execution.auto_start: true` only when the
-  user explicitly wants automatic execution after `plan_ready` compaction, and
-  require `compaction.mode: "auto"`. State the risk that it removes the owner
-  plan-approval and route-override pause after plan-gate compaction. It never
-  applies to `slice_pass`.
+  user explicitly wants automatic execution after `plan_ready` compaction or
+  after skipped compaction for a 1-2 task plan, and require
+  `compaction.mode: "auto"`. State the risk that it removes the owner
+  plan-approval and route-override pause after plan-gate compaction or skipped
+  compaction, and that prompt injection after skipped compaction starts a new
+  turn in the same session. It never applies to `slice_pass`.
 - **Worktree copy:** Recommend `worktree.copy` only for untracked local files
   that are required inside worktrees; never copy secrets into git.
 

@@ -62,13 +62,22 @@ validation command itself is defined in `SKILL.md`.
 
 Behavior of `compaction.mode`:
 
-- `"manual"` — the compaction tool instructs the model to stop the turn, ask
-  the owner to compact context manually, and wait for the owner's next message.
-- `"auto"` — the compaction tool records the pending gate, and the plugin
-  requests host compaction through the host session API after the turn
-  completes.
-- `"off"` — the compaction tool instructs the model to continue without
-  mentioning compaction; the stop gate still waits for the owner's next message.
+- For a 1-2 task plan, plan-gate compaction is skipped: the tool counts
+  `^### Task \d+:` headings in the validated plan file and sets
+  `skipCompaction: true` only for 1 or 2 tasks. Counts of 0, 3 or more, or a
+  read failure keep the normal compaction path.
+- `"manual"` — asks the owner to compact context manually only for non-skipped
+  plans; when compaction is skipped for a 1-2 task plan it instructs the model
+  to stop the turn, report the saved plan, and wait for the owner's next
+  message without asking to compact.
+- `"auto"` — records the pending gate and requests host compaction through the
+  host session API after the turn completes for non-skipped plans; for a 1-2
+  task plan where compaction is skipped, the plugin re-reads policy after turn
+  success and, with `execution.auto_start: true`, injects the execution prompt
+  directly without requesting host compaction, otherwise it clears pending
+  without compaction or prompt.
+- `"off"` — instructs the model to continue without mentioning compaction; the
+  stop gate still waits for the owner's next message.
 
 ### `execution`
 
@@ -78,9 +87,11 @@ Behavior of `compaction.mode`:
 
 `execution.auto_start: true` applies only to the `plan_ready` gate, never to
 `slice_pass`. On a correlated `plan_ready` compaction completion it injects one
-prompt that starts a new turn to execute the saved plan. When
-`execution.auto_start: true`, the owner plan-approval and route-override pause
-is removed after plan-gate compaction; leave it `false` to preserve that pause.
+prompt that starts a new turn to execute the saved plan; prompt injection after
+skipped compaction for a 1-2 task plan happens directly after turn success
+without waiting for compaction events. When `execution.auto_start: true`, the
+owner plan-approval and route-override pause is removed after plan-gate
+compaction or skipped compaction; leave it `false` to preserve that pause.
 
 ## Cross-Field Rules
 

@@ -167,10 +167,24 @@ behavior (`manual` compaction and no automatic execution).
 Defaults: `compaction.mode: "manual"`, `compaction.method: "host"`,
 `execution.auto_start: false`.
 
+For a 1-2 task plan, plan-gate compaction is skipped. After validating the
+repository-relative plan path, `sowa_compact` counts lines matching
+`^### Task \d+:` in the saved plan. Counts of exactly 1 or 2 tasks set
+`skipCompaction: true` and return skip-aware directives. In a fail-safe
+fallback, 0 tasks, 3 or more tasks, or a read failure keep the normal
+compaction path, and a read failure also logs a `[sowa]` warning. The decision
+is recorded at tool-call time and is not recomputed after the plan file
+changes.
+
 - `compaction.mode`:
-  - `manual` — `sowa_compact` returns a directive to stop the turn and ask the
-    owner to compact context manually, matching the existing workflow.
-  - `auto` — `sowa_compact` records the pending gate; SOWA requests compaction
+  - `manual` — for a 1-2 task plan skip, `sowa_compact` returns a directive to
+    stop the turn, report the saved plan path, task count, and route, and wait
+    for the owner's next message without asking for manual compaction; other
+    plans keep the manual compaction directive that asks the owner to compact
+    context manually.
+  - `auto` — `sowa_compact` records the pending gate with `skipCompaction` and
+    returns a skip-aware directive; for a skipped 1-2 task plan SOWA never
+    requests host compaction. For other plans the plugin requests compaction
     through the host after the current turn succeeds.
   - `off` — `sowa_compact` returns a directive to continue without mentioning
     compaction; the stop gate still waits for the owner's next message.
@@ -204,32 +218,48 @@ returns a mode- and gate-specific directive; it never requests compaction or
 starts execution itself. Child/subagent sessions are rejected. Invalid gate,
 path, or slice context input returns an actionable error without recording
 pending state. If the host lacks `ctx.event.subscribe`, `ctx.session.compact`,
-or `ctx.session.prompt`, the tool warns and behaves like `manual`.
+or `ctx.session.prompt`, the tool warns and behaves like `manual`; for a 1-2
+task plan skip it returns a manual-like no-compaction directive and records no
+pending gate. The skip path reuses the `canAutomate()` capability predicate
+(active event subscription plus `ctx.session.compact` and `ctx.session.prompt`)
+even though it never calls `ctx.session.compact`.
 
-In `auto` mode the plugin requests compaction only after the gate turn succeeds
-and correlates `session.compaction.started.data.inputID` with the admitted
-request. Uncorrelated, coalesced, mismatched, failed, or interrupted compaction
-fails closed without starting execution. On a correlated `plan_ready`
-completion with current `execution.auto_start: true`, the plugin injects one
-prompt that starts a new turn to execute the saved plan; the `writing-plans`
-turn itself never starts implementation. With `execution.auto_start: false`,
-compaction still runs in `auto` mode but execution waits for the owner. For
-`slice_pass`, `auto` mode compacts after the turn and injects one prompt that
-starts a new turn for brainstorming and deep exploration of the next slice;
-`execution.auto_start` applies only to the `plan_ready` gate and is not
-consulted for `slice_pass`. That next-slice turn only begins brainstorming and
-deep exploration and never starts plan execution or slice start directly. When
-the slice is the last slice of its stage, was done with no stage framing, or
-has ambiguous stage framing or an unparseable Slice Map, the workflow does not
-call `sowa_compact`, so no compaction request and no prompt occur. Manual mode
-keeps the owner reminder with the slice transition, and `off` omits compaction
-mention.
+In `auto` mode `sowa_compact` records the skip pending gate with
+`skipCompaction: true` for a 1-2 task plan with either `execution.auto_start`
+value; `manual` and `off` modes record no pending gate for skip directives. For
+a non-skipped plan in `auto` mode the plugin requests compaction only after the
+gate turn succeeds and correlates `session.compaction.started.data.inputID`
+with the admitted request. Uncorrelated, coalesced, mismatched, failed, or
+interrupted compaction fails closed without starting execution. For a skipped
+plan the plugin never calls `ctx.session.compact`: on
+`session.execution.succeeded` it re-reads policy and, with current
+`execution.auto_start: true` and `canAutomate()` true, clears the pending gate
+and injects one prompt that starts execution in a new turn in the same session
+without compaction. With `execution.auto_start: false` or a policy changed away
+from `auto`, it clears the pending gate without compaction or prompt; missing
+runtime capabilities or a policy read failure clear it with a warning and
+inject nothing; a rejected prompt logs a warning and is not retried. On a
+correlated non-skipped `plan_ready` completion with current
+`execution.auto_start: true`, the plugin injects one prompt that starts a new
+turn to execute the saved plan; the `writing-plans` turn itself never starts
+implementation. With `execution.auto_start: false`, compaction still runs in
+`auto` mode but execution waits for the owner. For `slice_pass`, `auto` mode
+compacts after the turn and injects one prompt that starts a new turn for
+brainstorming and deep exploration of the next slice; `execution.auto_start`
+applies only to the `plan_ready` gate and is not consulted for `slice_pass`.
+That next-slice turn only begins brainstorming and deep exploration and never
+starts plan execution or slice start directly. When the slice is the last slice
+of its stage, was done with no stage framing, or has ambiguous stage framing or
+an unparseable Slice Map, the workflow does not call `sowa_compact`, so no
+compaction request and no prompt occur. Manual mode keeps the owner reminder
+with the slice transition, and `off` omits compaction mention.
 
 The owner plan-approval and route-override pause is removed only when
 `execution.auto_start: true`; it is preserved in `manual`/`off` modes and in
 `auto` mode with `execution.auto_start: false`. When execution waits for the
-owner, the owner starts it in a separate message and may override the route;
-automatic execution chooses the route by task count.
+owner, the owner starts it in a separate message and may override the route.
+The default execution route is `plan-executor` per task for every plan size.
+The route does not depend on task count; there is no task-count route selection.
 
 ### Repository shapes and slice ordering
 
@@ -238,16 +268,18 @@ Compaction and auto-start never require git or a worktree:
 - No `.sowa/config.json`: defaults (`manual`, `auto_start: false`); no
   compaction request and no prompt injection.
 - Non-git directory with `.sowa/config.json`: policy is read from the nearest
-  `.sowa` ancestor; auto compaction and auto-start work in place without any git
-  or worktree operation. Isolation configured without git still fails closed
-  independently.
+  `.sowa` ancestor; auto compaction, skipped plan-gate compaction, and
+  auto-start work in place without any git or worktree operation. Isolation
+  configured without git still fails closed independently.
 - Git repository, isolation disabled: policy is read from
-  `<git root>/.sowa/config.json`; the auto flow runs in the current checkout
-  with no slice lifecycle call.
-- Git repository, worktree isolation enabled: the auto-started execution turn
-  still calls `sowa_slice_start` with the repository-relative spec and plan
-  paths before executing tasks, then executes the plan from the same
-  repository-relative path in the slice worktree.
+  `<git root>/.sowa/config.json`; the auto flow with compaction or with skipped
+  plan-gate compaction runs in the current checkout with no slice lifecycle
+  call.
+- Git repository, worktree isolation enabled: the auto-started execution turn,
+  after compaction or after skipped compaction, still calls `sowa_slice_start`
+  with the repository-relative spec and plan paths before executing tasks, then
+  executes the plan from the same repository-relative path in the slice
+  worktree.
 
 With worktree isolation active, SOWA calls `sowa_slice_close` unconditionally
 after `slice-verifier` returns `PASS`, before the next-slice branch. This keeps
@@ -261,10 +293,11 @@ otherwise no compaction request or prompt occurs.
 
 Live OpenCode V2 host behavior — direct `sowa_compact` tool registration,
 `session.compaction.started.inputID` correlation and coalescing, event ordering,
-prompt injection starting a new turn, and slice session moves during
-auto-started turns — is verified manually; unit tests mock those host
-boundaries and report them as `Not verified`. Runtime capability checks fail
-closed when these host capabilities are unavailable.
+prompt injection starting a new turn, skip-compaction prompt injection and
+auto-start without compaction, and slice session moves during auto-started
+turns — is verified manually; unit tests mock those host boundaries and report
+them as `Not verified`. Runtime capability checks fail closed when these host
+capabilities are unavailable.
 
 ## Checks
 

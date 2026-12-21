@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkContracts } from '../../scripts/check-contracts.mjs';
+import {
+  SKILL_REFERENCE_REQUIRED_TOKENS,
+  checkContracts,
+} from '../../scripts/check-contracts.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CHECK_SCRIPT = path.join(REPO_ROOT, 'scripts', 'check-contracts.mjs');
@@ -163,6 +166,26 @@ test('checkContracts reports missing skill reference files', (t) => {
       errors.some((error) => error.includes(`skills/sowa-config/${ref}: missing`)),
       `expected missing reference error for ${ref}, got: ${JSON.stringify(errors)}`,
     );
+  }
+});
+
+test('checkContracts reports missing required skill reference tokens', (t) => {
+  for (const [ref, tokens] of Object.entries(SKILL_REFERENCE_REQUIRED_TOKENS)) {
+    for (const token of tokens) {
+      const fixture = makeFixtureRoot(t);
+      replaceSkillToken(fixture, `skills/sowa-config/${ref}`, token);
+
+      const errors = checkContracts({ root: fixture });
+      assert.ok(
+        errors.some(
+          (error) =>
+            error.includes(`skills/sowa-config/${ref}`) &&
+            error.includes('missing required token') &&
+            error.includes(token),
+        ),
+        `expected missing reference token error for ${ref}: ${token}, got: ${JSON.stringify(errors)}`,
+      );
+    }
   }
 });
 

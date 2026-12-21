@@ -176,30 +176,32 @@ same turn.
 1. Call `sowa_compact` with gate `plan_ready` and the repository-relative plan
    path.
 2. Follow the directive returned by `sowa_compact` for what the report says
-   about compaction and when execution starts: manual owner compaction, no
-   compaction mention, automatic compaction, or automatic execution after
-   compaction.
+   about compaction and when execution starts. When compaction is skipped for a
+   1-2 task plan, do not ask the owner to compact and still end the turn.
 3. Report only the saved plan path, task count, and recommended route, then end
-   the turn. Count tasks matching `^### Task \d+:`; **1–2 tasks** -> inline
-   (`superpowers:executing-plans`); **3+ tasks** -> `plan-executor` subagent per
-   task.
+   the turn. Count tasks matching `^### Task \d+:` and route every task to the
+   `plan-executor` subagent; route selection never depends on task count.
 
 Do not call `executing-plans`, `subagent-driven-development`, `plan-executor`,
 or `task-verifier` in the same turn. Execution never begins in the
 `writing-plans` turn. When execution waits for the owner's next message, the
 owner starts it in a separate message and may override the route in one
 sentence. When the directive enables automatic execution, execution starts only
-in the plugin-injected new turn after compaction completes; the route is chosen
-by task count and there is no owner route override.
+in the plugin-injected new turn after compaction completes, or, when compaction
+is skipped for a 1-2 task plan, in a plugin-injected new turn in the same
+session; there is no owner route override.
 
 ## 6. Post-Plan Production Loop
 
-Independent verification applies regardless of route: even for inline work,
-verify each task via `task-verifier`.
+The default execution route is `plan-executor` per task for every plan size.
+Inline execution is allowed only when the owner explicitly overrides the route
+to inline execution when starting execution; even for inline work, verify each
+task via `task-verifier`.
 
 For each task:
 
-1. **Implement.** On the 3+ route, call `plan-executor`; inline, implement
+1. **Implement.** Call `plan-executor` for every task. Only when the owner
+   explicitly overrides the route to inline execution, implement the task
    yourself. The implementer returns evidence: changed files, executed
    commands, and results.
 2. **Blockers.** If `Blockers != none`, stop — do not invoke `task-verifier`
@@ -278,9 +280,10 @@ When isolation is enabled:
 1. After the plan is approved and before execution starts, call the plugin
    tool `sowa_slice_start` with the spec and plan paths (or run
    `{{SOWA_CLI}} slice start --spec <spec> --plan <plan>`). When execution
-   starts in a plugin-injected auto-start turn after plan-gate compaction, call
-   `sowa_slice_start` with the repository-relative spec and plan paths before
-   executing any task. If the main working tree is
+   starts in a plugin-injected auto-start turn after the plan gate, whether
+   compaction ran or was skipped, call `sowa_slice_start` with the
+   repository-relative spec and plan paths before executing any task. If the
+   main working tree is
    dirty beyond the current slice's new untracked spec and plan, or the
    worktree path `.worktrees/<slice-id>` is not ignored, stop and warn: list
    the dirty paths or tell the owner to add `.worktrees/` to the committed
