@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * Contract guard for SOWA agent definitions and workflow rules.
- * Checks frontmatter integrity, required report sections, isolation contract
- * tokens, and guards against hardcoded model names, personal paths, or stale
- * per-slice AGENTS.md rules.
+ * Checks frontmatter integrity, required report sections, isolation and
+ * compaction contract tokens, and guards against hardcoded model names,
+ * personal paths, or stale per-slice AGENTS.md rules.
  */
 
 import fs from 'node:fs';
@@ -35,6 +35,12 @@ const WORKFLOW_CONTRACT_TOKENS = [
   'in-place',
   'no changes',
   'initial section',
+];
+
+const WORKFLOW_COMPACTION_TOKENS = [
+  'sowa_compact',
+  'plan_ready',
+  'slice_pass',
 ];
 
 const WORKFLOW_ISOLATION_TOKENS = [
@@ -150,6 +156,11 @@ export function checkContracts({ root = ROOT } = {}) {
     for (const token of WORKFLOW_CONTRACT_TOKENS) {
       if (!workflow.includes(token)) {
         errors.push(`rules/workflow.md: missing required contract token "${token}"`);
+      }
+    }
+    for (const token of WORKFLOW_COMPACTION_TOKENS) {
+      if (!workflow.includes(token)) {
+        errors.push(`rules/workflow.md: missing required compaction token "${token}"`);
       }
     }
     for (const token of WORKFLOW_ISOLATION_TOKENS) {

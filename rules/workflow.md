@@ -171,19 +171,26 @@ Never add a task that appends slice checks to `AGENTS.md`.
 
 This overrides `Execution Handoff` in `superpowers:writing-plans`. After saving
 the plan, do **not** begin implementation or present an execution menu in the
-same turn. Only:
+same turn.
 
-1. Report the saved plan path.
-2. Count tasks matching `^### Task \d+:` and announce the recommended route:
-   **1–2 tasks** -> inline (`superpowers:executing-plans`); **3+ tasks** ->
-   `plan-executor` subagent per task.
-3. Explicitly tell the owner to compact context and trigger execution in a
-   separate message.
+1. Call `sowa_compact` with gate `plan_ready` and the repository-relative plan
+   path.
+2. Follow the directive returned by `sowa_compact` for what the report says
+   about compaction and when execution starts: manual owner compaction, no
+   compaction mention, automatic compaction, or automatic execution after
+   compaction.
+3. Report only the saved plan path, task count, and recommended route, then end
+   the turn. Count tasks matching `^### Task \d+:`; **1–2 tasks** -> inline
+   (`superpowers:executing-plans`); **3+ tasks** -> `plan-executor` subagent per
+   task.
 
 Do not call `executing-plans`, `subagent-driven-development`, `plan-executor`,
-or `task-verifier` in the same turn. Execution begins only after the owner's
-explicit message in the next turn; the owner may override the route in one
-sentence.
+or `task-verifier` in the same turn. Execution never begins in the
+`writing-plans` turn. When execution waits for the owner's next message, the
+owner starts it in a separate message and may override the route in one
+sentence. When the directive enables automatic execution, execution starts only
+in the plugin-injected new turn after compaction completes; the route is chosen
+by task count and there is no owner route override.
 
 ## 6. Post-Plan Production Loop
 
@@ -229,8 +236,18 @@ part of the slice is unverified, or a declared check did not run. Explicit
 owner-approved exceptions — whether permanent (in `AGENTS.md`) or slice-scoped
 (in `## Verification Plan`) — do not count as failures; never require copying
 slice exceptions into `AGENTS.md`. A slice is not complete until
-`slice-verifier` returns `PASS`. When it passes, remind the owner to compact
-context.
+`slice-verifier` returns `PASS`.
+
+After `slice-verifier` returns `PASS`:
+
+1. When worktree isolation is active, call `sowa_slice_close` first. Only after
+   `sowa_slice_close` succeeds, call `sowa_compact` with gate `slice_pass`. If
+   close fails, stop and escalate to the owner without scheduling compaction.
+2. Without isolation, call `sowa_compact` with gate `slice_pass` directly.
+3. Follow the directive returned by `sowa_compact` for what the report says
+   about compaction: manual owner compaction, no compaction mention, or
+   automatic compaction after this turn. End the turn and wait for the owner;
+   compaction at this gate never starts a next slice or automatic execution.
 
 Subagents inherit the parent session model by default; do not override `model`
 on dispatch unless configured explicitly. If `plan-executor`, `task-verifier`,
@@ -247,8 +264,11 @@ When isolation is enabled:
 
 1. After the plan is approved and before execution starts, call the plugin
    tool `sowa_slice_start` with the spec and plan paths (or run
-   `{{SOWA_CLI}} slice start --spec <spec> --plan <plan>`). If the main working
-   tree is dirty beyond the current slice's new untracked spec and plan, or the
+   `{{SOWA_CLI}} slice start --spec <spec> --plan <plan>`). When execution
+   starts in a plugin-injected auto-start turn after plan-gate compaction, call
+   `sowa_slice_start` with the repository-relative spec and plan paths before
+   executing any task. If the main working tree is
+   dirty beyond the current slice's new untracked spec and plan, or the
    worktree path `.worktrees/<slice-id>` is not ignored, stop and warn: list
    the dirty paths or tell the owner to add `.worktrees/` to the committed
    `.gitignore`. Do not start execution until resolved.
