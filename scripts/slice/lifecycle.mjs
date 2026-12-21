@@ -198,6 +198,18 @@ const buildContext = (options) => {
         'validateCompose',
         composeModule.validateCompose,
       ),
+      deriveComposePath: pickModuleFn(
+        deps,
+        'compose',
+        'deriveComposePath',
+        composeModule.deriveComposePath,
+      ),
+      deriveCompose: pickModuleFn(
+        deps,
+        'compose',
+        'deriveCompose',
+        composeModule.deriveCompose,
+      ),
       scanManagedDotEnv: pickModuleFn(
         deps,
         'compose',
@@ -227,6 +239,30 @@ const buildContext = (options) => {
         'git',
         'isTrackedAtHead',
         gitModule.isTrackedAtHead,
+      ),
+      isTrackedAtRef: pickModuleFn(
+        deps,
+        'git',
+        'isTrackedAtRef',
+        gitModule.isTrackedAtRef,
+      ),
+      getInfoExcludePath: pickModuleFn(
+        deps,
+        'git',
+        'getInfoExcludePath',
+        gitModule.getInfoExcludePath,
+      ),
+      ensureLocalExclude: pickModuleFn(
+        deps,
+        'git',
+        'ensureLocalExclude',
+        gitModule.ensureLocalExclude,
+      ),
+      removeLocalExclude: pickModuleFn(
+        deps,
+        'git',
+        'removeLocalExclude',
+        gitModule.removeLocalExclude,
       ),
       createWorktree: pickModuleFn(
         deps,
@@ -512,6 +548,319 @@ const invokeWithLock = (ctx, paths, sliceId, fn) => {
     );
   } catch (err) {
     return Promise.reject(err);
+  }
+};
+
+const withLocalExcludeLock = (ctx, paths, fn) => {
+  try {
+    return Promise.resolve(
+      ctx.state.withLock(
+        path.join(paths.locksDir, 'local-exclude.lock'),
+        fn,
+        ctx.lockOptions ?? {},
+      ),
+    );
+  } catch (err) {
+    return Promise.reject(err);
+  }
+};
+
+const normalizeRepoRelPath = (value) => {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) {
+    return null;
+  }
+  const slashPath = value.replace(/\\/g, '/');
+  if (
+    slashPath.startsWith('/') ||
+    /^[A-Za-z]:/.test(slashPath) ||
+    path.posix.isAbsolute(slashPath) ||
+    path.win32.isAbsolute(value)
+  ) {
+    return null;
+  }
+  const segments = [];
+  for (const segment of slashPath.split('/')) {
+    if (segment === '') return null;
+    if (segment === '.') continue;
+    if (segment === '..') return null;
+    segments.push(segment);
+  }
+  return segments.length > 0 ? segments.join('/') : null;
+};
+
+const sameNormalizedRepoRel = (left, right) => {
+  if (typeof left !== 'string' || typeof right !== 'string') return false;
+  if (process.platform === 'win32') return left.toLowerCase() === right.toLowerCase();
+  return left === right;
+};
+
+const isPathInsideRoot = (rootAbs, absPath) => {
+  const relative = path.relative(path.resolve(rootAbs), path.resolve(absPath));
+  return (
+    relative !== '' &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+};
+
+const normalizeCopyRelEntry = (rootAbs, entry) => {
+  if (typeof entry !== 'string' || entry.trim().length === 0 || entry.includes('\0')) {
+    return null;
+  }
+  if (
+    path.posix.isAbsolute(entry) ||
+    path.win32.isAbsolute(entry) ||
+    /^[A-Za-z]:/.test(entry)
+  ) {
+    return null;
+  }
+  const rootResolved = path.resolve(rootAbs);
+  const abs = path.resolve(rootResolved, entry);
+  const rel = path.relative(rootResolved, abs);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return null;
+  }
+  return rel.split(path.sep).join('/');
+};
+
+const lstatEntryExists = (absPath) => {
+  try {
+    fs.lstatSync(absPath);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return false;
+    if (err && err.code === 'ENOTDIR') return true;
+    throw err;
+  }
+};
+
+const isDerivedComposeResultValid = (compose) =>
+  isPlainObject(compose) &&
+  Array.isArray(compose.logicalPorts) &&
+  typeof compose.composeAbs === 'string' &&
+  compose.composeAbs.trim().length > 0 &&
+  typeof compose.baseDir === 'string' &&
+  compose.baseDir.trim().length > 0 &&
+  typeof compose.derivedRel === 'string' &&
+  typeof compose.derivedAbs === 'string' &&
+  compose.derivedAbs.trim().length > 0 &&
+  Array.isArray(compose.interpolatedVars) &&
+  typeof compose.requiresDerivation === 'boolean' &&
+  typeof compose.content === 'string';
+
+const assertDerivedComposeResult = (compose) => {
+  if (!isDerivedComposeResultValid(compose)) {
+    throw new SliceError('Compose derivation returned an invalid result', {
+      code: 'COMPOSE_INVALID_RESULT',
+    });
+  }
+  const derivedRel = normalizeRepoRelPath(compose.derivedRel);
+  if (derivedRel === null) {
+    throw new SliceError('Compose derivation returned an invalid derived compose path', {
+      code: 'COMPOSE_INVALID_RESULT',
+    });
+  }
+  return derivedRel;
+};
+
+const writeDerivedComposeFileExclusive = (
+  filePath,
+  content,
+  derivedRel,
+  { skipIfExists = false } = {},
+) => {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'wx', 0o644);
+  } catch (err) {
+    if (skipIfExists && err && err.code === 'EEXIST') return false;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Failed to write generated compose file "${derivedRel}": ${detail}`,
+      {
+        code: 'COMPOSE_DERIVED_WRITE_FAILED',
+        details: {
+          path: derivedRel,
+          ...(err && typeof err.code === 'string' ? { causeCode: err.code } : {}),
+          error: detail,
+        },
+      },
+    );
+  }
+  try {
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.closeSync(fd);
+    fd = undefined;
+  } catch (err) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Best-effort descriptor cleanup after a failed write.
+      }
+    }
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // Partial file may already be gone.
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Failed to write generated compose file "${derivedRel}": ${detail}`,
+      {
+        code: 'COMPOSE_DERIVED_WRITE_FAILED',
+        details: {
+          path: derivedRel,
+          ...(err && typeof err.code === 'string' ? { causeCode: err.code } : {}),
+          error: detail,
+        },
+      },
+    );
+  }
+  return true;
+};
+
+const cleanupDerivedComposeExclude = async (
+  ctx,
+  { mainRoot, paths, sliceId, record, sandboxRecord, worktreePath },
+) => {
+  const normalizeCandidate = (value) => {
+    if (typeof value !== 'string' || value.trim().length === 0) return null;
+    return normalizeRepoRelPath(value);
+  };
+  let derivedRel = normalizeCandidate(record?.derivedComposeFile);
+  if (!derivedRel) derivedRel = normalizeCandidate(sandboxRecord?.derivedComposeFile);
+  if (!derivedRel) {
+    if (record?.sandboxEnabled !== true) return;
+    try {
+      const composeFile =
+        record?.config?.sandbox?.composeFile ?? record?.config?.sandbox?.compose_file;
+      if (typeof composeFile === 'string' && composeFile.trim().length > 0) {
+        derivedRel = normalizeCandidate(ctx.compose.deriveComposePath(composeFile));
+      }
+    } catch {
+      derivedRel = null;
+    }
+  }
+  if (!derivedRel) return;
+
+  if (typeof worktreePath === 'string' && worktreePath.trim().length > 0) {
+    const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
+    const shouldRemoveFile =
+      record?.cleanup?.start?.derivedComposeWritten === true || isPlainObject(sandboxRecord);
+    if (shouldRemoveFile) {
+      try {
+        const stat = fs.lstatSync(derivedAbs);
+        if (stat.isFile() || stat.isSymbolicLink()) {
+          fs.unlinkSync(derivedAbs);
+        }
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
+      }
+    }
+  }
+
+  const hasOtherReferences = () => {
+    const slices = ctx.state.listSlices(paths);
+    if (Array.isArray(slices)) {
+      for (const item of slices) {
+        if (!isPlainObject(item) || item.sliceId === sliceId) continue;
+        const otherRel = normalizeCandidate(item.derivedComposeFile);
+        if (otherRel && sameNormalizedRepoRel(otherRel, derivedRel)) return true;
+      }
+    }
+    const sandboxes = ctx.state.listSandboxes(paths);
+    if (Array.isArray(sandboxes)) {
+      for (const item of sandboxes) {
+        if (!isPlainObject(item) || item.sliceId === sliceId) continue;
+        const otherRel = normalizeCandidate(item.derivedComposeFile);
+        if (otherRel && sameNormalizedRepoRel(otherRel, derivedRel)) return true;
+      }
+    }
+    return false;
+  };
+
+  await Promise.resolve(
+    withLocalExcludeLock(ctx, paths, async () => {
+      if (hasOtherReferences()) return;
+      await Promise.resolve(ctx.git.removeLocalExclude(mainRoot, derivedRel));
+    }),
+  );
+};
+
+const regenerationFailedError = (sliceId, derivedRel, err) => {
+  const detail = err instanceof Error ? err.message : String(err);
+  const label = derivedRel ?? '(unknown)';
+  return new SliceError(
+    `Cannot regenerate generated compose file "${label}" for slice "${sliceId}" during rollback: ${detail}. Worktree and state were kept in phase rolling_back; restore the original compose file and run slice recover --slice ${sliceId}.`,
+    {
+      code: 'COMPOSE_DERIVED_REGENERATION_FAILED',
+      details: { sliceId, path: derivedRel ?? null, error: detail },
+    },
+  );
+};
+
+const ensureDerivedComposeForRollback = async (
+  ctx,
+  { mainRoot, paths, sliceId, record, sandboxRecord },
+) => {
+  if (
+    !isPlainObject(sandboxRecord) ||
+    sandboxRecord.derivedComposeFile === undefined ||
+    sandboxRecord.derivedComposeFile === null
+  ) {
+    return;
+  }
+  let derivedRel = null;
+  try {
+    derivedRel = normalizeRepoRelPath(sandboxRecord.derivedComposeFile);
+    if (!derivedRel) {
+      throw new Error('recorded derived compose path is invalid');
+    }
+    const worktreePath = recordWorktreePath(record, mainRoot, sliceId);
+    const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
+    if (lstatEntryExists(derivedAbs)) return;
+    const composeFile =
+      typeof sandboxRecord.composeFile === 'string' &&
+      sandboxRecord.composeFile.trim().length > 0
+        ? sandboxRecord.composeFile
+        : record?.config?.sandbox?.composeFile ?? record?.config?.sandbox?.compose_file;
+    if (typeof composeFile !== 'string' || composeFile.trim().length === 0) {
+      throw new Error('original compose file path is unavailable');
+    }
+    const projectName =
+      typeof sandboxRecord.projectName === 'string' &&
+      sandboxRecord.projectName.trim().length > 0
+        ? sandboxRecord.projectName
+        : ctx.config.composeProjectName(sliceId, mainRoot);
+    const derived = await Promise.resolve(
+      ctx.compose.deriveCompose({
+        root: worktreePath,
+        composeFile,
+        projectName,
+      }),
+    );
+    const resultRel = assertDerivedComposeResult(derived);
+    if (!sameNormalizedRepoRel(resultRel, derivedRel)) {
+      throw new Error(
+        `generated compose path "${resultRel}" does not match the recorded path "${derivedRel}"`,
+      );
+    }
+    if (!isPathInsideRoot(worktreePath, derived.derivedAbs)) {
+      throw new Error('generated compose path resolves outside the slice worktree');
+    }
+    await Promise.resolve(
+      withLocalExcludeLock(ctx, paths, async () => {
+        await Promise.resolve(ctx.git.ensureLocalExclude(worktreePath, derivedRel));
+      }),
+    );
+    if (lstatEntryExists(derivedAbs)) return;
+    writeDerivedComposeFileExclusive(derivedAbs, derived.content, derivedRel, {
+      skipIfExists: true,
+    });
+  } catch (err) {
+    throw regenerationFailedError(sliceId, derivedRel, err);
   }
 };
 
@@ -876,6 +1225,13 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
       if (sandboxRecord) {
         persistRollbackProgress(ctx, paths, sliceId, { step: 'stop_sandbox' });
         if (sandboxRecord.stackStatus !== 'destroyed') {
+          await ensureDerivedComposeForRollback(ctx, {
+            mainRoot,
+            paths,
+            sliceId,
+            record: current,
+            sandboxRecord,
+          });
           let stopped;
           try {
             stopped = await Promise.resolve(
@@ -984,6 +1340,15 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
       );
       removeEmptySliceStateDir(paths, sliceId);
 
+      await cleanupDerivedComposeExclude(ctx, {
+        mainRoot,
+        paths,
+        sliceId,
+        record: current,
+        sandboxRecord,
+        worktreePath: recordWorktreePath(current, mainRoot, sliceId),
+      });
+
       persistRollbackProgress(ctx, paths, sliceId, { step: 'delete_state' });
       ctx.state.deleteSlice(paths, sliceId);
       return { deleted: true };
@@ -1044,25 +1409,24 @@ const validateSandboxRuntimePreflight = async (ctx, config) => {
   );
 };
 
-const validateSandboxPreflight = async (ctx, { mainRoot, config }) => {
+const validateSandboxPreflight = async (ctx, { mainRoot, config, sliceId }) => {
   const sandbox = config.sandbox;
   await validateSandboxRuntimePreflight(ctx, config);
 
+  const projectName = ctx.config.composeProjectName(sliceId, mainRoot);
   const compose = await Promise.resolve(
-    ctx.compose.validateCompose({
+    ctx.compose.deriveCompose({
       root: mainRoot,
       composeFile: sandbox.composeFile,
+      projectName,
     }),
   );
-  if (
-    !isPlainObject(compose) ||
-    !Array.isArray(compose.logicalPorts) ||
-    typeof compose.composeAbs !== 'string' ||
-    typeof compose.baseDir !== 'string'
-  ) {
-    throw new SliceError('Compose validation returned an invalid result', {
-      code: 'COMPOSE_INVALID_RESULT',
-    });
+  const derivedRel = assertDerivedComposeResult(compose);
+  if (!isPathInsideRoot(mainRoot, compose.derivedAbs)) {
+    throw new SliceError(
+      'Compose derivation returned a derived compose path outside the repository root',
+      { code: 'COMPOSE_INVALID_RESULT' },
+    );
   }
   const composeRelRaw = path.relative(mainRoot, path.resolve(compose.composeAbs));
   if (
@@ -1084,13 +1448,43 @@ const validateSandboxPreflight = async (ctx, { mainRoot, config }) => {
       { code: 'COMPOSE_NOT_TRACKED', details: { composeFile: composeRel } },
     );
   }
-  await Promise.resolve(ctx.compose.scanManagedDotEnv(compose.baseDir));
+
+  const conflictError = (reason) =>
+    new SliceError(
+      `Generated compose path "${derivedRel}" conflicts with ${reason}; use a different sandbox.compose_file or remove the conflicting entry`,
+      { code: 'COMPOSE_DERIVED_PATH_CONFLICT', details: { path: derivedRel } },
+    );
+  if (sameNormalizedRepoRel(derivedRel, composeRel)) {
+    throw conflictError('the original compose file');
+  }
+  const copyEntries = Array.isArray(config.worktree?.copy) ? config.worktree.copy : [];
+  for (const copyEntry of copyEntries) {
+    const copyRel = normalizeCopyRelEntry(mainRoot, copyEntry);
+    if (copyRel && sameNormalizedRepoRel(derivedRel, copyRel)) {
+      throw conflictError('a worktree.copy entry');
+    }
+  }
+  const derivedTracked = await Promise.resolve(ctx.git.isTrackedAtHead(mainRoot, derivedRel));
+  if (derivedTracked) {
+    throw conflictError('a file tracked at HEAD');
+  }
+  const derivedAbs = path.resolve(mainRoot, ...derivedRel.split('/'));
+  if (lstatEntryExists(derivedAbs)) {
+    throw conflictError('an existing file or directory in the main working tree');
+  }
+
+  await Promise.resolve(
+    ctx.compose.scanManagedDotEnv(compose.baseDir, {
+      interpolatedVars: compose.interpolatedVars,
+    }),
+  );
 
   return {
     logicalPorts: compose.logicalPorts,
     composeRel,
     composeAbs: compose.composeAbs,
     baseDir: compose.baseDir,
+    derivedRel,
   };
 };
 
@@ -1412,12 +1806,6 @@ const preflightStart = async (ctx, options) => {
     });
   }
 
-  const sandboxEnabled = config.sandbox.enabled === true;
-  let sandboxInfo = null;
-  if (sandboxEnabled) {
-    sandboxInfo = await validateSandboxPreflight(ctx, { mainRoot, config });
-  }
-
   const specItem = normalizeDocsFile(mainRoot, options.specPath, 'spec');
   const planItem = normalizeDocsFile(mainRoot, options.planPath, 'plan');
   if (specItem.rel === planItem.rel) {
@@ -1437,6 +1825,12 @@ const preflightStart = async (ctx, options) => {
       code: 'INVALID_SLICE_ID',
       details: { sliceId: rawSliceId },
     });
+  }
+
+  const sandboxEnabled = config.sandbox.enabled === true;
+  let sandboxInfo = null;
+  if (sandboxEnabled) {
+    sandboxInfo = await validateSandboxPreflight(ctx, { mainRoot, config, sliceId });
   }
 
   const worktreeRel = `.worktrees/${sliceId}`;
@@ -1649,6 +2043,62 @@ const executeStart = async (ctx, pre) => {
       );
 
       if (sandboxEnabled) {
+        const projectName = ctx.config.composeProjectName(sliceId, mainRoot);
+        const derived = await Promise.resolve(
+          ctx.compose.deriveCompose({
+            root: worktreePath,
+            composeFile: config.sandbox.composeFile,
+            projectName,
+          }),
+        );
+        const derivedRel = assertDerivedComposeResult(derived);
+        if (!isPathInsideRoot(worktreePath, derived.derivedAbs)) {
+          throw new SliceError(
+            'Compose derivation returned a derived compose path outside the slice worktree',
+            { code: 'COMPOSE_INVALID_RESULT' },
+          );
+        }
+        const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
+        await updateSliceUnderLock(ctx, paths, sliceId, (current) =>
+          withStartCheckpoint(
+            { ...current, derivedComposeFile: derivedRel },
+            { derivedComposePrepared: true },
+          ),
+        );
+        await Promise.resolve(
+          withLocalExcludeLock(ctx, paths, async () => {
+            await Promise.resolve(ctx.git.ensureLocalExclude(worktreePath, derivedRel));
+          }),
+        );
+        if (lstatEntryExists(derivedAbs)) {
+          throw new SliceError(
+            `Generated compose path "${derivedRel}" already exists in the slice worktree; refusing to overwrite it`,
+            { code: 'COMPOSE_DERIVED_PATH_CONFLICT', details: { path: derivedRel } },
+          );
+        }
+        writeDerivedComposeFileExclusive(derivedAbs, derived.content, derivedRel);
+        const dirtyAfterDerivedWrite = await Promise.resolve(ctx.git.getDirty(worktreePath));
+        if (!Array.isArray(dirtyAfterDerivedWrite)) {
+          throw new SliceError('Git status returned an invalid result', {
+            code: 'GIT_INVALID_OUTPUT',
+          });
+        }
+        const derivedIsDirty = dirtyAfterDerivedWrite.some((entry) => {
+          const dirtyPath = isPlainObject(entry) ? entry.path : null;
+          const normalizedDirty = normalizeRepoRelPath(dirtyPath);
+          return (
+            normalizedDirty !== null &&
+            sameNormalizedRepoRel(normalizedDirty, derivedRel)
+          );
+        });
+        if (derivedIsDirty) {
+          throw new SliceError(
+            `Generated compose file "${derivedRel}" is still reported as dirty in the slice worktree; the local git exclude entry was not applied`,
+            { code: 'COMPOSE_DERIVED_NOT_IGNORED', details: { path: derivedRel } },
+          );
+        }
+        await checkpointStart(ctx, paths, sliceId, { derivedComposeWritten: true });
+
         const recordConfig = configForRecord(config);
         const sandboxRecord = await Promise.resolve(
           ctx.sandbox.allocateSandbox({
@@ -1659,6 +2109,7 @@ const executeStart = async (ctx, pre) => {
             logicalPorts: sandboxInfo.logicalPorts,
             stateHome: ctx.stateHome,
             deps: ctx.sandboxDeps,
+            derivedComposeFile: derivedRel,
           }),
         );
         if (!isPlainObject(sandboxRecord)) {
