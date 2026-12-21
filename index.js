@@ -28,6 +28,7 @@ import * as stateModule from './scripts/slice/state.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_AGENTS_DIR = path.join(__dirname, 'agents');
 const DEFAULT_WORKFLOW_PATH = path.join(__dirname, 'rules', 'workflow.md');
+const DEFAULT_SKILLS_DIR = path.join(__dirname, 'skills');
 
 export const BOOTSTRAP_MARKER = '<!-- sowa:workflow-bootstrap -->';
 export const SESSION_HOOK_NAMES = ['context', 'compaction', 'generate'];
@@ -142,6 +143,44 @@ export function parseAgentMarkdown(raw, id) {
 }
 
 /**
+ * Parse a skill markdown file with flat YAML frontmatter and a non-empty body.
+ */
+export function parseSkillMarkdown(raw, id) {
+  const match = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  if (!match) {
+    throw new Error(`Skill "${id}" is missing YAML frontmatter.`);
+  }
+
+  const meta = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const kvMatch = line.match(/^([A-Za-z0-9_-]+):\s*(.*)$/);
+    if (kvMatch) {
+      meta[kvMatch[1]] = unquote(kvMatch[2].trim());
+    }
+  }
+
+  if (!isNonEmptyString(meta.name)) {
+    throw new Error(`Skill "${id}" is missing required frontmatter field "name".`);
+  }
+  if (!isNonEmptyString(meta.description)) {
+    throw new Error(`Skill "${id}" is missing required frontmatter field "description".`);
+  }
+  const content = match[2].trim();
+  if (!content) {
+    throw new Error(`Skill "${id}" has an empty skill body.`);
+  }
+
+  return {
+    id,
+    name: meta.name,
+    description: meta.description,
+    content,
+  };
+}
+
+/**
  * Resolve the deterministic node invocation for the slice CLI under a SOWA root.
  */
 export function resolveCliInvocation(sowaRoot = __dirname) {
@@ -200,6 +239,42 @@ export function loadWorkflowBootstrap(workflowPath = DEFAULT_WORKFLOW_PATH, opti
   const bootstrap = body ? `${BOOTSTRAP_MARKER}\n${body}` : null;
   _bootstrapCache.set(cacheKey, bootstrap);
   return bootstrap;
+}
+
+/**
+ * Load skill definitions from immediate subdirectories containing `SKILL.md`.
+ */
+export function loadSkills(skillsDir = DEFAULT_SKILLS_DIR, options = {}) {
+  if (!fs.existsSync(skillsDir)) return [];
+  const cliInvocation = resolveCliForLoadOptions(options);
+
+  return fs
+    .readdirSync(skillsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => {
+      const skillPath = path.resolve(skillsDir, entry.name, 'SKILL.md');
+      let stat;
+      try {
+        stat = fs.statSync(skillPath);
+      } catch {
+        return null;
+      }
+      if (!stat.isFile()) return null;
+      const raw = replaceCliPlaceholder(
+        fs.readFileSync(skillPath, 'utf8'),
+        cliInvocation,
+      );
+      const skill = parseSkillMarkdown(raw, entry.name);
+      return {
+        id: skill.id,
+        name: skill.name,
+        description: skill.description,
+        path: skillPath,
+        content: skill.content,
+      };
+    })
+    .filter((skill) => skill !== null)
+    .sort((a, b) => a.id.localeCompare(b.id));
 }
 
 const cacheChildSession = (sessionID, isChild) => {
@@ -275,6 +350,54 @@ export async function registerAgents(ctx, agents, { logger = console } = {}) {
       }
     }
   });
+}
+
+/**
+ * Register skills through the OpenCode V2 skill transform API with graceful
+ * degradation when the host lacks the API and isolated per-skill failures.
+ */
+export async function registerSkills(ctx, skills, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const logger = opts.logger ?? console;
+  if (!ctx?.skill || typeof ctx.skill.transform !== 'function') {
+    logger.warn?.('[sowa] ctx.skill.transform is unavailable; skipping skill registration');
+    return { registered: [] };
+  }
+
+  const registered = [];
+  const transformResult = await ctx.skill.transform((draft) => {
+    for (const skill of skills) {
+      try {
+        const hasGet = typeof draft?.get === 'function';
+        const hasUpdate = typeof draft?.update === 'function';
+        const hasAdd = typeof draft?.add === 'function';
+        if (hasGet && hasUpdate && draft.get(skill.id)) {
+          draft.update(skill.id, (target) => Object.assign(target, skill));
+        } else if (hasAdd) {
+          draft.add(skill);
+        } else if (hasUpdate) {
+          draft.update(skill.id, (target) => Object.assign(target, skill));
+        } else {
+          logger.warn?.(`[sowa] skill draft API unsupported; skipped "${skill.id}"`);
+          continue;
+        }
+        registered.push(skill.id);
+      } catch (err) {
+        logger.error?.(
+          `[sowa] skill "${skill.id}" rejected by host, skipping:`,
+          err,
+        );
+      }
+    }
+  });
+
+  const result = { registered };
+  if (typeof transformResult === 'function') {
+    result.dispose = transformResult;
+  } else if (isPlainObject(transformResult) && typeof transformResult.dispose === 'function') {
+    result.dispose = () => transformResult.dispose();
+  }
+  return result;
 }
 
 /**
@@ -1629,6 +1752,7 @@ export async function setup(ctx, options = {}) {
   const agentsDir = options.agentsDir ?? DEFAULT_AGENTS_DIR;
   const workflowPath = options.workflowPath ?? DEFAULT_WORKFLOW_PATH;
   const sowaRoot = options.sowaRoot ?? __dirname;
+  const skillsDir = options.skillsDir ?? DEFAULT_SKILLS_DIR;
   const deps = isPlainObject(options.deps) ? options.deps : {};
 
   try {
@@ -1636,6 +1760,14 @@ export async function setup(ctx, options = {}) {
     await registerAgents(ctx, agents, { logger });
   } catch (err) {
     logger.error('[sowa] agent registration failed:', err);
+  }
+
+  let skillRegistration = { registered: [] };
+  try {
+    const skills = loadSkills(skillsDir, { sowaRoot });
+    skillRegistration = await registerSkills(ctx, skills, { logger });
+  } catch (err) {
+    logger.error('[sowa] skill registration failed:', err);
   }
 
   try {
@@ -1716,6 +1848,18 @@ export async function setup(ctx, options = {}) {
       }
     } catch (err) {
       logger.error('[sowa] compaction tool cleanup failed:', err);
+    }
+    try {
+      if (skillRegistration && typeof skillRegistration.dispose === 'function') {
+        const disposal = skillRegistration.dispose();
+        if (disposal && typeof disposal.then === 'function') {
+          Promise.resolve(disposal).catch((err) => {
+            logger.error('[sowa] skill registration cleanup failed:', err);
+          });
+        }
+      }
+    } catch (err) {
+      logger.error('[sowa] skill registration cleanup failed:', err);
     }
   };
 }

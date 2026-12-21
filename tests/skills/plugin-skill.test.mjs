@@ -1,0 +1,610 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  SESSION_HOOK_NAMES,
+  loadSkills,
+  parseSkillMarkdown,
+  registerSkills,
+  setup,
+} from '../../index.js';
+
+const silentLogger = { warn: () => {}, error: () => {} };
+
+const makeLogger = () => {
+  const warnings = [];
+  const errors = [];
+  return {
+    warnings,
+    errors,
+    logger: {
+      warn: (...args) => warnings.push(args.map(String).join(' ')),
+      error: (...args) => errors.push(args.map(String).join(' ')),
+    },
+  };
+};
+
+const makeTempDir = (t, prefix) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() =>
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+  return dir;
+};
+
+const writeFile = (root, relPath, content) => {
+  const target = path.join(root, ...relPath.split('/'));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content);
+};
+
+const makeSkillMarkdown = ({
+  name = 'Demo Skill',
+  description = 'Demo skill description',
+  body = 'Use {{SOWA_CLI}}.',
+} = {}) =>
+  ['---', `name: ${name}`, `description: ${description}`, '---', '', body].join('\n');
+
+const makeSkill = (id, overrides = {}) => ({
+  id,
+  name: `Skill ${id}`,
+  description: `Description for ${id}`,
+  path: path.resolve(os.tmpdir(), id, 'SKILL.md'),
+  content: `Body for ${id}`,
+  ...overrides,
+});
+
+const createSkillsFixture = (t, skills = { demo: {} }) => {
+  const dir = makeTempDir(t, 'sowa-skills-');
+  for (const [id, spec] of Object.entries(skills)) {
+    writeFile(dir, `${id}/SKILL.md`, `${makeSkillMarkdown(spec)}\n`);
+  }
+  return dir;
+};
+
+const createSetupContext = (options = {}) => {
+  const agents = [];
+  const tools = [];
+  const hooks = new Map();
+  const skills = [];
+  const ctx = {
+    agent: {
+      transform: async (fn) => {
+        fn({ add: (agent) => agents.push(agent.id) });
+      },
+    },
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (definition) => tools.push(definition.name) });
+      },
+    },
+    session: {
+      hook: async (name, fn) => {
+        if (!hooks.has(name)) hooks.set(name, []);
+        hooks.get(name).push(fn);
+      },
+      get: async ({ sessionID }) => ({
+        id: sessionID,
+        location: { directory: path.resolve(os.tmpdir()) },
+      }),
+    },
+  };
+  if ('skill' in options) {
+    if (options.skill !== undefined) ctx.skill = options.skill;
+  } else if (options.noSkill !== true) {
+    ctx.skill = {
+      transform:
+        options.skillTransform ??
+        (async (fn) => {
+          fn({ add: (skill) => skills.push(skill) });
+        }),
+    };
+  }
+  return { ctx, agents, tools, hooks, skills };
+};
+
+const flush = async (ticks = 4) => {
+  for (let i = 0; i < ticks; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+
+test('parseSkillMarkdown parses CRLF frontmatter with quotes and comments', () => {
+  const raw = [
+    '---',
+    '# comment',
+    'name: "Demo Skill"',
+    "description: 'Does demo things'",
+    '---',
+    '',
+    '  Skill body  ',
+    '',
+  ].join('\r\n');
+
+  const skill = parseSkillMarkdown(raw, 'demo');
+  assert.deepEqual(skill, {
+    id: 'demo',
+    name: 'Demo Skill',
+    description: 'Does demo things',
+    content: 'Skill body',
+  });
+});
+
+test('parseSkillMarkdown rejects missing frontmatter, required fields, and empty body', () => {
+  assert.throws(() => parseSkillMarkdown('no frontmatter', 'bad'), {
+    message: 'Skill "bad" is missing YAML frontmatter.',
+  });
+  assert.throws(
+    () =>
+      parseSkillMarkdown(
+        ['---', 'description: Missing name', '---', '', 'Body'].join('\n'),
+        'noname',
+      ),
+    { message: 'Skill "noname" is missing required frontmatter field "name".' },
+  );
+  assert.throws(
+    () =>
+      parseSkillMarkdown(
+        ['---', 'name: Missing description', '---', '', 'Body'].join('\n'),
+        'nodesc',
+      ),
+    { message: 'Skill "nodesc" is missing required frontmatter field "description".' },
+  );
+  assert.throws(
+    () =>
+      parseSkillMarkdown(
+        ['---', 'name: Empty body', 'description: Empty body skill', '---', '   ', ''].join(
+          '\n',
+        ),
+        'empty',
+      ),
+    { message: 'Skill "empty" has an empty skill body.' },
+  );
+});
+
+test('loadSkills loads skill directories with absolute paths and substituted CLI content', (t) => {
+  const skillsDir = makeTempDir(t, 'sowa-skills-');
+  writeFile(
+    skillsDir,
+    'demo/SKILL.md',
+    [
+      '---',
+      'name: "Demo Skill"',
+      'description: "Demo description"',
+      '---',
+      '',
+      '{{SOWA_CLI}}',
+      '',
+    ].join('\n'),
+  );
+
+  const skills = loadSkills(skillsDir);
+  assert.equal(skills.length, 1);
+  const [skill] = skills;
+  assert.equal(skill.id, 'demo');
+  assert.equal(skill.name, 'Demo Skill');
+  assert.equal(skill.description, 'Demo description');
+  assert.ok(path.isAbsolute(skill.path));
+  assert.equal(skill.path, path.resolve(skillsDir, 'demo', 'SKILL.md'));
+  assert.equal(fs.existsSync(skill.path), true);
+  assert.match(skill.content, /^node ".+scripts[\\/]slice\.mjs"$/);
+  assert.equal(skill.content.includes('{{SOWA_CLI}}'), false);
+
+  const custom = loadSkills(skillsDir, { cliInvocation: 'node "custom/slice.mjs"' });
+  assert.equal(custom[0].content, 'node "custom/slice.mjs"');
+});
+
+test('loadSkills ignores non-skill entries and sorts skills by id', (t) => {
+  const skillsDir = makeTempDir(t, 'sowa-skills-');
+  writeFile(skillsDir, 'zeta/SKILL.md', `${makeSkillMarkdown({ name: 'Zeta' })}\n`);
+  writeFile(
+    skillsDir,
+    'alpha/SKILL.md',
+    `${makeSkillMarkdown({ name: 'Alpha', body: '{{SOWA_CLI}}' })}\n`,
+  );
+  writeFile(skillsDir, 'readme.md', 'not a skill\n');
+  writeFile(skillsDir, 'no-skill/NOTES.md', 'no skill here\n');
+  fs.mkdirSync(path.join(skillsDir, 'fake-skill', 'SKILL.md'), { recursive: true });
+
+  const skills = loadSkills(skillsDir);
+  assert.deepEqual(
+    skills.map((skill) => skill.id),
+    ['alpha', 'zeta'],
+  );
+});
+
+test('loadSkills returns an empty array for a missing directory', (t) => {
+  const root = makeTempDir(t, 'sowa-skills-missing-');
+  assert.deepEqual(loadSkills(path.join(root, 'missing')), []);
+});
+
+test('registerSkills registers skills through an add-only draft editor', async () => {
+  const added = [];
+  const skills = [makeSkill('beta'), makeSkill('alpha')];
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({ add: (skill) => added.push(skill) });
+      },
+    },
+  };
+  const { logger, warnings, errors } = makeLogger();
+
+  const result = await registerSkills(ctx, skills, { logger });
+  assert.deepEqual(result.registered, ['beta', 'alpha']);
+  assert.deepEqual(added, skills);
+  assert.equal(typeof result.dispose, 'undefined');
+  assert.equal(warnings.length, 0);
+  assert.equal(errors.length, 0);
+});
+
+test('registerSkills updates an existing skill when get returns an entry', async () => {
+  const skill = makeSkill('existing', {
+    name: 'Updated',
+    description: 'Updated description',
+    content: 'Updated body',
+  });
+  const updated = [];
+  let addCalls = 0;
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({
+          get: (id) =>
+            id === 'existing' ? { id, name: 'Old', marker: 'keep' } : undefined,
+          update: (id, updater) => {
+            const target = { id, name: 'Old', marker: 'keep' };
+            updater(target);
+            updated.push(target);
+          },
+          add: () => {
+            addCalls += 1;
+          },
+        });
+      },
+    },
+  };
+
+  const result = await registerSkills(ctx, [skill], { logger: silentLogger });
+  assert.deepEqual(result.registered, ['existing']);
+  assert.equal(addCalls, 0);
+  assert.equal(updated.length, 1);
+  assert.deepEqual(updated[0], { ...skill, marker: 'keep' });
+});
+
+test('registerSkills adds when get returns no entry', async () => {
+  const added = [];
+  let updateCalls = 0;
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({
+          get: () => undefined,
+          update: () => {
+            updateCalls += 1;
+          },
+          add: (skill) => added.push(skill.id),
+        });
+      },
+    },
+  };
+
+  const result = await registerSkills(ctx, [makeSkill('fresh')], {
+    logger: silentLogger,
+  });
+  assert.deepEqual(result.registered, ['fresh']);
+  assert.deepEqual(added, ['fresh']);
+  assert.equal(updateCalls, 0);
+});
+
+test('registerSkills falls back to add when draft has no get', async () => {
+  const added = [];
+  let updateCalls = 0;
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({
+          add: (skill) => added.push(skill.id),
+          update: () => {
+            updateCalls += 1;
+          },
+        });
+      },
+    },
+  };
+
+  const result = await registerSkills(ctx, [makeSkill('new-skill')], {
+    logger: silentLogger,
+  });
+  assert.deepEqual(result.registered, ['new-skill']);
+  assert.deepEqual(added, ['new-skill']);
+  assert.equal(updateCalls, 0);
+});
+
+test('registerSkills falls back to update when draft has neither get nor add', async () => {
+  const updates = [];
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({
+          update: (id, updater) => {
+            const target = { id, name: 'Old' };
+            updater(target);
+            updates.push(target);
+          },
+        });
+      },
+    },
+  };
+  const skill = makeSkill('solo', { name: 'Solo' });
+
+  const result = await registerSkills(ctx, [skill], { logger: silentLogger });
+  assert.deepEqual(result.registered, ['solo']);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].name, 'Solo');
+  assert.equal(updates[0].content, skill.content);
+});
+
+test('registerSkills warns and skips skills when the draft API is unsupported', async () => {
+  const { logger, warnings, errors } = makeLogger();
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({ list: () => [] });
+      },
+    },
+  };
+
+  const result = await registerSkills(ctx, [makeSkill('unsupported')], { logger });
+  assert.deepEqual(result.registered, []);
+  assert.ok(
+    warnings.includes('[sowa] skill draft API unsupported; skipped "unsupported"'),
+  );
+  assert.equal(errors.length, 0);
+});
+
+test('registerSkills isolates rejected skills and logs the failed id', async () => {
+  const added = [];
+  const { logger, warnings, errors } = makeLogger();
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({
+          add: (skill) => {
+            if (skill.id === 'bad') throw new Error('host rejected bad');
+            added.push(skill.id);
+          },
+        });
+      },
+    },
+  };
+
+  const result = await registerSkills(ctx, [makeSkill('bad'), makeSkill('good')], {
+    logger,
+  });
+  assert.deepEqual(result.registered, ['good']);
+  assert.deepEqual(added, ['good']);
+  assert.equal(warnings.length, 0);
+  assert.ok(
+    errors.some((line) =>
+      line.includes('[sowa] skill "bad" rejected by host, skipping:'),
+    ),
+  );
+  assert.ok(errors.some((line) => line.includes('host rejected bad')));
+});
+
+test('registerSkills warns and skips when ctx.skill.transform is unavailable', async () => {
+  for (const ctx of [{}, { skill: {} }, { skill: { transform: 'nope' } }]) {
+    const { logger, warnings, errors } = makeLogger();
+    const result = await registerSkills(ctx, [makeSkill('demo')], { logger });
+    assert.deepEqual(result, { registered: [] });
+    assert.ok(
+      warnings.includes(
+        '[sowa] ctx.skill.transform is unavailable; skipping skill registration',
+      ),
+    );
+    assert.equal(errors.length, 0);
+  }
+});
+
+test('registerSkills propagates transform rejection', async () => {
+  const ctx = {
+    skill: {
+      transform: async () => {
+        throw new Error('transform rejected');
+      },
+    },
+  };
+  await assert.rejects(
+    () => registerSkills(ctx, [makeSkill('demo')], { logger: silentLogger }),
+    /transform rejected/,
+  );
+});
+
+test('registerSkills exposes dispose from function and object transform results', async () => {
+  let functionDisposals = 0;
+  let objectDisposals = 0;
+  const makeCtx = (result) => ({
+    skill: {
+      transform: async (fn) => {
+        fn({ add: () => {} });
+        return result;
+      },
+    },
+  });
+
+  const functionResult = await registerSkills(
+    makeCtx(() => {
+      functionDisposals += 1;
+    }),
+    [makeSkill('demo')],
+    { logger: silentLogger },
+  );
+  assert.equal(typeof functionResult.dispose, 'function');
+  functionResult.dispose();
+  assert.equal(functionDisposals, 1);
+
+  const objectResult = await registerSkills(
+    makeCtx({
+      dispose: () => {
+        objectDisposals += 1;
+      },
+    }),
+    [makeSkill('demo')],
+    { logger: silentLogger },
+  );
+  assert.equal(typeof objectResult.dispose, 'function');
+  objectResult.dispose();
+  assert.equal(objectDisposals, 1);
+});
+
+test('setup registers agents, tools, hooks, and skills and disposes them on cleanup', async (t) => {
+  const skillsDir = createSkillsFixture(t, { demo: { body: '{{SOWA_CLI}}' } });
+  let disposed = 0;
+  const { ctx, agents, tools, hooks, skills } = createSetupContext({
+    skillTransform: async (fn) => {
+      fn({ add: (skill) => skills.push(skill) });
+      return () => {
+        disposed += 1;
+      };
+    },
+  });
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
+  let ran = false;
+  const runCleanup = () => {
+    if (ran) return;
+    ran = true;
+    cleanup();
+  };
+  t.after(runCleanup);
+
+  assert.equal(agents.length, 6);
+  assert.ok(tools.includes('sowa_slice_start'));
+  assert.ok(tools.includes('sowa_compact'));
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+  assert.equal(skills.length, 1);
+  assert.equal(skills[0].id, 'demo');
+  assert.equal(skills[0].path, path.resolve(skillsDir, 'demo', 'SKILL.md'));
+  assert.match(skills[0].content, /^node ".+scripts[\\/]slice\.mjs"$/);
+  assert.equal(skills[0].content.includes('{{SOWA_CLI}}'), false);
+  assert.equal(errors.length, 0);
+
+  runCleanup();
+  assert.equal(disposed, 1);
+});
+
+test('setup with a missing skills directory still registers agents, tools, and hooks', async (t) => {
+  const root = makeTempDir(t, 'sowa-skills-missing-');
+  const { ctx, agents, tools, hooks, skills } = createSetupContext();
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, {
+    logger,
+    skillsDir: path.join(root, 'missing'),
+    useChildCache: false,
+  });
+  t.after(() => cleanup());
+
+  assert.equal(agents.length, 6);
+  assert.ok(tools.includes('sowa_slice_start'));
+  assert.ok(tools.includes('sowa_compact'));
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+  assert.deepEqual(skills, []);
+  assert.equal(errors.length, 0);
+});
+
+test('setup warns and continues when ctx.skill lacks a callable transform', async (t) => {
+  const skillsDir = createSkillsFixture(t, { demo: {} });
+  const { ctx, agents, tools, hooks } = createSetupContext({
+    skill: { list: () => [] },
+  });
+  const { logger, warnings, errors } = makeLogger();
+  const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
+  t.after(() => cleanup());
+
+  assert.equal(agents.length, 6);
+  assert.ok(tools.includes('sowa_slice_start'));
+  assert.ok(tools.includes('sowa_compact'));
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+  assert.ok(
+    warnings.includes(
+      '[sowa] ctx.skill.transform is unavailable; skipping skill registration',
+    ),
+  );
+  assert.equal(errors.length, 0);
+});
+
+test('setup isolates skill registration rejection and continues setup', async (t) => {
+  const skillsDir = createSkillsFixture(t, { demo: {} });
+  const { ctx, agents, tools, hooks } = createSetupContext({
+    skillTransform: async () => {
+      throw new Error('skill transform exploded');
+    },
+  });
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
+  t.after(() => cleanup());
+
+  assert.equal(agents.length, 6);
+  assert.ok(tools.includes('sowa_slice_start'));
+  assert.ok(tools.includes('sowa_compact'));
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+  assert.ok(
+    errors.some((line) => line.includes('[sowa] skill registration failed:')),
+  );
+  assert.ok(errors.some((line) => line.includes('skill transform exploded')));
+});
+
+test('setup cleanup logs synchronous skill disposal failure without throwing', async (t) => {
+  const skillsDir = createSkillsFixture(t, { demo: {} });
+  const { ctx } = createSetupContext({
+    skillTransform: async (fn) => {
+      fn({ add: () => {} });
+      return () => {
+        throw new Error('sync dispose failed');
+      };
+    },
+  });
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
+
+  assert.doesNotThrow(() => cleanup());
+  assert.ok(
+    errors.some((line) =>
+      line.includes('[sowa] skill registration cleanup failed:'),
+    ),
+  );
+  assert.ok(errors.some((line) => line.includes('sync dispose failed')));
+});
+
+test('setup cleanup handles rejected async skill disposal without unhandled rejection', async (t) => {
+  const skillsDir = createSkillsFixture(t, { demo: {} });
+  const { ctx } = createSetupContext({
+    skillTransform: async (fn) => {
+      fn({ add: () => {} });
+      return {
+        dispose: () => Promise.reject(new Error('async dispose failed')),
+      };
+    },
+  });
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
+  const unhandled = [];
+  const onUnhandled = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  assert.doesNotThrow(() => cleanup());
+  await flush(6);
+  assert.ok(
+    errors.some((line) =>
+      line.includes('[sowa] skill registration cleanup failed:'),
+    ),
+  );
+  assert.ok(errors.some((line) => line.includes('async dispose failed')));
+  assert.equal(unhandled.length, 0);
+});

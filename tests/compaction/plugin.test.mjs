@@ -170,6 +170,7 @@ const createHarness = async (t, options = {}) => {
 
   const { warnings, errors, logger } = makeLogger();
   const registeredAgents = [];
+  const registeredSkills = [];
   const tools = new Map();
   const hooks = new Map();
   const compactCalls = [];
@@ -229,6 +230,16 @@ const createHarness = async (t, options = {}) => {
     };
   }
 
+  if (!options.noSkill) {
+    ctx.skill = {
+      transform: async (fn) => {
+        const added = [];
+        fn({ add: (skill) => added.push(skill.id) });
+        registeredSkills.splice(0, registeredSkills.length, ...added);
+      },
+    };
+  }
+
   if (!options.noEvent) {
     ctx.event = {
       subscribe: (opts) => {
@@ -269,6 +280,7 @@ const createHarness = async (t, options = {}) => {
     warnings,
     errors,
     registeredAgents,
+    registeredSkills,
     tools,
     hooks,
     compactCalls,
