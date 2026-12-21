@@ -1,0 +1,16 @@
+{
+  "worktree": {
+    "enabled": false,
+    "copy": []
+  },
+  "sandbox": {
+    "enabled": false
+  },
+  "compaction": {
+    "mode": "auto",
+    "method": "host"
+  },
+  "execution": {
+    "auto_start": true
+  }
+}
