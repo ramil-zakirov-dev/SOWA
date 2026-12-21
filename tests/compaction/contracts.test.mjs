@@ -76,13 +76,29 @@ test('workflow rules include compaction gate tokens and stop-gate prohibitions',
 
   const section6 = normalize(sectionBetween(workflow, '## 6.', '## 7.'));
   assert.ok(section6.includes('slice_pass'));
+  assert.ok(section6.includes('stage_id'));
+  assert.ok(section6.includes('slice_id'));
+  assert.ok(section6.includes('next_slice_id'));
+  assert.ok(section6.includes('docs/superpowers/stages/'));
   assert.ok(
     section6.indexOf('sowa_slice_close') >= 0 &&
       section6.indexOf('sowa_slice_close') < section6.indexOf('sowa_compact'),
     'section 6 must call sowa_slice_close before sowa_compact',
   );
+  assert.match(section6, /unconditionally/i);
   assert.match(section6, /without scheduling compaction/);
-  assert.match(section6, /never starts a next slice or automatic execution/);
+  assert.match(section6, /next slice/i);
+  assert.match(section6, /last slice/i);
+  assert.match(section6, /(?:no stage framing|without stage framing)/i);
+  assert.match(section6, /ambiguous/i);
+  assert.match(section6, /do not call `sowa_compact`/);
+  assert.match(section6, /directive returned by `sowa_compact`/);
+  assert.ok(
+    !/compaction\.mode|execution\.auto_start/.test(section6),
+    'section 6 must stay config-independent',
+  );
+  assert.ok(!/\b(manual|auto|off)\b/i.test(section6), 'section 6 must not mention mode names');
+  assert.ok(!/automatic/i.test(section6), 'section 6 must not describe automatic mechanics');
 
   const section7 = normalize(sectionBetween(workflow, '## 7.'));
   assert.match(
@@ -137,12 +153,36 @@ test('README documents compaction and execution configuration and repository sha
     readme.includes('`sowa_slice_close` before `sowa_compact` with gate `slice_pass`'),
     'README must document slice close before compaction ordering',
   );
+  assert.ok(
+    readme.includes('`slice_pass` requires `stage_id`, `slice_id`, and `next_slice_id`'),
+    'README must document required slice_pass context fields',
+  );
+  assert.match(
+    readme,
+    /only invoked when the stage framing Slice Map lists a next slice/i,
+  );
+  assert.match(readme, /last slice/i);
+  assert.match(readme, /no stage framing/i);
+  assert.match(readme, /ambiguous stage framing/i);
+  assert.match(readme, /injects one prompt[\s\S]*brainstorming and deep exploration/i);
+  assert.match(readme, /applies only to the `plan_ready` gate/i);
+  assert.match(readme, /unconditionally after `slice-verifier` returns `PASS`/i);
+  assert.match(readme, /before the next-slice branch/i);
+  assert.match(readme, /never starts plan execution or slice start directly/i);
   assert.match(readme, /Live OpenCode V2 host behavior/);
   assert.match(readme, /never requests compaction or starts execution itself/);
 });
 
 test('checkContracts requires compaction workflow tokens in a fixture root', (t) => {
-  for (const token of ['sowa_compact', 'plan_ready', 'slice_pass']) {
+  for (const token of [
+    'sowa_compact',
+    'plan_ready',
+    'slice_pass',
+    'stage_id',
+    'slice_id',
+    'next_slice_id',
+    'docs/superpowers/stages/',
+  ]) {
     const fixture = makeFixtureRoot(t);
     const workflowPath = path.join(fixture, 'rules', 'workflow.md');
     const workflow = fs.readFileSync(workflowPath, 'utf8');

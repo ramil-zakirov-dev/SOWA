@@ -240,14 +240,27 @@ slice exceptions into `AGENTS.md`. A slice is not complete until
 
 After `slice-verifier` returns `PASS`:
 
-1. When worktree isolation is active, call `sowa_slice_close` first. Only after
-   `sowa_slice_close` succeeds, call `sowa_compact` with gate `slice_pass`. If
-   close fails, stop and escalate to the owner without scheduling compaction.
-2. Without isolation, call `sowa_compact` with gate `slice_pass` directly.
-3. Follow the directive returned by `sowa_compact` for what the report says
-   about compaction: manual owner compaction, no compaction mention, or
-   automatic compaction after this turn. End the turn and wait for the owner;
-   compaction at this gate never starts a next slice or automatic execution.
+1. When worktree isolation is active, call `sowa_slice_close` unconditionally
+   before any next-slice branch or `sowa_compact` call. If close fails, stop
+   and escalate to the owner without scheduling compaction; this applies in
+   both the next-slice and no-next-slice cases.
+2. After a successful close (or when isolation is inactive), inspect
+   `docs/superpowers/stages/<stage-id>-framing.md` and its Slice Map to
+   determine whether the current slice has a next slice in the same stage:
+   `stage_id` is the `<stage-id>` portion of the framing file name, `slice_id`
+   is the current slice row, and `next_slice_id` is the next slice row in the
+   ordered Slice Map.
+3. If there is a next slice, call `sowa_compact` with gate `slice_pass`,
+   `stage_id`, `slice_id`, and `next_slice_id`. Follow the directive returned
+   by `sowa_compact` for the slice completion report and the next step, then
+   end the turn and wait.
+4. If the current slice is the last slice in its stage, if the slice was done
+   without stage framing, or if the framing Slice Map is missing, unparseable,
+   or ambiguous (the current row is missing or duplicate rows prevent
+   identifying exactly one current slice and one next slice), do not call
+   `sowa_compact` and do not request compaction. Report the completed slice
+   (or the blocker and escalation for ambiguous framing), end the turn, and
+   wait for the owner.
 
 Subagents inherit the parent session model by default; do not override `model`
 on dispatch unless configured explicitly. If `plan-executor`, `task-verifier`,

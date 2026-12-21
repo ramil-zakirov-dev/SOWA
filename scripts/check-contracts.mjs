@@ -41,6 +41,10 @@ const WORKFLOW_COMPACTION_TOKENS = [
   'sowa_compact',
   'plan_ready',
   'slice_pass',
+  'stage_id',
+  'slice_id',
+  'next_slice_id',
+  'docs/superpowers/stages/',
 ];
 
 const WORKFLOW_ISOLATION_TOKENS = [
