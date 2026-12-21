@@ -101,6 +101,73 @@ Put this block in the global `~/.config/opencode/opencode.jsonc` (or
 locally). The provider and variant must exist in the current environment;
 an unknown variant causes a model-resolution error.
 
+## Subagent Shell Timeout Policy
+
+Every SOWA subagent prompt receives a mandatory shell timeout rule at agent
+load/registration time (`setup`); raw `agents/*.md` files stay clean and the
+rule is appended idempotently at runtime. The policy is configured per
+repository in `.sowa/config.json`:
+
+```json
+{
+  "subagents": {
+    "shell_timeout": {
+      "max_timeout_ms": 3600000,
+      "default_timeout_ms": 3600000,
+      "rules": [
+        { "pattern": "^npm test(?:\\s|$)", "timeout_ms": 900000 },
+        { "pattern": "playwright", "flags": "i", "timeout_ms": 1800000 }
+      ]
+    }
+  }
+}
+```
+
+Defaults: `max_timeout_ms: 3600000`, `default_timeout_ms: 3600000`,
+`rules: []`. The ceiling is fixed at `3600000` ms (one hour) and a project may
+only lower `max_timeout_ms`; `default_timeout_ms` defaults to `max_timeout_ms`
+and must be between `1` and `max_timeout_ms`. Rules are evaluated in order;
+each rule uses `pattern`, optional `flags` limited to `i`, `m`, and `s`, and
+`timeout_ms` between `1` and `max_timeout_ms`. Patterns must be non-empty
+single-line strings with no control characters or Unicode line separators and
+must compile as regular expressions.
+
+Rule semantics enforced by the injected prompt text:
+
+- Every shell command must be invoked directly through the `shell` tool with an
+  explicit integer `timeout` in milliseconds: the first matching rule's
+  `timeout_ms` for the full command string, or `default_timeout_ms` when no
+  rule matches. Omitting `timeout`, passing `0`, using any arbitrary value, or
+  exceeding `max_timeout_ms` is forbidden.
+- Never invoke shell through Code Mode (`execute`); it has no `timeout`
+  parameter and commands can run until they exit.
+- `background: true` is allowed only for long-running service or server
+  commands, and only with an explicit `timeout` selected by the same rule
+  logic. The host stops a background command when its timeout expires.
+- Subagents must not wait for or poll a background command; they continue only
+  with work that does not depend on its completion.
+- If a foreground command reaches its timeout and moves to the background, or a
+  background service fails, times out, or stops while the task depends on it,
+  the subagent reports a blocker in the agent's existing report section (or
+  its final response when no blocker section exists) without inventing a new
+  report heading.
+
+The policy is read at plugin `setup`/agent registration, so edits to
+`subagents.shell_timeout` apply on the next plugin setup or agent registration.
+Compaction and execution policy keep being re-read at each decision point.
+
+`.sowa/config.json` keeps one strict schema across all sections. If any section
+is invalid, including `subagents`, plugin setup logs a `[sowa]` warning and
+compaction falls back to `manual` with `execution.auto_start: false`, the
+shell-timeout rule falls back to the default one-hour policy, and agents still
+register. The slice CLI and `config validate` remain fail-closed on invalid
+configuration.
+
+This rule is prompt-level guidance, not host-side interception of shell tool
+arguments. Live OpenCode V2 host agent prompt rendering/registration and actual
+subagent shell timeout behavior are verified manually and remain `Not verified`
+in automated tests.
+
 ## Slice Isolation (Opt-In)
 
 Slice isolation is opt-in through a committed `.sowa/config.json` at the

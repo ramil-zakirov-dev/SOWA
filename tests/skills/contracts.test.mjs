@@ -139,7 +139,7 @@ test('checkContracts reports an empty skill body', (t) => {
 });
 
 test('checkContracts reports missing required skill tokens', (t) => {
-  for (const token of ['config validate', 'explicit confirmation']) {
+  for (const token of ['config validate', 'explicit confirmation', 'subagents.shell_timeout']) {
     const fixture = makeFixtureRoot(t);
     replaceSkillToken(fixture, 'skills/sowa-config/SKILL.md', token);
 
@@ -224,7 +224,18 @@ test('checkContracts rejects the CLI placeholder in skill references', (t) => {
 
 test('README documents the sowa-config skill and validation command', () => {
   const readme = readRepoFile('README.md');
-  for (const token of ['sowa-config', 'config validate', 'ctx.skill.transform']) {
+  for (const token of [
+    'sowa-config',
+    'config validate',
+    'ctx.skill.transform',
+    'subagents.shell_timeout',
+    'max_timeout_ms',
+    'default_timeout_ms',
+    '3600000',
+    'background: true',
+    'Code Mode',
+    'first matching rule',
+  ]) {
     assert.ok(readme.includes(token), `README.md is missing token: ${token}`);
   }
   assert.ok(readme.includes('skills/sowa-config/references/schema.md'));

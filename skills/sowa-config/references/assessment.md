@@ -45,6 +45,12 @@ Do not create, edit, or delete files during assessment.
   stage framing, workflow rules, existing slice usage) to understand whether
   the team wants slice isolation, compaction automation, or auto-start
   execution.
+- **Subagent shell timeout:** Inspect the repository for long-running command
+  families (test suites, builds, end-to-end runs) and temporary background
+  services that subagents start. Determine whether the default one-hour policy
+  fits, whether a lower `max_timeout_ms` ceiling is appropriate, and whether
+  ordered regex rules should assign explicit timeouts. Do not read or record
+  secrets while inspecting command patterns.
 
 ## Recommendation Matrix
 
@@ -55,6 +61,9 @@ Start from safe defaults unless the project and user justify more:
 - `compaction.mode: "manual"`
 - `compaction.method: "host"`
 - `execution.auto_start: false`
+- `subagents.shell_timeout.max_timeout_ms: 3600000`
+- `subagents.shell_timeout.default_timeout_ms: 3600000`
+- `subagents.shell_timeout.rules: []`
 
 Recommend deviations only with observed evidence and explain why:
 
@@ -85,6 +94,21 @@ Recommend deviations only with observed evidence and explain why:
   turn in the same session. It never applies to `slice_pass`.
 - **Worktree copy:** Recommend `worktree.copy` only for untracked local files
   that are required inside worktrees; never copy secrets into git.
+- **Subagent shell timeout ceiling:** Keep the default `max_timeout_ms: 3600000`
+  unless the project needs a stricter ceiling; `max_timeout_ms` may only lower
+  the fixed one-hour (`3600000` ms) ceiling and can never raise it.
+  `default_timeout_ms` defaults to `max_timeout_ms` and must not exceed it.
+- **Subagent shell timeout rules:** Recommend ordered regex rules under
+  `subagents.shell_timeout.rules` only for known command families that need a
+  different timeout from the default. Patterns match the full shell command
+  string, the first matching rule wins, `flags` is limited to `i`, `m`, and `s`,
+  and every rule's `timeout_ms` must be an integer between `1` and
+  `max_timeout_ms`. Keep patterns single-line and free of control characters.
+- **Temporary background services:** The injected rule allows `background: true`
+  only for long-running service or server commands with an explicit timeout
+  selected by the same rule logic. Recommend explicit rules for known service
+  command families when needed, and note that the host stops a background
+  command at its timeout while subagents must not wait or poll it.
 
 ## Proposal Format
 

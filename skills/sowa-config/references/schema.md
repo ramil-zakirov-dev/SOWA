@@ -10,8 +10,8 @@ validation command itself is defined in `SKILL.md`.
   repository root. Use one config per repository, including monorepos.
 - The file is UTF-8 JSON; an optional UTF-8 BOM is stripped when loading.
 - The root value must be a JSON object. Allowed top-level keys are `worktree`,
-  `sandbox`, `compaction`, and `execution`. Every section is optional and must
-  be a JSON object when present.
+  `sandbox`, `compaction`, `execution`, and `subagents`. Every section is
+  optional and must be a JSON object when present.
 - Unknown keys are rejected at every level. Wrong types, malformed template
   tokens, unsupported enum values, and cross-field violations are rejected.
 - Omitted fields take their defaults. Never write secrets: use `${VAR}`
@@ -93,23 +93,75 @@ without waiting for compaction events. When `execution.auto_start: true`, the
 owner plan-approval and route-override pause is removed after plan-gate
 compaction or skipped compaction; leave it `false` to preserve that pause.
 
+### `subagents`
+
+| Key | Type | Default | Constraints |
+| :--- | :--- | :--- | :--- |
+| `shell_timeout` | object | `{}` | Contains `max_timeout_ms`, `default_timeout_ms`, and `rules`; unknown keys are rejected. |
+| `subagents.shell_timeout.max_timeout_ms` | integer | `3600000` | Integer `1..3600000`. The ceiling `3600000` ms (one hour) is fixed; a project may only lower it. |
+| `subagents.shell_timeout.default_timeout_ms` | integer | resolved `max_timeout_ms` | Integer `1..max_timeout_ms`. |
+| `subagents.shell_timeout.rules` | array | `[]` | Ordered list of rule objects; each rule allows only `pattern`, `flags`, and `timeout_ms`. |
+| `rules[].pattern` | string | required | Non-empty single-line string with no NUL, CR, LF, other control characters, or `U+2028`/`U+2029`; must compile with `new RegExp(pattern, flags)`. |
+| `rules[].flags` | string | `""` | Only unique characters from `i`, `m`, and `s`; `g`, `y`, and other flags are rejected. |
+| `rules[].timeout_ms` | integer | required | Integer `1..max_timeout_ms`. |
+
+Behavior of `subagents.shell_timeout`:
+
+- Rules are evaluated in order against the full shell command string; the
+  first matching rule wins and supplies `timeout_ms`. When no rule matches,
+  `default_timeout_ms` applies.
+- Every SOWA subagent prompt receives the rendered mandatory shell timeout rule
+  at agent load/registration during plugin `setup`; `agents/*.md` stay
+  unchanged and the rule is not appended twice.
+- The rendered rule requires every shell command to use the `shell` tool
+  directly with an explicit integer `timeout` in milliseconds equal to the
+  first matching rule's `timeout_ms` or `default_timeout_ms`. Omitting
+  `timeout`, passing `0`, using an arbitrary value, or exceeding
+  `max_timeout_ms` is forbidden.
+- Shell commands must never be invoked through Code Mode (`execute`), which has
+  no `timeout` parameter.
+- `background: true` is allowed only for long-running service or server
+  commands and only with an explicit timeout selected by the same rule logic;
+  the host stops a background command when its timeout expires. Subagents must
+  not wait for or poll a background command and continue only with independent
+  work.
+- If a foreground command reaches its timeout and moves to the background, or a
+  background service fails, times out, or stops while the task depends on it,
+  the subagent reports a blocker through its existing agent report contract
+  (the report section defined by its prompt, or the final response when no
+  blocker section exists) without inventing a new report heading.
+- The policy is read at plugin `setup`/agent registration, so edits take effect
+  on the next plugin setup or agent registration. Compaction and execution
+  policy keep their per-decision re-read behavior described below.
+
 ## Cross-Field Rules
 
 - `sandbox.enabled: true` requires `worktree.enabled: true`.
 - `execution.auto_start: true` requires `compaction.mode: "auto"`.
 - `sandbox.runtime` accepts only `"wsl-podman"`.
 - `compaction.method` accepts only `"host"`.
+- `subagents.shell_timeout.max_timeout_ms` cannot exceed `3600000`;
+  `default_timeout_ms` and every rule `timeout_ms` cannot exceed
+  `max_timeout_ms`.
 
 ## Missing and Invalid Configuration Behavior
 
 - Missing `.sowa/config.json`: effective defaults apply (`worktree.enabled:
   false`, `sandbox.enabled: false`, `compaction.mode: "manual"`,
-  `compaction.method: "host"`, `execution.auto_start: false`). The config loader
-  returns `filePresent: false`; the validation command reports the missing file
-  as an error.
-- Invalid configuration in the plugin compaction policy: the plugin logs a
-  `[sowa]` warning and falls back to `manual` compaction and
-  `execution.auto_start: false` without breaking setup.
+  `compaction.method: "host"`, `execution.auto_start: false`,
+  `subagents.shell_timeout.max_timeout_ms: 3600000`,
+  `subagents.shell_timeout.default_timeout_ms: 3600000`,
+  `subagents.shell_timeout.rules: []`). The config loader returns
+  `filePresent: false`; the validation command reports the missing file as an
+  error.
+- Invalid configuration for plugin consumers: the shared strict schema
+  validates the whole file, so an invalid section (including `subagents`)
+  invalidates the shared config load. Plugin setup logs a `[sowa]` warning,
+  compaction falls back to `manual` compaction with `execution.auto_start:
+  false`, the shell-timeout policy falls back to the default
+  `subagents.shell_timeout` policy (`max_timeout_ms: 3600000`,
+  `default_timeout_ms: 3600000`, `rules: []`), and agents still register with
+  the mandatory rule without breaking setup.
 - Invalid configuration in the slice CLI and slice tools: validation fails
   closed with the validator error message.
 - Sandbox environment templates: when `sandbox.enabled` is true, slice preflight
@@ -117,9 +169,12 @@ compaction or skipped compaction; leave it `false` to preserve that pause.
   environment. A missing variable fails with code `CONFIG_MISSING_ENV` and the
   message `sandbox.env.<key> references missing environment variable <NAME>`.
   When `sandbox.enabled` is false, this environment check is skipped.
-- Configuration is re-read at each plugin decision point (tool calls,
-  compaction scheduling, and post-compaction decisions), so edits take effect
-  without reloading the plugin.
+- Read timing: `subagents.shell_timeout` is read at plugin `setup`/agent
+  registration, so edits take effect on the next plugin setup or agent
+  registration. Compaction and execution configuration is re-read at each
+  plugin decision point (tool calls, compaction scheduling, and
+  post-compaction decisions), so edits to those sections take effect without
+  reloading the plugin.
 
 ## Validation Scope
 
@@ -215,6 +270,23 @@ Full valid file:
   },
   "execution": {
     "auto_start": true
+  },
+  "subagents": {
+    "shell_timeout": {
+      "max_timeout_ms": 3600000,
+      "default_timeout_ms": 3600000,
+      "rules": [
+        {
+          "pattern": "^npm test(?:\\s|$)",
+          "timeout_ms": 900000
+        },
+        {
+          "pattern": "playwright",
+          "flags": "i",
+          "timeout_ms": 1800000
+        }
+      ]
+    }
   }
 }
 ```

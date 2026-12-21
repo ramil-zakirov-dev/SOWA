@@ -79,13 +79,31 @@ const SKILL_REQUIRED_TOKENS = [
   'references/assessment.md',
   'explicit confirmation',
   'references missing environment variable',
+  'subagents.shell_timeout',
 ];
 
 const SKILL_REFERENCE_FILES = ['references/schema.md', 'references/assessment.md'];
 
 export const SKILL_REFERENCE_REQUIRED_TOKENS = {
-  'references/schema.md': ['1-2 task plan', 'compaction is skipped'],
-  'references/assessment.md': ['1-2 task plan', 'compaction is skipped'],
+  'references/schema.md': [
+    '1-2 task plan',
+    'compaction is skipped',
+    'subagents.shell_timeout',
+    'max_timeout_ms',
+    'default_timeout_ms',
+    '3600000',
+    'first matching rule',
+    'background: true',
+    'setup',
+  ],
+  'references/assessment.md': [
+    '1-2 task plan',
+    'compaction is skipped',
+    'subagents.shell_timeout',
+    'max_timeout_ms',
+    'default_timeout_ms',
+    'background: true',
+  ],
 };
 
 const checkTextHygiene = (errors, relPath, text) => {

@@ -1,18 +1,21 @@
 ---
 name: SOWA Configuration
-description: Set up, configure, enable, review, or fix SOWA in a project, including worktree isolation, WSL Podman sandbox, compaction policy, and auto-start execution.
+description: Set up, configure, enable, review, or fix SOWA in a project, including worktree isolation, WSL Podman sandbox, compaction policy, auto-start execution, and subagent shell timeout policy.
 ---
 
 # SOWA Configuration
 
-Configure the whole `.sowa/config.json` for a project across all four sections:
-`worktree` isolation, `sandbox` (WSL Podman), `compaction` policy, and
-`execution` auto-start.
+Configure the whole `.sowa/config.json` for a project across all five sections:
+`worktree` isolation, `sandbox` (WSL Podman), `compaction` policy,
+`execution` auto-start, and `subagents.shell_timeout` policy for every loaded
+subagent prompt.
 
 Read `references/schema.md` for the complete configuration contract and
 `references/assessment.md` for the read-only assessment checklist,
 recommendation rules, proposal format, validation handling, and write protocol
-before proposing anything.
+before proposing anything. The shell timeout policy is read at plugin
+`setup`/agent registration, while compaction and execution policy are re-read
+at each decision point.
 
 ## Hard Rules
 
@@ -39,11 +42,13 @@ before proposing anything.
    state. Inspect the repository shape, `.gitignore`, compose file candidates
    and their slice-preflight rules (host-port token shape, unsupported keys,
    `.env` reserved keys), tracked status of the config and compose files,
-   environment variable names, and workflow artifacts using
+   environment variable names, workflow artifacts, long-running command
+   families, and temporary background services using
    `references/assessment.md`.
 2. Ask the user only for decisions the project cannot answer, such as desired
-   compaction behavior, whether to enable worktree isolation and sandbox, and
-   whether auto-start execution is wanted.
+   compaction behavior, whether to enable worktree isolation and sandbox,
+   whether auto-start execution is wanted, and whether subagent shell timeout
+   rules or a lower ceiling are needed for long-running commands and services.
 3. Propose the configuration. Show the exact proposed `.sowa/config.json` JSON,
    explain every non-default choice with rationale, list prerequisites, risks,
    and follow-up manual steps, and ask the user for `explicit confirmation`.
