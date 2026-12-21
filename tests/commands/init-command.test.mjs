@@ -1,11 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
+  SESSION_HOOK_NAMES,
   SOWA_INIT_COMMAND_NAME,
   SOWA_INIT_PROMPT,
   SOWA_INIT_SKILL_ID,
   registerInitCommand,
+  setup,
 } from '../../index.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const README_PATH = path.join(REPO_ROOT, 'README.md');
 
 const makeLogger = () => {
   const warnings = [];
@@ -414,4 +423,332 @@ test('sowa-init execute propagates ctx.session.prompt rejection unchanged', asyn
     (err) => err === failure,
   );
   assert.equal(promptCalls, 1);
+});
+
+const flush = async (ticks = 6) => {
+  for (let i = 0; i < ticks; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+
+const createSetupContext = (options = {}) => {
+  const agents = [];
+  const tools = [];
+  const skills = [];
+  const commands = [];
+  const hooks = new Map();
+  const promptCalls = [];
+  let commandTransformCalls = 0;
+  const ctx = {
+    agent: {
+      transform: async (fn) => {
+        fn({ add: (agent) => agents.push(agent.id) });
+      },
+    },
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (definition) => tools.push(definition.name) });
+      },
+    },
+    session: {
+      hook: async (name, fn) => {
+        if (!hooks.has(name)) hooks.set(name, []);
+        hooks.get(name).push(fn);
+      },
+      get: async ({ sessionID }) => ({
+        id: sessionID,
+        location: { directory: path.resolve(os.tmpdir()) },
+      }),
+      prompt: async (args) => {
+        promptCalls.push(args);
+        return {};
+      },
+    },
+  };
+
+  if (options.omitPrompt) {
+    delete ctx.session.prompt;
+  }
+
+  if (!options.noSkill) {
+    const skillTransform =
+      options.skillTransform ??
+      (async (fn) => {
+        fn({ add: (skill) => skills.push(skill) });
+      });
+    ctx.skill = {
+      transform: async (fn) => skillTransform(fn),
+    };
+  }
+
+  if (!options.noCommand) {
+    const commandTransform =
+      options.commandTransform ??
+      (async (fn) => {
+        fn({ add: (definition) => commands.push(definition) });
+      });
+    ctx.command = {
+      transform: async (fn) => {
+        commandTransformCalls += 1;
+        return commandTransform(fn);
+      },
+    };
+  }
+
+  return {
+    ctx,
+    agents,
+    tools,
+    skills,
+    commands,
+    hooks,
+    promptCalls,
+    commandTransformCalls: () => commandTransformCalls,
+  };
+};
+
+const runSetup = async (
+  t,
+  { context = {}, setup: setupOptions = {}, autoCleanup = true } = {},
+) => {
+  const h = createSetupContext(context);
+  const { logger, warnings, errors, errorArgs } = makeLogger();
+  const cleanup = await setup(h.ctx, {
+    logger,
+    useChildCache: false,
+    ...setupOptions,
+  });
+  if (autoCleanup) {
+    t.after(() => {
+      if (typeof cleanup === 'function') cleanup();
+    });
+  }
+  return { ...h, cleanup, logger, warnings, errors, errorArgs };
+};
+
+test('setup registers sowa-init and execute submits the fixed prompt with sowa-config attached', async (t) => {
+  const h = await runSetup(t);
+
+  assert.equal(h.skills.length, 1);
+  assert.equal(h.skills[0].id, SOWA_INIT_SKILL_ID);
+  assert.equal(h.commands.length, 1);
+  const definition = h.commands[0];
+  assert.equal(definition.name, SOWA_INIT_COMMAND_NAME);
+  assert.equal(typeof definition.execute, 'function');
+
+  await definition.execute({
+    sessionID: 'session-1',
+    prompt: { text: 'enable sandbox' },
+  });
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls[0], {
+    sessionID: 'session-1',
+    text: SOWA_INIT_PROMPT,
+    skills: [{ id: SOWA_INIT_SKILL_ID }],
+  });
+  assert.equal(h.promptCalls[0].text.includes('enable sandbox'), false);
+});
+
+test('setup skips sowa-init with warning when ctx.skill API is unavailable', async (t) => {
+  const h = await runSetup(t, { context: { noSkill: true } });
+
+  assert.equal(h.commandTransformCalls(), 0);
+  assert.deepEqual(h.commands, []);
+  assert.ok(
+    h.warnings.includes(
+      '[sowa] sowa-config skill is unavailable; skipping sowa-init command registration',
+    ),
+  );
+});
+
+test('setup skips sowa-init with warning when the skills directory has no sowa-config skill', async (t) => {
+  const skillsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sowa-init-empty-skills-'));
+  t.after(() =>
+    fs.rmSync(skillsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+
+  const h = await runSetup(t, { setup: { skillsDir } });
+
+  assert.equal(h.skills.length, 0);
+  assert.equal(h.commandTransformCalls(), 0);
+  assert.deepEqual(h.commands, []);
+  assert.ok(
+    h.warnings.includes(
+      '[sowa] sowa-config skill is unavailable; skipping sowa-init command registration',
+    ),
+  );
+});
+
+test('setup warns and skips sowa-init when skill registration fails while other registrations continue', async (t) => {
+  const h = await runSetup(t, {
+    context: {
+      skillTransform: async () => {
+        throw new Error('skill transform exploded');
+      },
+    },
+  });
+
+  assert.ok(h.errors.some((line) => line.includes('[sowa] skill registration failed:')));
+  assert.ok(h.errors.some((line) => line.includes('skill transform exploded')));
+  assert.ok(
+    h.warnings.includes(
+      '[sowa] sowa-config skill is unavailable; skipping sowa-init command registration',
+    ),
+  );
+  assert.equal(h.commandTransformCalls(), 0);
+  assert.equal(h.agents.length, 6);
+  assert.ok(h.tools.includes('sowa_slice_start'));
+  assert.ok(h.tools.includes('sowa_compact'));
+  assert.deepEqual([...h.hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+});
+
+test('setup warns and skips sowa-init when ctx.command.transform is unavailable while other registrations continue', async (t) => {
+  const h = await runSetup(t, { context: { noCommand: true } });
+
+  assert.equal(h.skills.length, 1);
+  assert.ok(
+    h.warnings.includes(
+      '[sowa] ctx.command.transform is unavailable; skipping sowa-init command registration',
+    ),
+  );
+  assert.equal(h.agents.length, 6);
+  assert.ok(h.tools.includes('sowa_slice_start'));
+  assert.ok(h.tools.includes('sowa_compact'));
+  assert.deepEqual([...h.hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+});
+
+test('setup warns and skips sowa-init when ctx.session.prompt is unavailable without calling command transform', async (t) => {
+  const h = await runSetup(t, { context: { omitPrompt: true } });
+
+  assert.equal(h.skills.length, 1);
+  assert.equal(h.commandTransformCalls(), 0);
+  assert.ok(
+    h.warnings.includes(
+      '[sowa] ctx.session.prompt is unavailable; skipping sowa-init command registration',
+    ),
+  );
+  assert.equal(h.agents.length, 6);
+  assert.ok(h.tools.includes('sowa_slice_start'));
+  assert.ok(h.tools.includes('sowa_compact'));
+  assert.deepEqual([...h.hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+});
+
+test('setup isolates sowa-init command registration failure and continues tools and hooks', async (t) => {
+  const h = await runSetup(t, {
+    context: {
+      commandTransform: async () => {
+        throw new Error('command transform exploded');
+      },
+    },
+  });
+
+  assert.equal(h.commandTransformCalls(), 1);
+  assert.ok(
+    h.errors.some((line) =>
+      line.includes('[sowa] sowa-init command registration failed:'),
+    ),
+  );
+  assert.ok(h.errors.some((line) => line.includes('command transform exploded')));
+  assert.equal(h.agents.length, 6);
+  assert.equal(h.tools.filter((name) => name.startsWith('sowa_slice_')).length, 7);
+  assert.ok(h.tools.includes('sowa_compact'));
+  assert.deepEqual([...h.hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+});
+
+test('setup cleanup disposes the sowa-init command registration', async (t) => {
+  let disposed = 0;
+  const h = await runSetup(t, {
+    autoCleanup: false,
+    context: {
+      commandTransform: async (fn) => {
+        fn({ add: () => {} });
+        return () => {
+          disposed += 1;
+        };
+      },
+    },
+  });
+
+  h.cleanup();
+  assert.equal(disposed, 1);
+  assert.equal(
+    h.errors.some((line) =>
+      line.includes('[sowa] sowa-init command registration cleanup failed:'),
+    ),
+    false,
+  );
+});
+
+test('setup cleanup logs synchronous sowa-init disposal failure without throwing', async (t) => {
+  let skillDisposed = 0;
+  const h = await runSetup(t, {
+    autoCleanup: false,
+    context: {
+      skillTransform: async (fn) => {
+        fn({ add: () => {} });
+        return () => {
+          skillDisposed += 1;
+        };
+      },
+      commandTransform: async (fn) => {
+        fn({ add: () => {} });
+        return () => {
+          throw new Error('sync command dispose failed');
+        };
+      },
+    },
+  });
+
+  assert.doesNotThrow(() => h.cleanup());
+  assert.equal(skillDisposed, 1);
+  assert.ok(
+    h.errors.some((line) =>
+      line.includes('[sowa] sowa-init command registration cleanup failed:'),
+    ),
+  );
+  assert.ok(h.errors.some((line) => line.includes('sync command dispose failed')));
+});
+
+test('setup cleanup handles rejected async sowa-init disposal without unhandled rejection', async (t) => {
+  const h = await runSetup(t, {
+    autoCleanup: false,
+    context: {
+      commandTransform: async (fn) => {
+        fn({ add: () => {} });
+        return {
+          dispose: () => Promise.reject(new Error('async command dispose failed')),
+        };
+      },
+    },
+  });
+  const unhandled = [];
+  const onUnhandled = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  assert.doesNotThrow(() => h.cleanup());
+  await flush(6);
+  assert.ok(
+    h.errors.some((line) =>
+      line.includes('[sowa] sowa-init command registration cleanup failed:'),
+    ),
+  );
+  assert.ok(h.errors.some((line) => line.includes('async command dispose failed')));
+  assert.equal(unhandled.length, 0);
+});
+
+test('README documents the sowa-init command and its live-host caveat', () => {
+  const readme = fs.readFileSync(README_PATH, 'utf8');
+
+  assert.match(readme, /\/sowa-init/);
+  assert.ok(readme.includes('ctx.command.transform'));
+  assert.match(readme, /argument-less/i);
+  assert.match(readme, /fixed prompt/i);
+  assert.match(readme, /ignored/i);
+  assert.ok(readme.includes('setup-time snapshot'));
+  assert.match(readme, /live OpenCode V2 host command discovery/i);
+  assert.match(readme, /Not verified/);
 });

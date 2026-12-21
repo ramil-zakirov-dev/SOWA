@@ -2041,6 +2041,22 @@ export async function setup(ctx, options = {}) {
     logger.error('[sowa] skill registration failed:', err);
   }
 
+  let initCommandRegistration = { registered: false };
+  if (
+    Array.isArray(skillRegistration.registered) &&
+    skillRegistration.registered.includes(SOWA_INIT_SKILL_ID)
+  ) {
+    try {
+      initCommandRegistration = await registerInitCommand(ctx, { logger });
+    } catch (err) {
+      logger.error('[sowa] sowa-init command registration failed:', err);
+    }
+  } else {
+    logger.warn?.(
+      '[sowa] sowa-config skill is unavailable; skipping sowa-init command registration',
+    );
+  }
+
   try {
     await registerSliceTools(ctx, { sowaRoot, logger, deps });
   } catch (err) {
@@ -2124,6 +2140,21 @@ export async function setup(ctx, options = {}) {
       }
     } catch (err) {
       logger.error('[sowa] compaction tool cleanup failed:', err);
+    }
+    try {
+      if (
+        initCommandRegistration &&
+        typeof initCommandRegistration.dispose === 'function'
+      ) {
+        const disposal = initCommandRegistration.dispose();
+        if (disposal && typeof disposal.then === 'function') {
+          Promise.resolve(disposal).catch((err) => {
+            logger.error('[sowa] sowa-init command registration cleanup failed:', err);
+          });
+        }
+      }
+    } catch (err) {
+      logger.error('[sowa] sowa-init command registration cleanup failed:', err);
     }
     try {
       if (skillRegistration && typeof skillRegistration.dispose === 'function') {

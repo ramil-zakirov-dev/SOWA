@@ -72,6 +72,20 @@ registration, advertisement, skill loading, and reference resolution are
 verified manually and remain `Not verified` in automated tests; unit tests mock
 `ctx.skill.transform`.
 
+The plugin also registers an argument-less `/sowa-init` slash command through
+`ctx.command.transform`. Invoking it accepts no arguments and submits a fixed prompt
+(invocation argument text is ignored) with the `sowa-config` skill attached, so
+the agent follows the skill's assessment, question, proposal,
+explicit-confirmation, write, and validation workflow. The command registers
+only when `sowa-config` was registered during the same plugin setup pass
+(setup-time snapshot): a later `ctx.skill.reload()` removal or redefinition does
+not unregister or re-gate it. `/sowa-init` is allowed in any current session.
+When `ctx.command.transform` or `ctx.session.prompt` is unavailable, the plugin
+logs a `[sowa]` warning and skips command registration without breaking agents,
+tools, or hooks. Live OpenCode V2 host command discovery, invocation, and skill
+attachment are verified manually and remain `Not verified` in automated tests;
+unit tests mock `ctx.command.transform`.
+
 ## Configuring Agent Models and Reasoning
 
 SOWA agent definitions intentionally contain no `model` field: the repository

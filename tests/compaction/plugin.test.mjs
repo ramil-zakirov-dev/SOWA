@@ -194,6 +194,7 @@ const createHarness = async (t, options = {}) => {
   const { warnings, errors, logger } = makeLogger();
   const registeredAgents = [];
   const registeredSkills = [];
+  const registeredCommands = [];
   const tools = new Map();
   const hooks = new Map();
   const compactCalls = [];
@@ -259,6 +260,14 @@ const createHarness = async (t, options = {}) => {
     };
   }
 
+  if (!options.noCommand) {
+    ctx.command = {
+      transform: async (fn) => {
+        fn({ add: (definition) => registeredCommands.push(definition) });
+      },
+    };
+  }
+
   if (!options.noSkill) {
     ctx.skill = {
       transform: async (fn) => {
@@ -310,6 +319,7 @@ const createHarness = async (t, options = {}) => {
     errors,
     registeredAgents,
     registeredSkills,
+    registeredCommands,
     tools,
     hooks,
     compactCalls,
@@ -402,6 +412,13 @@ test('setup registers sowa_compact alongside slice tools and all hooks', async (
   assert.ok(h.tools.has('sowa_compact'));
   assert.equal(typeof h.cleanup, 'function');
   assert.deepEqual([...h.hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
+});
+
+test('setup registers the sowa-init command through the compaction harness', async (t) => {
+  const h = await createHarness(t, {});
+  assert.equal(h.registeredCommands.length, 1);
+  assert.equal(h.registeredCommands[0].name, 'sowa-init');
+  assert.equal(typeof h.registeredCommands[0].execute, 'function');
 });
 
 test('setup isolates sowa_compact registration failure and still starts events and hooks', async (t) => {
