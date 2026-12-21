@@ -8,6 +8,7 @@ import {
   DEFAULT_COMPACTION,
   DEFAULT_EXECUTION,
   DEFAULT_SANDBOX,
+  DEFAULT_SUBAGENTS,
   DEFAULT_WORKTREE,
   SowaConfigError,
   loadSowaConfig,
@@ -73,6 +74,7 @@ test('loadSowaConfig returns defaults when config file is missing', (t) => {
   assert.deepEqual(config.sandbox, expectedSandboxDefaults);
   assert.deepEqual(config.compaction, { mode: 'manual', method: 'host' });
   assert.deepEqual(config.execution, { autoStart: false });
+  assert.deepEqual(config.subagents, DEFAULT_SUBAGENTS);
 
   assert.deepEqual(DEFAULT_WORKTREE, { enabled: false, copy: [] });
   assert.deepEqual(DEFAULT_SANDBOX, expectedSandboxDefaults);

@@ -73,6 +73,12 @@ test('resolvePolicyForDirectory falls back with warning on invalid config', (t) 
     JSON.stringify({ compaction: { mode: 'bogus' } }),
     JSON.stringify({ compaction: { mode: 'auto', unknown: true } }),
     JSON.stringify({ execution: { auto_start: true } }),
+    JSON.stringify({
+      compaction: { mode: 'auto' },
+      subagents: {
+        shell_timeout: { rules: [{ pattern: '(', timeout_ms: 1000 }] },
+      },
+    }),
   ];
 
   for (const rawText of cases) {

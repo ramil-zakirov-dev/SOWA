@@ -6,6 +6,8 @@ const TEARDOWN_MODES = new Set(['volumes', 'containers', 'none']);
 const COMPACTION_MODES = new Set(['manual', 'auto', 'off']);
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SHELL_TIMEOUT_FLAGS = new Set(['i', 'm', 's']);
+const SHELL_TIMEOUT_PATTERN_FORBIDDEN = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
 export class SowaConfigError extends Error {
   constructor(message, options = {}, details) {
@@ -67,6 +69,16 @@ export const DEFAULT_EXECUTION = deepFreeze({
   autoStart: false,
 });
 
+export const MAX_SHELL_TIMEOUT_MS = 3600000;
+
+export const DEFAULT_SUBAGENTS = deepFreeze({
+  shellTimeout: {
+    maxTimeoutMs: MAX_SHELL_TIMEOUT_MS,
+    defaultTimeoutMs: MAX_SHELL_TIMEOUT_MS,
+    rules: [],
+  },
+});
+
 const defaultWorktree = () => ({
   enabled: DEFAULT_WORKTREE.enabled,
   copy: [...DEFAULT_WORKTREE.copy],
@@ -92,11 +104,20 @@ const defaultExecution = () => ({
   autoStart: DEFAULT_EXECUTION.autoStart,
 });
 
+const defaultSubagents = () => ({
+  shellTimeout: {
+    maxTimeoutMs: DEFAULT_SUBAGENTS.shellTimeout.maxTimeoutMs,
+    defaultTimeoutMs: DEFAULT_SUBAGENTS.shellTimeout.defaultTimeoutMs,
+    rules: [],
+  },
+});
+
 const defaultConfig = () => ({
   worktree: defaultWorktree(),
   sandbox: defaultSandbox(),
   compaction: defaultCompaction(),
   execution: defaultExecution(),
+  subagents: defaultSubagents(),
 });
 
 const isPlainObject = (value) =>
@@ -206,13 +227,101 @@ const clampNonEmptyString = (value, fallback, label) => {
   return value;
 };
 
+const readIntegerInRange = (value, min, max, label) => {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new SowaConfigError(
+      `Configuration field "${label}" must be an integer between ${min} and ${max}`,
+      { code: 'CONFIG_INVALID', details: { field: label } },
+    );
+  }
+  return value;
+};
+
+const validateShellTimeoutRules = (rawRules, maxTimeoutMs) => {
+  if (!Array.isArray(rawRules)) {
+    throw new SowaConfigError(
+      'Configuration field "subagents.shell_timeout.rules" must be an array',
+      {
+        code: 'CONFIG_INVALID',
+        details: { field: 'subagents.shell_timeout.rules' },
+      },
+    );
+  }
+
+  return rawRules.map((rawRule, index) => {
+    const ruleLabel = `subagents.shell_timeout.rules[${index}]`;
+    assertPlainObject(rawRule, ruleLabel);
+    assertKnownKeys(rawRule, ['pattern', 'flags', 'timeout_ms'], ruleLabel);
+
+    const patternLabel = `${ruleLabel}.pattern`;
+    const pattern = rawRule.pattern;
+    if (
+      typeof pattern !== 'string' ||
+      pattern.trim().length === 0 ||
+      SHELL_TIMEOUT_PATTERN_FORBIDDEN.test(pattern)
+    ) {
+      throw new SowaConfigError(
+        `Configuration field "${patternLabel}" must be a non-empty single-line string`,
+        { code: 'CONFIG_INVALID', details: { field: patternLabel } },
+      );
+    }
+
+    const flagsLabel = `${ruleLabel}.flags`;
+    const flags = rawRule.flags === undefined ? '' : rawRule.flags;
+    if (typeof flags !== 'string') {
+      throw new SowaConfigError(
+        `Configuration field "${flagsLabel}" must be a string containing only unique i, m, s flags`,
+        {
+          code: 'CONFIG_INVALID',
+          details: { field: flagsLabel },
+        },
+      );
+    }
+    const usedFlags = new Set();
+    for (const flag of flags) {
+      if (!SHELL_TIMEOUT_FLAGS.has(flag) || usedFlags.has(flag)) {
+        throw new SowaConfigError(
+          `Configuration field "${flagsLabel}" must be a string containing only unique i, m, s flags`,
+          {
+            code: 'CONFIG_INVALID',
+            details: { field: flagsLabel },
+          },
+        );
+      }
+      usedFlags.add(flag);
+    }
+
+    try {
+      new RegExp(pattern, flags);
+    } catch (err) {
+      throw new SowaConfigError(
+        `Configuration field "${patternLabel}" must be a valid regular expression: ${err.message}`,
+        { code: 'CONFIG_INVALID', details: { field: patternLabel } },
+      );
+    }
+
+    const timeoutMs = readIntegerInRange(
+      rawRule.timeout_ms,
+      1,
+      maxTimeoutMs,
+      `${ruleLabel}.timeout_ms`,
+    );
+
+    return { pattern, flags, timeoutMs };
+  });
+};
+
 export function validateSowaConfigObject(raw) {
   if (!isPlainObject(raw)) {
     throw new SowaConfigError('Configuration must be a JSON object', {
       code: 'CONFIG_INVALID',
     });
   }
-  assertKnownKeys(raw, ['worktree', 'sandbox', 'compaction', 'execution'], '');
+  assertKnownKeys(
+    raw,
+    ['worktree', 'sandbox', 'compaction', 'execution', 'subagents'],
+    '',
+  );
 
   const rawWorktree = raw.worktree === undefined ? {} : raw.worktree;
   assertPlainObject(rawWorktree, 'worktree');
@@ -393,6 +502,40 @@ export function validateSowaConfigObject(raw) {
     );
   }
 
+  const rawSubagents = raw.subagents === undefined ? {} : raw.subagents;
+  assertPlainObject(rawSubagents, 'subagents');
+  assertKnownKeys(rawSubagents, ['shell_timeout'], 'subagents');
+
+  const rawShellTimeout =
+    rawSubagents.shell_timeout === undefined ? {} : rawSubagents.shell_timeout;
+  assertPlainObject(rawShellTimeout, 'subagents.shell_timeout');
+  assertKnownKeys(
+    rawShellTimeout,
+    ['max_timeout_ms', 'default_timeout_ms', 'rules'],
+    'subagents.shell_timeout',
+  );
+
+  const maxTimeoutMs = readIntegerInRange(
+    rawShellTimeout.max_timeout_ms === undefined
+      ? MAX_SHELL_TIMEOUT_MS
+      : rawShellTimeout.max_timeout_ms,
+    1,
+    MAX_SHELL_TIMEOUT_MS,
+    'subagents.shell_timeout.max_timeout_ms',
+  );
+  const defaultTimeoutMs = readIntegerInRange(
+    rawShellTimeout.default_timeout_ms === undefined
+      ? maxTimeoutMs
+      : rawShellTimeout.default_timeout_ms,
+    1,
+    maxTimeoutMs,
+    'subagents.shell_timeout.default_timeout_ms',
+  );
+  const rules = validateShellTimeoutRules(
+    rawShellTimeout.rules === undefined ? [] : rawShellTimeout.rules,
+    maxTimeoutMs,
+  );
+
   return {
     worktree: { enabled: worktreeEnabled, copy },
     sandbox: {
@@ -407,6 +550,9 @@ export function validateSowaConfigObject(raw) {
     },
     compaction: { mode: compactionMode, method: compactionMethod },
     execution: { autoStart },
+    subagents: {
+      shellTimeout: { maxTimeoutMs, defaultTimeoutMs, rules },
+    },
   };
 }
 
