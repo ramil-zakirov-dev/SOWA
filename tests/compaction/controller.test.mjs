@@ -620,7 +620,7 @@ test('uncorrelated ended and failed events in awaiting states fail closed withou
   assert.equal(requesting.promptCalls.length, 0);
 });
 
-test('execution events during pending phases fail closed and late compact resolution cannot resurrect', async () => {
+test('execution cancel events during pending phases fail closed and late compact resolution cannot resurrect', async () => {
   for (const type of [
     'session.execution.started',
     'session.execution.failed',
@@ -642,29 +642,89 @@ test('execution events during pending phases fail closed and late compact resolu
     assert.equal(correlated.promptCalls.length, 0, `correlated ended ${type}`);
   }
 
+  for (const type of ['session.execution.failed', 'session.execution.interrupted']) {
+    const compactDeferred = deferred();
+    const requesting = makeHarness({ compact: () => compactDeferred.promise });
+    registerPending(requesting, 'session-1');
+    requesting.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+    requesting.controller.handleEvent(executionEvent(type, 'session-1'));
+    assert.equal(requesting.controller.inspect('session-1'), null, `requesting ${type}`);
+
+    compactDeferred.resolve({ id: 'req-1' });
+    await flush();
+    assert.equal(requesting.controller.inspect('session-1'), null, `late resolve ${type}`);
+    assert.equal(requesting.promptCalls.length, 0, `late resolve prompt ${type}`);
+
+    const awaitingCompaction = makeHarness();
+    registerPending(awaitingCompaction, 'session-1');
+    awaitingCompaction.controller.handleEvent(
+      executionEvent('session.execution.succeeded', 'session-1'),
+    );
+    await flush();
+    awaitingCompaction.controller.handleEvent(executionEvent(type, 'session-1'));
+    assert.equal(awaitingCompaction.controller.inspect('session-1'), null, `awaiting_compaction ${type}`);
+    assert.equal(awaitingCompaction.promptCalls.length, 0, `awaiting_compaction prompt ${type}`);
+  }
+});
+
+test('execution.started from the compaction wake does not cancel awaiting_compaction correlation', async () => {
+  const h = makeHarness();
+  registerPending(h, 'session-1');
+
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+  assert.equal(h.controller.inspect('session-1').phase, 'awaiting_compaction');
+
+  h.controller.handleEvent(executionEvent('session.execution.started', 'session-1'));
+  assert.deepEqual(h.controller.inspect('session-1'), {
+    phase: 'awaiting_compaction',
+    gate: 'plan_ready',
+    planPath: PLAN_PATH,
+    requestId: 'req-1',
+    correlated: false,
+  });
+  assert.deepEqual(h.warnings, []);
+
+  h.controller.handleEvent(compactionStarted('session-1', 'req-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'correlated');
+
+  h.controller.handleEvent(compactionEnded('session-1'));
+  assert.deepEqual(h.promptCalls, [
+    {
+      sessionID: 'session-1',
+      text: buildAutoExecutePrompt(PLAN_PATH),
+      metadata: {
+        source: AUTO_EXECUTE_METADATA_SOURCE,
+        gate: 'plan_ready',
+        plan_path: PLAN_PATH,
+      },
+      delivery: 'steer',
+      resume: true,
+    },
+  ]);
+  assert.deepEqual(h.warnings, []);
+});
+
+test('execution.started while requesting compaction does not clear a buffered started correlation', async () => {
   const compactDeferred = deferred();
-  const requesting = makeHarness({ compact: () => compactDeferred.promise });
-  registerPending(requesting, 'session-1');
-  requesting.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
-  requesting.controller.handleEvent(executionEvent('session.execution.started', 'session-1'));
-  assert.equal(requesting.controller.inspect('session-1'), null);
+  const h = makeHarness({ compact: () => compactDeferred.promise });
+  registerPending(h, 'session-1');
+
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'requesting');
+
+  h.controller.handleEvent(executionEvent('session.execution.started', 'session-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'requesting');
+  h.controller.handleEvent(compactionStarted('session-1', 'req-1'));
 
   compactDeferred.resolve({ id: 'req-1' });
   await flush();
-  assert.equal(requesting.controller.inspect('session-1'), null);
-  assert.equal(requesting.promptCalls.length, 0);
+  assert.equal(h.controller.inspect('session-1').phase, 'correlated');
 
-  const awaitingCompaction = makeHarness();
-  registerPending(awaitingCompaction, 'session-1');
-  awaitingCompaction.controller.handleEvent(
-    executionEvent('session.execution.succeeded', 'session-1'),
-  );
-  await flush();
-  awaitingCompaction.controller.handleEvent(
-    executionEvent('session.execution.interrupted', 'session-1'),
-  );
-  assert.equal(awaitingCompaction.controller.inspect('session-1'), null);
-  assert.equal(awaitingCompaction.promptCalls.length, 0);
+  h.controller.handleEvent(compactionEnded('session-1'));
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.deepEqual(h.warnings, []);
 });
 
 test('host auto-compaction while awaiting_turn_end and events for other sessions are ignored', async () => {

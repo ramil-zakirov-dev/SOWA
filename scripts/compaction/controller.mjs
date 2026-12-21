@@ -405,6 +405,14 @@ export function createCompactionController(options = {}) {
   const handleExecutionCancel = (type, sessionID) => {
     const record = pending.get(sessionID);
     if (!record) return;
+    // Requesting compaction wakes the runner, which emits execution.started
+    // before compaction.started; that expected start must not cancel the gate.
+    if (
+      type === 'session.execution.started' &&
+      (record.phase === 'requesting' || record.phase === 'awaiting_compaction')
+    ) {
+      return;
+    }
     clearRecord(
       sessionID,
       record,
