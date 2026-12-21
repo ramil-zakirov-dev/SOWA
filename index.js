@@ -19,7 +19,7 @@ import {
 } from './scripts/compaction/controller.mjs';
 import { normalizePlanPath } from './scripts/compaction/plan-path.mjs';
 import { resolvePolicyForDirectory } from './scripts/compaction/policy.mjs';
-import { resolveSessionDirectory } from './scripts/root.mjs';
+import { resolveRepositoryRoot, resolveSessionDirectory } from './scripts/root.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
 import * as gitModule from './scripts/slice/git.mjs';
 import * as lifecycleModule from './scripts/slice/lifecycle.mjs';
@@ -380,39 +380,11 @@ export function createSessionController(ctx) {
   };
 }
 
-const resolveToolProjectRoot = (context, deps) => {
-  for (const candidate of [
-    context?.worktree,
-    context?.directory,
-    context?.cwd,
-    deps?.projectRoot,
-    deps?.cwd,
-  ]) {
-    if (isNonEmptyString(candidate)) return candidate;
-  }
-  return process.cwd();
-};
-
 const validateMainRootValue = (raw, source) => {
   if (!isNonEmptyString(raw)) {
     throw new Error(`Failed to resolve the repository main root (${source})`);
   }
   return path.resolve(raw);
-};
-
-const resolveToolMainRoot = async (context, deps) => {
-  if (isNonEmptyString(deps?.mainRoot)) return path.resolve(deps.mainRoot);
-  const projectRoot = resolveToolProjectRoot(context, deps);
-  if (typeof deps?.mainRoot === 'function') {
-    const raw = await Promise.resolve(deps.mainRoot(projectRoot));
-    return validateMainRootValue(raw, 'deps.mainRoot');
-  }
-  if (typeof deps?.resolveMainRoot === 'function') {
-    const raw = await Promise.resolve(deps.resolveMainRoot(projectRoot));
-    return validateMainRootValue(raw, 'deps.resolveMainRoot');
-  }
-  const raw = await Promise.resolve(gitModule.resolveMainRoot(projectRoot));
-  return validateMainRootValue(raw, 'git resolveMainRoot');
 };
 
 const createToolSessionController = (ctx, deps) => {
@@ -492,6 +464,35 @@ const requireToolSessionId = (context, toolName) => {
   return sessionId;
 };
 
+const resolveToolProjectRoot = async (ctx, context, deps, toolName) => {
+  if (isNonEmptyString(deps?.projectRoot)) return path.resolve(deps.projectRoot);
+  if (isNonEmptyString(deps?.cwd)) return path.resolve(deps.cwd);
+  const sessionId = readToolSessionId(context);
+  if (!sessionId) {
+    throw new Error(
+      `${toolName} requires a session context or a configured project root to resolve the repository root`,
+    );
+  }
+  const sessionDirectory = await resolveSessionDirectory(ctx, sessionId);
+  return resolveRepositoryRoot(sessionDirectory);
+};
+
+const resolveToolMainRoot = async (ctx, context, deps, toolName, projectRoot) => {
+  if (isNonEmptyString(deps?.mainRoot)) return path.resolve(deps.mainRoot);
+  const resolvedProjectRoot =
+    projectRoot ?? (await resolveToolProjectRoot(ctx, context, deps, toolName));
+  if (typeof deps?.mainRoot === 'function') {
+    const raw = await Promise.resolve(deps.mainRoot(resolvedProjectRoot));
+    return validateMainRootValue(raw, 'deps.mainRoot');
+  }
+  if (typeof deps?.resolveMainRoot === 'function') {
+    const raw = await Promise.resolve(deps.resolveMainRoot(resolvedProjectRoot));
+    return validateMainRootValue(raw, 'deps.resolveMainRoot');
+  }
+  const raw = await Promise.resolve(gitModule.resolveMainRoot(resolvedProjectRoot));
+  return validateMainRootValue(raw, 'git resolveMainRoot');
+};
+
 const formatSliceRecordResult = (actionLabel, requestedSliceId, result) => {
   if (isPlainObject(result) && result.deleted === true) {
     return `Slice ${requestedSliceId}: ${actionLabel}; record removed`;
@@ -533,7 +534,8 @@ const createStartToolDefinition = ({ ctx, deps }) => ({
   name: 'sowa_slice_start',
   description:
     'Start an isolated slice from new untracked spec and plan files, move this session into the slice worktree, and return the canonical slice id.',
-  inputSchema: {
+  options: { codemode: false },
+  input: {
     type: 'object',
     properties: {
       spec: {
@@ -562,10 +564,22 @@ const createStartToolDefinition = ({ ctx, deps }) => ({
       const plan = requireToolString(input, 'plan', 'sowa_slice_start');
       const sliceId = optionalToolString(input, 'sliceId', 'sowa_slice_start');
       const sessionId = requireToolSessionId(context, 'sowa_slice_start');
-      const mainRoot = await resolveToolMainRoot(context, deps);
+      const projectRoot = await resolveToolProjectRoot(
+        ctx,
+        context,
+        deps,
+        'sowa_slice_start',
+      );
+      const mainRoot = await resolveToolMainRoot(
+        ctx,
+        context,
+        deps,
+        'sowa_slice_start',
+        projectRoot,
+      );
       const request = {
         mainRoot,
-        inputRoot: resolveToolProjectRoot(context, deps),
+        inputRoot: projectRoot,
         specPath: path.resolve(mainRoot, spec),
         planPath: path.resolve(mainRoot, plan),
         sessionId,
@@ -578,7 +592,7 @@ const createStartToolDefinition = ({ ctx, deps }) => ({
       if (!isPlainObject(result) || !isNonEmptyString(result.sliceId)) {
         throw new Error('sowa_slice_start did not return a canonical slice id');
       }
-      return formatSliceRecordResult('started', result.sliceId, result);
+      return { content: formatSliceRecordResult('started', result.sliceId, result) };
     } catch (err) {
       throw wrapSliceToolError(err, 'sowa_slice_start');
     }
@@ -595,13 +609,14 @@ const createSliceActionToolDefinition = ({
 }) => ({
   name: toolName,
   description,
-  inputSchema: sliceIdInputSchema(),
+  options: { codemode: false },
+  input: sliceIdInputSchema(),
   async execute(input, context) {
     try {
       assertToolInputObject(input, toolName);
       const sliceId = requireToolString(input, 'sliceId', toolName);
       const sessionId = requireToolSessionId(context, toolName);
-      const mainRoot = await resolveToolMainRoot(context, deps);
+      const mainRoot = await resolveToolMainRoot(ctx, context, deps, toolName);
       const lifecycleFn = resolveLifecycleFunction(deps, lifecycleName);
       const result = await Promise.resolve(
         lifecycleFn({
@@ -612,7 +627,7 @@ const createSliceActionToolDefinition = ({
           ...lifecycleExtrasFromDeps(deps),
         }),
       );
-      return formatSliceRecordResult(actionLabel, sliceId, result);
+      return { content: formatSliceRecordResult(actionLabel, sliceId, result) };
     } catch (err) {
       throw wrapSliceToolError(err, toolName);
     }
@@ -623,7 +638,8 @@ const createDiscardToolDefinition = ({ ctx, deps }) => ({
   name: 'sowa_slice_discard',
   description:
     'Discard an unmerged slice without merging, destroying its worktree, branch, sandbox volumes, portproxy rules, and records.',
-  inputSchema: {
+  options: { codemode: false },
+  input: {
     type: 'object',
     properties: {
       sliceId: {
@@ -647,7 +663,12 @@ const createDiscardToolDefinition = ({ ctx, deps }) => ({
         throw new Error('sowa_slice_discard option "force" must be a boolean');
       }
       const sessionId = requireToolSessionId(context, 'sowa_slice_discard');
-      const mainRoot = await resolveToolMainRoot(context, deps);
+      const mainRoot = await resolveToolMainRoot(
+        ctx,
+        context,
+        deps,
+        'sowa_slice_discard',
+      );
       const request = {
         mainRoot,
         sliceId,
@@ -658,18 +679,19 @@ const createDiscardToolDefinition = ({ ctx, deps }) => ({
       if (input.force !== undefined) request.force = input.force;
       const discardSliceFn = resolveLifecycleFunction(deps, 'discardSlice');
       const result = await Promise.resolve(discardSliceFn(request));
-      return formatSliceRecordResult('discarded', sliceId, result);
+      return { content: formatSliceRecordResult('discarded', sliceId, result) };
     } catch (err) {
       throw wrapSliceToolError(err, 'sowa_slice_discard');
     }
   },
 });
 
-const createStatusToolDefinition = ({ deps }) => ({
+const createStatusToolDefinition = ({ ctx, deps }) => ({
   name: 'sowa_slice_status',
   description:
     'Return slice status rows as JSON; omit sliceId to list all recorded slices or pass sliceId for one slice.',
-  inputSchema: {
+  options: { codemode: false },
+  input: {
     type: 'object',
     properties: {
       sliceId: {
@@ -685,7 +707,12 @@ const createStatusToolDefinition = ({ deps }) => ({
     try {
       assertToolInputObject(input, 'sowa_slice_status');
       const sliceId = optionalToolString(input, 'sliceId', 'sowa_slice_status');
-      const mainRoot = await resolveToolMainRoot(context, deps);
+      const mainRoot = await resolveToolMainRoot(
+        ctx,
+        context,
+        deps,
+        'sowa_slice_status',
+      );
       const request = {
         mainRoot,
         ...(sliceId !== undefined ? { sliceId } : {}),
@@ -698,9 +725,9 @@ const createStatusToolDefinition = ({ deps }) => ({
         if (rows.length === 0) {
           throw new Error(`Slice "${sliceId}" does not exist`);
         }
-        return JSON.stringify(rows[0], null, 2);
+        return { content: JSON.stringify(rows[0], null, 2) };
       }
-      return JSON.stringify(rows, null, 2);
+      return { content: JSON.stringify(rows, null, 2) };
     } catch (err) {
       throw wrapSliceToolError(err, 'sowa_slice_status');
     }
@@ -746,7 +773,7 @@ const buildSliceToolDefinitions = ({ ctx, deps }) => [
     lifecycleName: 'recoverSlice',
     actionLabel: 'recovered',
   }),
-  createStatusToolDefinition({ deps }),
+  createStatusToolDefinition({ ctx, deps }),
 ];
 
 /**

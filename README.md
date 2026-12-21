@@ -105,10 +105,12 @@ When enabled:
   Normal slice work stays unelevated.
 - **CLI and plugin tools** — plugin tools cover `sowa_slice_start`,
   `sowa_slice_resume`, `sowa_slice_close`, `sowa_slice_abort`,
-  `sowa_slice_discard`, `sowa_slice_recover`, and `sowa_slice_status`. The CLI
-  exposes `slice start`, `status`, `resume`, `exec`, `close`, `abort`,
-  `discard`, `recover`, and `teardown`, plus `portproxy install|status|uninstall`.
-  Commands that need sandbox environment variables run in the worktree through
+  `sowa_slice_discard`, `sowa_slice_recover`, and `sowa_slice_status`. All
+  seven slice tools are direct tools (`options: { codemode: false }`) that
+  return text/JSON content in `Tool.Result`. The CLI exposes `slice start`,
+  `status`, `resume`, `exec`, `close`, `abort`, `discard`, `recover`, and
+  `teardown`, plus `portproxy install|status|uninstall`. Commands that need
+  sandbox environment variables run in the worktree through
   `slice exec --slice <id> -- <command...>`.
 
 Live OpenCode host tool registration and session moves, live WSL Podman stacks

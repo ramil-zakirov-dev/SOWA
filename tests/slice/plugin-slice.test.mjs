@@ -188,6 +188,13 @@ const createPluginSession = ({ initialDirectory }) => {
   return { state, api };
 };
 
+const readToolContent = (result) => {
+  assert.equal(result !== null && typeof result === 'object' && !Array.isArray(result), true);
+  assert.equal(typeof result.content, 'string');
+  assert.equal('output' in result, false);
+  return result.content;
+};
+
 const errorLogger = () => {
   const errors = [];
   const warns = [];
@@ -457,17 +464,19 @@ test('registerSliceTools registers seven tools with JSON input schemas', async (
     assert.equal(typeof def.description, 'string');
     assert.ok(def.description.length > 10);
     assert.equal(typeof def.execute, 'function');
-    assert.equal(def.inputSchema.type, 'object');
-    assert.equal(typeof def.inputSchema.properties, 'object');
-    assert.ok(Array.isArray(def.inputSchema.required));
-    assert.equal(def.inputSchema.additionalProperties, false);
+    assert.deepEqual(def.options, { codemode: false });
+    assert.equal('inputSchema' in def, false);
+    assert.equal(def.input.type, 'object');
+    assert.equal(typeof def.input.properties, 'object');
+    assert.ok(Array.isArray(def.input.required));
+    assert.equal(def.input.additionalProperties, false);
   }
 
   assert.deepEqual(
-    Object.keys(definitions.get('sowa_slice_start').inputSchema.properties).sort(),
+    Object.keys(definitions.get('sowa_slice_start').input.properties).sort(),
     ['plan', 'sliceId', 'spec'],
   );
-  assert.deepEqual(definitions.get('sowa_slice_start').inputSchema.required, [
+  assert.deepEqual(definitions.get('sowa_slice_start').input.required, [
     'spec',
     'plan',
   ]);
@@ -478,39 +487,39 @@ test('registerSliceTools registers seven tools with JSON input schemas', async (
     'sowa_slice_abort',
     'sowa_slice_recover',
   ]) {
-    assert.deepEqual(Object.keys(definitions.get(name).inputSchema.properties), [
+    assert.deepEqual(Object.keys(definitions.get(name).input.properties), [
       'sliceId',
     ]);
-    assert.deepEqual(definitions.get(name).inputSchema.required, ['sliceId']);
+    assert.deepEqual(definitions.get(name).input.required, ['sliceId']);
   }
 
   assert.deepEqual(
-    Object.keys(definitions.get('sowa_slice_discard').inputSchema.properties).sort(),
+    Object.keys(definitions.get('sowa_slice_discard').input.properties).sort(),
     ['force', 'sliceId'],
   );
-  assert.deepEqual(definitions.get('sowa_slice_discard').inputSchema.required, [
+  assert.deepEqual(definitions.get('sowa_slice_discard').input.required, [
     'sliceId',
   ]);
   assert.equal(
-    definitions.get('sowa_slice_discard').inputSchema.properties.force.type,
+    definitions.get('sowa_slice_discard').input.properties.force.type,
     'boolean',
   );
 
-  assert.deepEqual(Object.keys(definitions.get('sowa_slice_status').inputSchema.properties), [
+  assert.deepEqual(Object.keys(definitions.get('sowa_slice_status').input.properties), [
     'sliceId',
   ]);
-  assert.deepEqual(definitions.get('sowa_slice_status').inputSchema.required, []);
+  assert.deepEqual(definitions.get('sowa_slice_status').input.required, []);
 });
 
 test('slice tools forward canonical inputs and session adapters to lifecycle helpers', async (t) => {
   const definitions = new Map();
-  const sessionDir = makeTempDir(t, 'sowa-plugin-tool-session-');
+  const repoRoot = makeTempDir(t, 'sowa-plugin-tool-repo-');
   const contextSession = {
     getCalls: [],
     moveCalls: [],
     async get(request) {
       contextSession.getCalls.push(request);
-      return { data: { id: request.sessionID, location: { directory: sessionDir } } };
+      return { data: { id: request.sessionID, location: { directory: repoRoot } } };
     },
     async move(request) {
       contextSession.moveCalls.push(request);
@@ -528,7 +537,6 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
     session: contextSession,
   };
 
-  const repoRoot = path.resolve(os.tmpdir(), 'sowa-plugin-tool-repo');
   const stateHome = path.resolve(os.tmpdir(), 'sowa-plugin-tool-state');
   const env = { SOWA_TEST_ENV: '1' };
   const calls = [];
@@ -576,14 +584,21 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   }
   const deps = { mainRoot: repoRoot, env, stateHome, lifecycle };
   await registerSliceTools(ctx, { logger: silentLogger, deps });
-  const toolContext = { sessionID: 'session-42', worktree: repoRoot };
+  const toolContext = {
+    sessionID: 'session-42',
+    worktree: path.resolve(os.tmpdir(), 'sowa-plugin-v1-worktree'),
+    directory: path.resolve(os.tmpdir(), 'sowa-plugin-v1-directory'),
+  };
 
-  const startText = await definitions
-    .get('sowa_slice_start')
-    .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md' }, toolContext);
+  const startText = readToolContent(
+    await definitions
+      .get('sowa_slice_start')
+      .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md' }, toolContext),
+  );
   assert.match(startText, /canonical-demo/);
   const startCall = calls.find((call) => call.name === 'startSlice');
   assert.equal(startCall.args.mainRoot, repoRoot);
+  assert.equal(startCall.args.inputRoot, repoRoot);
   assert.equal(startCall.args.specPath, path.resolve(repoRoot, 'docs/spec.md'));
   assert.equal(startCall.args.planPath, path.resolve(repoRoot, 'docs/plan.md'));
   assert.equal('sliceId' in startCall.args, false);
@@ -592,7 +607,7 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   assert.equal(startCall.args.stateHome, stateHome);
   assert.equal(typeof startCall.args.session.getDirectory, 'function');
   assert.equal(typeof startCall.args.session.move, 'function');
-  assert.equal(await startCall.args.session.getDirectory('session-42'), sessionDir);
+  assert.equal(await startCall.args.session.getDirectory('session-42'), repoRoot);
   assert.deepEqual(contextSession.getCalls.at(-1), { sessionID: 'session-42' });
   await startCall.args.session.move('session-42', '/next/dir');
   assert.deepEqual(contextSession.moveCalls.at(-1), {
@@ -600,9 +615,11 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
     directory: '/next/dir',
   });
 
-  const startWithIdText = await definitions
-    .get('sowa_slice_start')
-    .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md', sliceId: 'My Slice' }, toolContext);
+  const startWithIdText = readToolContent(
+    await definitions
+      .get('sowa_slice_start')
+      .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md', sliceId: 'My Slice' }, toolContext),
+  );
   assert.match(startWithIdText, /canonical-demo/);
   const startWithIdCall = calls.filter((call) => call.name === 'startSlice')[1];
   assert.equal(startWithIdCall.args.sliceId, 'My Slice');
@@ -614,9 +631,9 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
     ['sowa_slice_abort', 'abortSlice'],
     ['sowa_slice_recover', 'recoverSlice'],
   ]) {
-    const text = await definitions
-      .get(toolName)
-      .execute({ sliceId: 'demo-slice' }, toolContext);
+    const text = readToolContent(
+      await definitions.get(toolName).execute({ sliceId: 'demo-slice' }, toolContext),
+    );
     assert.match(text, /demo-slice/);
     const call = calls.find((entry) => entry.name === fnName);
     assert.equal(call.args.mainRoot, repoRoot);
@@ -628,16 +645,20 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
     assert.equal(call.args.stateHome, stateHome);
   }
 
-  const discardText = await definitions
-    .get('sowa_slice_discard')
-    .execute({ sliceId: 'demo-slice', force: true }, toolContext);
+  const discardText = readToolContent(
+    await definitions
+      .get('sowa_slice_discard')
+      .execute({ sliceId: 'demo-slice', force: true }, toolContext),
+  );
   assert.match(discardText, /demo-slice/);
   const discardCall = calls.find((entry) => entry.name === 'discardSlice');
   assert.equal(discardCall.args.sliceId, 'demo-slice');
   assert.equal(discardCall.args.force, true);
   assert.equal(discardCall.args.sessionId, 'session-42');
 
-  const statusAllText = await definitions.get('sowa_slice_status').execute({}, {});
+  const statusAllText = readToolContent(
+    await definitions.get('sowa_slice_status').execute({}, {}),
+  );
   const statusAll = JSON.parse(statusAllText);
   assert.deepEqual(
     statusAll.map((row) => row.sliceId),
@@ -648,9 +669,9 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   assert.equal(statusAllCall.args.session, undefined);
   assert.equal(statusAllCall.args.sessionId, undefined);
 
-  const statusOneText = await definitions
-    .get('sowa_slice_status')
-    .execute({ sliceId: 'demo-slice' }, {});
+  const statusOneText = readToolContent(
+    await definitions.get('sowa_slice_status').execute({ sliceId: 'demo-slice' }, {}),
+  );
   const statusOne = JSON.parse(statusOneText);
   assert.equal(statusOne.sliceId, 'demo-slice');
   const statusOneCall = calls
@@ -659,45 +680,162 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   assert.equal(statusOneCall.args.mainRoot, repoRoot);
 });
 
-test('slice tools resolve mainRoot through deps.resolveMainRoot using tool context root', async () => {
-  const definitions = new Map();
-  const calls = [];
-  let resolvedFrom = null;
-  const expectedMain = path.resolve(os.tmpdir(), 'sowa-plugin-resolved-main');
-  const ctx = {
-    tool: {
-      transform: async (fn) => {
-        fn({ add: (def) => definitions.set(def.name, def) });
-      },
-    },
-    session: {},
-  };
-  await registerSliceTools(ctx, {
-    logger: silentLogger,
-    deps: {
-      resolveMainRoot: (cwd) => {
-        resolvedFrom = cwd;
-        return expectedMain;
-      },
-      lifecycle: {
-        listStatus: async (args) => {
-          calls.push(args);
-          return [];
+test('slice tools resolve mainRoot from V2 session location and injected roots', async (t) => {
+  const makeStatusDefinitions = async ({
+    ctx = {},
+    resolveMainRoot,
+    listStatus,
+    ...deps
+  }) => {
+    const definitions = new Map();
+    await registerSliceTools(
+      {
+        ...ctx,
+        tool: {
+          transform: async (fn) => {
+            fn({ add: (def) => definitions.set(def.name, def) });
+          },
         },
       },
-    },
-  });
-  const result = await definitions
-    .get('sowa_slice_status')
-    .execute({}, { worktree: '/context-worktree', directory: '/context-directory' });
-  assert.deepEqual(JSON.parse(result), []);
-  assert.equal(resolvedFrom, '/context-worktree');
-  assert.equal(calls[0].mainRoot, expectedMain);
+      {
+        logger: silentLogger,
+        deps: {
+          ...deps,
+          ...(resolveMainRoot ? { resolveMainRoot } : {}),
+          lifecycle: { listStatus },
+        },
+      },
+    );
+    return definitions;
+  };
 
-  await definitions
+  const expectedMain = makeTempDir(t, 'sowa-plugin-v2-main-');
+  let resolvedFrom = null;
+  let sessionGets = 0;
+  let sessionDir = null;
+  const statusCalls = [];
+  const statusLifecycle = async (args) => {
+    statusCalls.push(args);
+    return [];
+  };
+  const resolveMainRoot = (candidate) => {
+    resolvedFrom = candidate;
+    return expectedMain;
+  };
+  const ctxWithSession = {
+    session: {
+      async get(request) {
+        sessionGets += 1;
+        return {
+          data: { id: request.sessionID, location: { directory: sessionDir } },
+        };
+      },
+      async move() {},
+    },
+  };
+
+  // (a) session location in a subdirectory of a git directory repository.
+  const repoRoot = makeTempDir(t, 'sowa-plugin-v2-repo-');
+  fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+  const nestedDir = path.join(repoRoot, 'packages', 'app');
+  fs.mkdirSync(nestedDir, { recursive: true });
+  sessionDir = nestedDir;
+
+  const definitions = await makeStatusDefinitions({
+    ctx: ctxWithSession,
+    resolveMainRoot,
+    listStatus: statusLifecycle,
+  });
+  const nestedResult = await definitions
     .get('sowa_slice_status')
-    .execute({}, { directory: '/context-directory' });
-  assert.equal(resolvedFrom, '/context-directory');
+    .execute({}, { sessionID: 'session-a' });
+  assert.deepEqual(JSON.parse(readToolContent(nestedResult)), []);
+  assert.equal(resolvedFrom, path.resolve(repoRoot));
+  assert.equal(statusCalls.at(-1).mainRoot, path.resolve(expectedMain));
+  assert.equal(sessionGets, 1);
+
+  // (b) session location inside a linked worktree with a .git file.
+  const worktreeRoot = makeTempDir(t, 'sowa-plugin-v2-worktree-');
+  fs.writeFileSync(path.join(worktreeRoot, '.git'), 'gitdir: /tmp/main/.git/worktrees/demo\n');
+  const worktreeNested = path.join(worktreeRoot, 'src');
+  fs.mkdirSync(worktreeNested, { recursive: true });
+  sessionDir = worktreeNested;
+  const worktreeResult = await definitions
+    .get('sowa_slice_status')
+    .execute({}, { sessionID: 'session-b' });
+  assert.deepEqual(JSON.parse(readToolContent(worktreeResult)), []);
+  assert.equal(resolvedFrom, path.resolve(worktreeRoot));
+  assert.equal(statusCalls.at(-1).mainRoot, path.resolve(expectedMain));
+  assert.equal(sessionGets, 2);
+
+  // (c) deps.projectRoot wins over deps.cwd and session lookup; deps.cwd wins over session lookup.
+  const projectRoot = makeTempDir(t, 'sowa-plugin-v2-project-');
+  const cwdRoot = makeTempDir(t, 'sowa-plugin-v2-cwd-');
+  let rootSessionGets = 0;
+  const throwingSession = {
+    async get() {
+      rootSessionGets += 1;
+      throw new Error('session lookup must not run');
+    },
+    async move() {},
+  };
+
+  const projectDefinitions = await makeStatusDefinitions({
+    ctx: { session: throwingSession },
+    resolveMainRoot,
+    listStatus: statusLifecycle,
+    projectRoot,
+    cwd: cwdRoot,
+  });
+  const projectResult = await projectDefinitions
+    .get('sowa_slice_status')
+    .execute({}, {});
+  assert.deepEqual(JSON.parse(readToolContent(projectResult)), []);
+  assert.equal(resolvedFrom, path.resolve(projectRoot));
+  assert.equal(statusCalls.at(-1).mainRoot, path.resolve(expectedMain));
+  assert.equal(rootSessionGets, 0);
+
+  const cwdDefinitions = await makeStatusDefinitions({
+    ctx: { session: throwingSession },
+    resolveMainRoot,
+    listStatus: statusLifecycle,
+    cwd: cwdRoot,
+  });
+  const cwdResult = await cwdDefinitions.get('sowa_slice_status').execute({}, {});
+  assert.deepEqual(JSON.parse(readToolContent(cwdResult)), []);
+  assert.equal(resolvedFrom, path.resolve(cwdRoot));
+  assert.equal(statusCalls.at(-1).mainRoot, path.resolve(expectedMain));
+  assert.equal(rootSessionGets, 0);
+
+  // (d) deps.mainRoot string short-circuits without session resolution.
+  const mainRoot = makeTempDir(t, 'sowa-plugin-v2-mainroot-');
+  let resolverCalls = 0;
+  const shortCircuitDefinitions = await makeStatusDefinitions({
+    ctx: { session: throwingSession },
+    mainRoot,
+    resolveMainRoot: () => {
+      resolverCalls += 1;
+      throw new Error('resolver must not run');
+    },
+    listStatus: statusLifecycle,
+  });
+  const shortCircuitResult = await shortCircuitDefinitions
+    .get('sowa_slice_status')
+    .execute({}, {});
+  assert.deepEqual(JSON.parse(readToolContent(shortCircuitResult)), []);
+  assert.equal(statusCalls.at(-1).mainRoot, path.resolve(mainRoot));
+  assert.equal(resolverCalls, 0);
+  assert.equal(rootSessionGets, 0);
+
+  // (e) status without a session context or configured root rejects.
+  const unconfiguredDefinitions = await makeStatusDefinitions({
+    ctx: {},
+    listStatus: statusLifecycle,
+  });
+  await assert.rejects(
+    () => unconfiguredDefinitions.get('sowa_slice_status').execute({}, {}),
+    /requires a session context or a configured project root/i,
+  );
 });
 
 test('slice tools return actionable errors and require a session for session-bound actions', async () => {
@@ -710,7 +848,9 @@ test('slice tools return actionable errors and require a session for session-bou
       },
     },
     session: {
-      get: async ({ sessionID }) => ({ data: { id: sessionID, directory: '/wt' } }),
+      get: async ({ sessionID }) => ({
+        data: { id: sessionID, location: { directory: path.resolve(os.tmpdir()) } },
+      }),
       move: async () => {},
     },
   };
