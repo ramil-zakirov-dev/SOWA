@@ -1242,36 +1242,62 @@ const readGuardSessionId = (event) => {
   return null;
 };
 
-const resolveGuardProjectRoot = (ctx, event, deps) => {
-  for (const candidate of [
-    ctx?.worktree,
-    ctx?.directory,
-    deps?.projectRoot,
-    deps?.cwd,
-    event?.directory,
-  ]) {
-    if (isNonEmptyString(candidate)) return candidate;
+const readGuardLocationDirectory = (value) => {
+  const directory = value?.location?.directory;
+  return isNonEmptyString(directory) ? directory : null;
+};
+
+const resolveGuardProjectRoots = (ctx, event, deps) => {
+  const candidates = [];
+  if (isNonEmptyString(deps?.projectRoot)) {
+    candidates.push(async () => deps.projectRoot);
   }
-  return process.cwd();
+  if (isNonEmptyString(deps?.cwd)) {
+    candidates.push(async () => deps.cwd);
+  }
+
+  const sessionId = readGuardSessionId(event);
+  if (sessionId) {
+    candidates.push(async () =>
+      resolveRepositoryRoot(await resolveSessionDirectory(ctx, sessionId)),
+    );
+  }
+
+  const ctxDirectory = readGuardLocationDirectory(ctx);
+  if (ctxDirectory) {
+    candidates.push(async () => resolveRepositoryRoot(ctxDirectory));
+  }
+
+  const eventDirectory = readGuardLocationDirectory(event);
+  if (eventDirectory) {
+    candidates.push(async () => resolveRepositoryRoot(eventDirectory));
+  }
+
+  return candidates;
 };
 
 const resolveGuardMainRoot = async (ctx, event, deps) => {
   if (isNonEmptyString(deps?.mainRoot)) return path.resolve(deps.mainRoot);
-  const projectRoot = resolveGuardProjectRoot(ctx, event, deps);
-  if (typeof deps?.mainRoot === 'function') {
-    const raw = await Promise.resolve(deps.mainRoot(projectRoot));
-    return validateMainRootValue(raw, 'deps.mainRoot');
+
+  for (const resolveProjectRoot of resolveGuardProjectRoots(ctx, event, deps)) {
+    try {
+      const projectRoot = await resolveProjectRoot();
+      if (typeof deps?.mainRoot === 'function') {
+        const raw = await Promise.resolve(deps.mainRoot(projectRoot));
+        return validateMainRootValue(raw, 'deps.mainRoot');
+      }
+      if (typeof deps?.resolveMainRoot === 'function') {
+        const raw = await Promise.resolve(deps.resolveMainRoot(projectRoot));
+        return validateMainRootValue(raw, 'deps.resolveMainRoot');
+      }
+      const raw = await Promise.resolve(gitModule.resolveMainRoot(projectRoot));
+      return validateMainRootValue(raw, 'git resolveMainRoot');
+    } catch {
+      // A failed candidate resolution falls through to the next root.
+    }
   }
-  if (typeof deps?.resolveMainRoot === 'function') {
-    const raw = await Promise.resolve(deps.resolveMainRoot(projectRoot));
-    return validateMainRootValue(raw, 'deps.resolveMainRoot');
-  }
-  try {
-    const raw = await Promise.resolve(gitModule.resolveMainRoot(projectRoot));
-    return validateMainRootValue(raw, 'git resolveMainRoot');
-  } catch {
-    return null;
-  }
+
+  return null;
 };
 
 const createGuardSessionAdapter = (ctx, deps) => {

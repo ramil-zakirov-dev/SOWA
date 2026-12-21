@@ -1157,6 +1157,367 @@ test('createSliceGuard fails closed when a bound session directory cannot be rea
   assert.equal(readSlice(fixture.paths, SLICE_ID).phase, 'active');
 });
 
+test('createSliceGuard resolves main root from session location before ctx.location.directory', async (t) => {
+  const checkoutRoot = makeTempDir(t, 'sowa-plugin-guard-session-');
+  fs.mkdirSync(path.join(checkoutRoot, '.git'), { recursive: true });
+  const sessionDir = path.join(checkoutRoot, 'packages', 'app');
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const fallbackDir = makeTempDir(t, 'sowa-plugin-guard-ctx-location-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-main-');
+  const getCalls = [];
+  const resolverCalls = [];
+  const boundCalls = [];
+  const boundaryCalls = [];
+  const guard = createSliceGuard({
+    ctx: {
+      location: { directory: fallbackDir },
+      session: {
+        async get(request) {
+          getCalls.push(request);
+          return {
+            data: { id: request.sessionID, location: { directory: sessionDir } },
+          };
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async (candidate) => {
+        resolverCalls.push(candidate);
+        return resolvedMain;
+      },
+      isSessionBound: async ({ mainRoot, sessionId }) => {
+        boundCalls.push({ mainRoot, sessionId });
+        return true;
+      },
+      lifecycle: {
+        handleSessionBoundary: async (options) => {
+          boundaryCalls.push(options);
+          return {};
+        },
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await guard({ sessionID: 'session-1', messages: [] });
+
+  assert.deepEqual(getCalls[0], { sessionID: 'session-1' });
+  assert.deepEqual(resolverCalls, [path.resolve(checkoutRoot)]);
+  assert.deepEqual(boundCalls, [
+    { mainRoot: path.resolve(resolvedMain), sessionId: 'session-1' },
+  ]);
+  assert.equal(boundaryCalls.length, 1);
+  assert.equal(boundaryCalls[0].mainRoot, path.resolve(resolvedMain));
+  assert.equal(boundaryCalls[0].directory, path.resolve(sessionDir));
+});
+
+test('createSliceGuard falls back to ctx.location.directory when session lookup fails', async (t) => {
+  const ctxDir = makeTempDir(t, 'sowa-plugin-guard-ctx-fallback-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-ctx-main-');
+  const resolverCalls = [];
+  const boundCalls = [];
+  let boundaryCalls = 0;
+  const guard = createSliceGuard({
+    ctx: {
+      location: { directory: ctxDir },
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async (candidate) => {
+        resolverCalls.push(candidate);
+        return resolvedMain;
+      },
+      isSessionBound: async ({ mainRoot }) => {
+        boundCalls.push(mainRoot);
+        return false;
+      },
+      lifecycle: {
+        handleSessionBoundary: async () => {
+          boundaryCalls += 1;
+        },
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await guard({ sessionID: 'session-1', messages: [] });
+
+  assert.deepEqual(resolverCalls, [path.resolve(ctxDir)]);
+  assert.deepEqual(boundCalls, [path.resolve(resolvedMain)]);
+  assert.equal(boundaryCalls, 0);
+});
+
+test('createSliceGuard falls back to event.location.directory when ctx.location is absent', async (t) => {
+  const eventDir = makeTempDir(t, 'sowa-plugin-guard-event-fallback-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-event-main-');
+  const resolverCalls = [];
+  const guard = createSliceGuard({
+    ctx: {
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async (candidate) => {
+        resolverCalls.push(candidate);
+        return resolvedMain;
+      },
+      isSessionBound: async () => false,
+    },
+    logger: silentLogger,
+  });
+
+  await guard({
+    sessionID: 'session-1',
+    location: { directory: eventDir },
+    messages: [],
+  });
+
+  assert.deepEqual(resolverCalls, [path.resolve(eventDir)]);
+});
+
+test('createSliceGuard resolves deps.cwd before session location', async (t) => {
+  const cwdDir = makeTempDir(t, 'sowa-plugin-guard-cwd-');
+  const sessionDir = makeTempDir(t, 'sowa-plugin-guard-cwd-session-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-cwd-main-');
+  let sessionGets = 0;
+  const resolverCalls = [];
+  const guard = createSliceGuard({
+    ctx: {
+      session: {
+        async get(request) {
+          sessionGets += 1;
+          return {
+            data: { id: request.sessionID, location: { directory: sessionDir } },
+          };
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      cwd: cwdDir,
+      resolveMainRoot: async (candidate) => {
+        resolverCalls.push(candidate);
+        return resolvedMain;
+      },
+      isSessionBound: async () => false,
+    },
+    logger: silentLogger,
+  });
+
+  await guard({ sessionID: 'session-1', messages: [] });
+
+  assert.deepEqual(resolverCalls, [cwdDir]);
+  assert.equal(sessionGets, 0);
+});
+
+test('createSliceGuard swallows resolver errors and tries the next candidate root', async (t) => {
+  const projectDir = makeTempDir(t, 'sowa-plugin-guard-project-');
+  const fallbackDir = makeTempDir(t, 'sowa-plugin-guard-fallback-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-resolved-');
+  const resolverCalls = [];
+  const boundCalls = [];
+  const guard = createSliceGuard({
+    ctx: {
+      location: { directory: fallbackDir },
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      projectRoot: projectDir,
+      resolveMainRoot: async (candidate) => {
+        resolverCalls.push(candidate);
+        if (candidate === projectDir) {
+          throw new Error('injected resolver exploded');
+        }
+        return resolvedMain;
+      },
+      isSessionBound: async ({ mainRoot }) => {
+        boundCalls.push(mainRoot);
+        return false;
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await guard({ sessionID: 'session-1', messages: [] });
+
+  assert.deepEqual(resolverCalls, [projectDir, path.resolve(fallbackDir)]);
+  assert.deepEqual(boundCalls, [path.resolve(resolvedMain)]);
+});
+
+test('createSliceGuard returns silently when no root candidate resolves', async (t) => {
+  const ctxDir = makeTempDir(t, 'sowa-plugin-guard-unresolved-');
+  let resolverCalls = 0;
+  let boundCalls = 0;
+  let boundaryCalls = 0;
+  const guard = createSliceGuard({
+    ctx: {
+      location: { directory: ctxDir },
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async () => {
+        resolverCalls += 1;
+        return null;
+      },
+      isSessionBound: async () => {
+        boundCalls += 1;
+        return true;
+      },
+      lifecycle: {
+        handleSessionBoundary: async () => {
+          boundaryCalls += 1;
+        },
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await guard({ sessionID: 'session-1', messages: [] });
+
+  assert.equal(resolverCalls, 1);
+  assert.equal(boundCalls, 0);
+  assert.equal(boundaryCalls, 0);
+});
+
+test('createSliceGuard does not fall back to process.cwd() when no root candidates exist', async (t) => {
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-no-cwd-main-');
+  let resolverCalls = 0;
+  let boundCalls = 0;
+  let boundaryCalls = 0;
+  const guard = createSliceGuard({
+    ctx: {
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async () => {
+        resolverCalls += 1;
+        return resolvedMain;
+      },
+      isSessionBound: async () => {
+        boundCalls += 1;
+        return true;
+      },
+      lifecycle: {
+        handleSessionBoundary: async () => {
+          boundaryCalls += 1;
+        },
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await guard({ sessionID: 'session-1', messages: [] });
+
+  assert.equal(resolverCalls, 0);
+  assert.equal(boundCalls, 0);
+  assert.equal(boundaryCalls, 0);
+});
+
+test('createSliceGuard ignores V1 worktree, directory, and event directory fields', async (t) => {
+  const v1Dir = makeTempDir(t, 'sowa-plugin-guard-v1-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-v1-main-');
+  const resolverCalls = [];
+  let boundCalls = 0;
+  let boundaryCalls = 0;
+  const guard = createSliceGuard({
+    ctx: {
+      worktree: v1Dir,
+      directory: v1Dir,
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async (candidate) => {
+        resolverCalls.push(candidate);
+        return resolvedMain;
+      },
+      isSessionBound: async () => {
+        boundCalls += 1;
+        return true;
+      },
+      lifecycle: {
+        handleSessionBoundary: async () => {
+          boundaryCalls += 1;
+        },
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await guard({
+    sessionID: 'session-1',
+    directory: v1Dir,
+    worktree: v1Dir,
+    messages: [],
+  });
+
+  assert.deepEqual(resolverCalls, []);
+  assert.equal(boundCalls, 0);
+  assert.equal(boundaryCalls, 0);
+});
+
+test('createSliceGuard fails closed when a bound session directory is unreadable after a fallback root', async (t) => {
+  const ctxDir = makeTempDir(t, 'sowa-plugin-guard-bound-ctx-');
+  const resolvedMain = makeTempDir(t, 'sowa-plugin-guard-bound-main-');
+  let boundaryCalls = 0;
+  const guard = createSliceGuard({
+    ctx: {
+      location: { directory: ctxDir },
+      session: {
+        async get() {
+          throw new Error('session lookup failed');
+        },
+        async move() {},
+      },
+    },
+    deps: {
+      resolveMainRoot: async () => resolvedMain,
+      isSessionBound: async () => true,
+      lifecycle: {
+        handleSessionBoundary: async () => {
+          boundaryCalls += 1;
+        },
+      },
+    },
+    logger: silentLogger,
+  });
+
+  await assert.rejects(
+    () => guard({ sessionID: 'session-1', messages: [] }),
+    /guard blocked|directory/i,
+  );
+  assert.equal(boundaryCalls, 0);
+});
+
 const createSetupContext = ({ toolTransform, sessionGet } = {}) => {
   const agents = [];
   const tools = [];
