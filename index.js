@@ -17,7 +17,7 @@ import {
   COMPACTION_EVENT_TYPES,
   createCompactionController,
 } from './scripts/compaction/controller.mjs';
-import { normalizePlanPath } from './scripts/compaction/plan-path.mjs';
+import { normalizePlanPath, normalizeRepositoryFilePath } from './scripts/compaction/plan-path.mjs';
 import { resolvePolicyForDirectory } from './scripts/compaction/policy.mjs';
 import { resolveRepositoryRoot, resolveSessionDirectory } from './scripts/root.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
@@ -456,6 +456,39 @@ const optionalToolString = (input, key, toolName) => {
   return input[key];
 };
 
+const SLICE_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SLICE_CONTEXT_FIELDS = ['stage_id', 'slice_id', 'next_slice_id'];
+
+const requireSliceLabel = (input, key, toolName) => {
+  const value = input[key];
+  if (value === undefined) {
+    throw new Error(`${toolName} requires "${key}" for gate "slice_pass"`);
+  }
+  if (typeof value !== 'string' || !SLICE_LABEL_PATTERN.test(value)) {
+    throw new Error(
+      `${toolName} requires "${key}" to be a non-empty identifier matching ${SLICE_LABEL_PATTERN} for gate "slice_pass"`,
+    );
+  }
+  return value;
+};
+
+const readSliceContext = (input, toolName) => {
+  if (input.plan_path !== undefined) {
+    throw new Error(
+      `${toolName} rejects "plan_path" for gate "slice_pass"; "plan_path" is only valid for gate "plan_ready"`,
+    );
+  }
+  const stageId = requireSliceLabel(input, 'stage_id', toolName);
+  const sliceId = requireSliceLabel(input, 'slice_id', toolName);
+  const nextSliceId = requireSliceLabel(input, 'next_slice_id', toolName);
+  if (nextSliceId === sliceId) {
+    throw new Error(
+      `${toolName} requires "next_slice_id" to differ from "slice_id" for gate "slice_pass"`,
+    );
+  }
+  return { stageId, sliceId, nextSliceId };
+};
+
 const requireToolSessionId = (context, toolName) => {
   const sessionId = readToolSessionId(context);
   if (!sessionId) {
@@ -832,7 +865,14 @@ const warnCompaction = (logger, message, err) => {
   }
 };
 
-export function buildCompactionDirective({ mode, gate, autoStart } = {}) {
+export function buildCompactionDirective({
+  mode,
+  gate,
+  autoStart,
+  stageId,
+  sliceId,
+  nextSliceId,
+} = {}) {
   if (mode !== 'manual' && mode !== 'auto' && mode !== 'off') {
     throw new Error(
       `buildCompactionDirective requires mode manual, auto, or off; received "${mode}"`,
@@ -844,14 +884,33 @@ export function buildCompactionDirective({ mode, gate, autoStart } = {}) {
     );
   }
 
+  if (gate === 'slice_pass') {
+    const requireSingleLine = (value, name) => {
+      if (typeof value !== 'string' || value.trim().length === 0 || /[\r\n]/.test(value)) {
+        throw new Error(
+          `buildCompactionDirective requires a non-empty single-line ${name} for gate slice_pass`,
+        );
+      }
+      return value;
+    };
+    const stage = requireSingleLine(stageId, 'stageId');
+    const slice = requireSingleLine(sliceId, 'sliceId');
+    const nextSlice = requireSingleLine(nextSliceId, 'nextSliceId');
+    const transition = `Slice ${slice} completed successfully in stage ${stage}; next is brainstorming and deep exploration of slice ${nextSlice}.`;
+    if (mode === 'manual') {
+      return `${transition} Compaction mode is manual: stop the current turn now and tell the owner to compact context manually, then wait for the owner's next message.`;
+    }
+    if (mode === 'off') {
+      return `${transition} Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.`;
+    }
+    return `${transition} Compaction mode is auto: SOWA will compact context automatically after this turn and then start a new turn to brainstorm and deeply explore next slice ${nextSlice}. Stop now: produce only the slice completion report, do not start brainstorming or any execution in this turn, and wait.`;
+  }
+
   if (mode === 'manual') {
     return "Compaction mode is manual: stop the current turn now and tell the owner to compact context manually, then wait for the owner's next message.";
   }
   if (mode === 'off') {
     return "Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.";
-  }
-  if (gate === 'slice_pass') {
-    return "Compaction mode is auto: SOWA will compact context automatically after this turn. Stop now and wait for the owner's next message; no next slice and no automatic execution will start.";
   }
   if (autoStart === true) {
     return 'Compaction mode is auto with automatic execution enabled: SOWA will compact context and then start execution automatically after this turn completes. In this turn only produce the stop-gate report and do not start execution now.';
@@ -881,6 +940,21 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         minLength: 1,
         description: 'Repository-relative plan path required for gate plan_ready',
       },
+      stage_id: {
+        type: 'string',
+        minLength: 1,
+        description: 'Stage id required for gate slice_pass',
+      },
+      slice_id: {
+        type: 'string',
+        minLength: 1,
+        description: 'Completed slice id required for gate slice_pass',
+      },
+      next_slice_id: {
+        type: 'string',
+        minLength: 1,
+        description: 'Next slice id in the same stage required for gate slice_pass',
+      },
     },
     required: ['gate'],
     additionalProperties: false,
@@ -893,10 +967,28 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         `${COMPACTION_TOOL_NAME} requires "gate" to be "plan_ready" or "slice_pass"`,
       );
     }
-    const planPathInput =
-      gate === 'plan_ready'
-        ? requireToolString(input, 'plan_path', COMPACTION_TOOL_NAME)
-        : undefined;
+    let planPathInput;
+    let sliceContext = null;
+    if (gate === 'slice_pass') {
+      sliceContext = readSliceContext(input, COMPACTION_TOOL_NAME);
+    } else {
+      for (const key of SLICE_CONTEXT_FIELDS) {
+        if (input[key] !== undefined) {
+          throw new Error(
+            `${COMPACTION_TOOL_NAME} rejects "${key}" for gate "plan_ready"; "${key}" is only valid for gate "slice_pass"`,
+          );
+        }
+      }
+      planPathInput = requireToolString(input, 'plan_path', COMPACTION_TOOL_NAME);
+    }
+    const sliceDirectiveFields =
+      gate === 'slice_pass'
+        ? {
+            stageId: sliceContext.stageId,
+            sliceId: sliceContext.sliceId,
+            nextSliceId: sliceContext.nextSliceId,
+          }
+        : {};
     const sessionID = requireToolSessionId(context, COMPACTION_TOOL_NAME);
 
     const hasSessionGet = typeof ctx?.session?.get === 'function';
@@ -920,7 +1012,14 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         `[sowa] failed to resolve session directory for ${COMPACTION_TOOL_NAME}; falling back to manual compaction`,
         err,
       );
-      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
+      return {
+        content: buildCompactionDirective({
+          mode: 'manual',
+          gate,
+          autoStart: false,
+          ...sliceDirectiveFields,
+        }),
+      };
     }
 
     let resolved;
@@ -932,7 +1031,14 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         `[sowa] failed to resolve compaction policy for ${COMPACTION_TOOL_NAME}; falling back to manual compaction`,
         err,
       );
-      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
+      return {
+        content: buildCompactionDirective({
+          mode: 'manual',
+          gate,
+          autoStart: false,
+          ...sliceDirectiveFields,
+        }),
+      };
     }
     if (
       !resolved ||
@@ -941,7 +1047,14 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
       !resolved.policy ||
       typeof resolved.policy !== 'object'
     ) {
-      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
+      return {
+        content: buildCompactionDirective({
+          mode: 'manual',
+          gate,
+          autoStart: false,
+          ...sliceDirectiveFields,
+        }),
+      };
     }
 
     const policy = resolved.policy;
@@ -955,7 +1068,9 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           logger,
           `[sowa] repository root is unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
         );
-        return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
+        return {
+          content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }),
+        };
       }
       try {
         normalizedPlanPath = normalizePlanPath(resolved.root, planPathInput);
@@ -963,10 +1078,39 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         const detail = err instanceof Error ? err.message : String(err);
         throw new Error(`${COMPACTION_TOOL_NAME} rejected plan_path: ${detail}`);
       }
+    } else {
+      if (!isNonEmptyString(resolved.root)) {
+        warnCompaction(
+          logger,
+          `[sowa] repository root is unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
+        );
+        return {
+          content: buildCompactionDirective({
+            mode: 'manual',
+            gate,
+            autoStart: false,
+            ...sliceDirectiveFields,
+          }),
+        };
+      }
+      const framingPath = `docs/superpowers/stages/${sliceContext.stageId}-framing.md`;
+      try {
+        normalizeRepositoryFilePath(resolved.root, framingPath, 'Stage framing path');
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`${COMPACTION_TOOL_NAME} rejected stage_id: ${detail}`);
+      }
     }
 
     if (mode === 'manual' || mode === 'off') {
-      return { content: buildCompactionDirective({ mode, gate, autoStart }) };
+      return {
+        content: buildCompactionDirective({
+          mode,
+          gate,
+          autoStart,
+          ...sliceDirectiveFields,
+        }),
+      };
     }
 
     if (!controller || typeof controller.canAutomate !== 'function' || !controller.canAutomate()) {
@@ -974,21 +1118,41 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         logger,
         `[sowa] automatic compaction capabilities are unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
       );
-      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
+      return {
+        content: buildCompactionDirective({
+          mode: 'manual',
+          gate,
+          autoStart: false,
+          ...sliceDirectiveFields,
+        }),
+      };
     }
 
     try {
       controller.registerGate({
         sessionID,
         gate,
-        ...(gate === 'plan_ready' ? { planPath: normalizedPlanPath } : {}),
+        ...(gate === 'plan_ready'
+          ? { planPath: normalizedPlanPath }
+          : {
+              stageId: sliceContext.stageId,
+              sliceId: sliceContext.sliceId,
+              nextSliceId: sliceContext.nextSliceId,
+            }),
       });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       throw new Error(`${COMPACTION_TOOL_NAME} failed to record pending gate: ${detail}`);
     }
 
-    return { content: buildCompactionDirective({ mode: 'auto', gate, autoStart }) };
+    return {
+      content: buildCompactionDirective({
+        mode: 'auto',
+        gate,
+        autoStart,
+        ...sliceDirectiveFields,
+      }),
+    };
   },
 });
 

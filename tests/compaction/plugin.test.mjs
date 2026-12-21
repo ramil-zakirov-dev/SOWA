@@ -19,6 +19,25 @@ import {
 } from '../../scripts/compaction/controller.mjs';
 
 const PLAN_PATH = 'docs/superpowers/plans/demo.md';
+const STAGE_ID = 'stage-1';
+const SLICE_ID = 'S1';
+const NEXT_SLICE_ID = 'S2';
+
+const sliceTransition = (
+  stageId = STAGE_ID,
+  sliceId = SLICE_ID,
+  nextSliceId = NEXT_SLICE_ID,
+) =>
+  `Slice ${sliceId} completed successfully in stage ${stageId}; next is brainstorming and deep exploration of slice ${nextSliceId}.`;
+
+const manualSliceDirective = () =>
+  `${sliceTransition()} Compaction mode is manual: stop the current turn now and tell the owner to compact context manually, then wait for the owner's next message.`;
+
+const offSliceDirective = () =>
+  `${sliceTransition()} Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.`;
+
+const autoSliceDirective = () =>
+  `${sliceTransition()} Compaction mode is auto: SOWA will compact context automatically after this turn and then start a new turn to brainstorm and deeply explore next slice ${NEXT_SLICE_ID}. Stop now: produce only the slice completion report, do not start brainstorming or any execution in this turn, and wait.`;
 
 const makeTempDir = (t, prefix) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -39,6 +58,14 @@ const writeConfig = (root, config) => {
     root,
     '.sowa/config.json',
     typeof config === 'string' ? config : JSON.stringify(config),
+  );
+};
+
+const writeStageFraming = (root, stageId = STAGE_ID) => {
+  writeRepoFile(
+    root,
+    `docs/superpowers/stages/${stageId}-framing.md`,
+    '# Stage Framing: demo\n',
   );
 };
 
@@ -132,6 +159,12 @@ const createHarness = async (t, options = {}) => {
   const repo = options.repo ?? makeTempDir(t, 'sowa-compaction-plugin-');
   if (options.config !== undefined) writeConfig(repo, options.config);
   if (options.planPath) writeRepoFile(repo, options.planPath, '# plan\n');
+  if (options.stageFraming) {
+    writeStageFraming(
+      repo,
+      typeof options.stageFraming === 'string' ? options.stageFraming : STAGE_ID,
+    );
+  }
 
   const { warnings, errors, logger } = makeLogger();
   const registeredAgents = [];
@@ -277,6 +310,9 @@ test('registerCompactionTool registers sowa_compact as a direct tool with strict
   assert.deepEqual(definition.input.required, ['gate']);
   assert.deepEqual(definition.input.properties.gate.enum, ['plan_ready', 'slice_pass']);
   assert.equal(definition.input.properties.plan_path.type, 'string');
+  for (const field of ['stage_id', 'slice_id', 'next_slice_id']) {
+    assert.equal(definition.input.properties[field].type, 'string');
+  }
   assert.equal(definition.input.additionalProperties, false);
   assert.equal('inputSchema' in definition, false);
   assert.equal(warnings.length, 0);
@@ -369,15 +405,73 @@ test('buildCompactionDirective returns mode and gate specific directives', () =>
   assert.match(off, /without/i);
   assert.match(off, /wait|owner/i);
 
+  const sliceContext = {
+    stageId: STAGE_ID,
+    sliceId: SLICE_ID,
+    nextSliceId: NEXT_SLICE_ID,
+  };
+
+  const manualSlice = buildCompactionDirective({
+    mode: 'manual',
+    gate: 'slice_pass',
+    autoStart: false,
+    ...sliceContext,
+  });
+  assert.equal(manualSlice, manualSliceDirective());
+
+  const offSlice = buildCompactionDirective({
+    mode: 'off',
+    gate: 'slice_pass',
+    autoStart: false,
+    ...sliceContext,
+  });
+  assert.equal(offSlice, offSliceDirective());
+
   const autoSlice = buildCompactionDirective({
     mode: 'auto',
     gate: 'slice_pass',
     autoStart: false,
+    ...sliceContext,
   });
-  assert.match(autoSlice, /auto/i);
-  assert.match(autoSlice, /slice/i);
-  assert.match(autoSlice, /automatically/i);
-  assert.match(autoSlice, /owner|wait/i);
+  assert.equal(autoSlice, autoSliceDirective());
+
+  for (const missing of ['stageId', 'sliceId', 'nextSliceId']) {
+    const context = { ...sliceContext };
+    delete context[missing];
+    assert.throws(
+      () =>
+        buildCompactionDirective({
+          mode: 'auto',
+          gate: 'slice_pass',
+          autoStart: false,
+          ...context,
+        }),
+      new RegExp(missing),
+      `expected missing ${missing} to throw`,
+    );
+  }
+  assert.throws(
+    () =>
+      buildCompactionDirective({
+        mode: 'auto',
+        gate: 'slice_pass',
+        autoStart: false,
+        ...sliceContext,
+        sliceId: 'S1\n',
+      }),
+    /single-line|sliceId/i,
+  );
+  assert.throws(
+    () =>
+      buildCompactionDirective({
+        mode: 'auto',
+        gate: 'slice_pass',
+        autoStart: false,
+        ...sliceContext,
+        stageId: '',
+      }),
+    /stageId/i,
+  );
 
   const autoPlan = buildCompactionDirective({
     mode: 'auto',
@@ -454,16 +548,283 @@ test('sowa_compact auto plan_ready with auto_start true returns automatic execut
 });
 
 test('sowa_compact auto slice_pass records pending and returns non-execution directive', async (t) => {
-  const h = await createHarness(t, { config: { compaction: { mode: 'auto' } } });
-  const directive = await h.execute({ gate: 'slice_pass' });
-  assert.match(directive, /auto/i);
-  assert.match(directive, /automatically|after this turn/i);
-  assert.match(directive, /owner|wait/i);
-  assert.match(directive, /no .*slice|no automatic execution/i);
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' } },
+    stageFraming: true,
+  });
+  const directive = await h.execute({
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  });
+  assert.equal(directive, autoSliceDirective());
+  assert.match(directive, /Slice S1 completed successfully in stage stage-1; next is brainstorming and deep exploration of slice S2\./);
+  assert.match(directive, /start a new turn to brainstorm and deeply explore next slice S2/i);
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
   h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
   await flush();
   assert.equal(h.compactCalls.length, 1);
   assert.deepEqual(h.compactCalls[0], { sessionID: 'session-1' });
+});
+
+test('sowa_compact slice_pass rejects missing, invalid, equal, and plan_path fields without pending', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' } },
+    stageFraming: true,
+  });
+  const valid = {
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  };
+  const invalidInputs = [
+    [
+      'missing stage_id',
+      { gate: 'slice_pass', slice_id: SLICE_ID, next_slice_id: NEXT_SLICE_ID },
+      /stage_id/,
+    ],
+    [
+      'undefined stage_id',
+      { ...valid, stage_id: undefined },
+      /stage_id/,
+    ],
+    [
+      'missing slice_id',
+      { gate: 'slice_pass', stage_id: STAGE_ID, next_slice_id: NEXT_SLICE_ID },
+      /slice_id/,
+    ],
+    [
+      'missing next_slice_id',
+      { gate: 'slice_pass', stage_id: STAGE_ID, slice_id: SLICE_ID },
+      /next_slice_id/,
+    ],
+    ['blank stage_id', { ...valid, stage_id: '   ' }, /stage_id/],
+    ['spaces in slice_id', { ...valid, slice_id: 'S 1' }, /slice_id/],
+    ['parent traversal', { ...valid, slice_id: '../x' }, /slice_id/],
+    ['slash in slice_id', { ...valid, slice_id: 'S/1' }, /slice_id/],
+    ['colon in stage_id', { ...valid, stage_id: 'a:b' }, /stage_id/],
+    ['equal slice and next ids', { ...valid, next_slice_id: SLICE_ID }, /next_slice_id|differ/i],
+    ['plan_path with slice_pass', { ...valid, plan_path: PLAN_PATH }, /plan_path/],
+  ];
+
+  for (const [label, input, pattern] of invalidInputs) {
+    await assert.rejects(() => h.execute(input), pattern, label);
+  }
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+});
+
+test('sowa_compact slice_pass validates ids before session lookup and policy work', async (t) => {
+  let sessionLookupCalls = 0;
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'invalid' } },
+    getSession: async () => {
+      sessionLookupCalls += 1;
+      return { id: 'session-1' };
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      h.execute({
+        gate: 'slice_pass',
+        stage_id: 'a:b',
+        slice_id: SLICE_ID,
+        next_slice_id: NEXT_SLICE_ID,
+      }),
+    /stage_id/,
+  );
+  assert.equal(sessionLookupCalls, 0);
+  assert.equal(h.warnings.length, 0);
+});
+
+test('sowa_compact plan_ready rejects stage, slice, and next_slice fields without pending', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+    planPath: PLAN_PATH,
+  });
+  const fields = [
+    ['stage_id', STAGE_ID],
+    ['slice_id', SLICE_ID],
+    ['next_slice_id', NEXT_SLICE_ID],
+  ];
+
+  for (const [field, value] of fields) {
+    await assert.rejects(
+      () => h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH, [field]: value }),
+      new RegExp(field),
+      field,
+    );
+  }
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+});
+
+test('sowa_compact slice_pass rejects missing and directory framing files without pending', async (t) => {
+  const input = {
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  };
+
+  const missing = await createHarness(t, { config: { compaction: { mode: 'auto' } } });
+  await assert.rejects(
+    () => missing.execute(input),
+    /sowa_compact rejected stage_id:.*does not exist/i,
+  );
+  missing.emit(makeEvent('session.execution.succeeded', 'session-1', missing.repo));
+  await flush();
+  assert.equal(missing.compactCalls.length, 0);
+  assert.equal(missing.promptCalls.length, 0);
+
+  const directory = await createHarness(t, { config: { compaction: { mode: 'auto' } } });
+  fs.mkdirSync(
+    path.join(directory.repo, 'docs', 'superpowers', 'stages', `${STAGE_ID}-framing.md`),
+    { recursive: true },
+  );
+  await assert.rejects(
+    () => directory.execute(input),
+    /sowa_compact rejected stage_id:.*regular file/i,
+  );
+  directory.emit(makeEvent('session.execution.succeeded', 'session-1', directory.repo));
+  await flush();
+  assert.equal(directory.compactCalls.length, 0);
+  assert.equal(directory.promptCalls.length, 0);
+});
+
+test('sowa_compact slice_pass rejects symlink-escaping framing files without pending', async (t) => {
+  const h = await createHarness(t, { config: { compaction: { mode: 'auto' } } });
+  const outside = makeTempDir(t, 'sowa-compaction-outside-');
+  const outsideFile = path.join(outside, 'framing.md');
+  fs.writeFileSync(outsideFile, '# outside framing\n');
+  const linkPath = path.join(
+    h.repo,
+    'docs',
+    'superpowers',
+    'stages',
+    `${STAGE_ID}-framing.md`,
+  );
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+
+  try {
+    fs.symlinkSync(outsideFile, linkPath, 'file');
+  } catch (err) {
+    if (['EPERM', 'EACCES', 'ENOSYS', 'EINVAL', 'UNKNOWN'].includes(err.code)) {
+      t.skip(`file symlinks unavailable: ${err.code}`);
+      return;
+    }
+    throw err;
+  }
+
+  await assert.rejects(
+    () =>
+      h.execute({
+        gate: 'slice_pass',
+        stage_id: STAGE_ID,
+        slice_id: SLICE_ID,
+        next_slice_id: NEXT_SLICE_ID,
+      }),
+    /sowa_compact rejected stage_id:.*(symlink|outside|contain|escape)/i,
+  );
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+});
+
+test('sowa_compact slice_pass falls back to manual with transition context without framing check', async (t) => {
+  const input = {
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  };
+
+  const sessionFallback = await createHarness(t, {
+    config: { compaction: { mode: 'auto' } },
+    getSession: async () => ({ id: 'session-1' }),
+  });
+  const sessionDirective = await sessionFallback.execute(input);
+  assert.equal(sessionDirective, manualSliceDirective());
+  assert.ok(
+    sessionFallback.warnings.some((line) => /failed to resolve session directory/i.test(line)),
+  );
+  sessionFallback.emit(
+    makeEvent('session.execution.succeeded', 'session-1', sessionFallback.repo),
+  );
+  await flush();
+  assert.equal(sessionFallback.compactCalls.length, 0);
+  assert.equal(sessionFallback.promptCalls.length, 0);
+
+  const policyFallback = await createHarness(t, {
+    config: { compaction: { mode: 'invalid' } },
+  });
+  const policyDirective = await policyFallback.execute(input);
+  assert.equal(policyDirective, manualSliceDirective());
+  assert.ok(
+    policyFallback.warnings.some((line) => /falling back to manual/i.test(line)),
+  );
+  policyFallback.emit(
+    makeEvent('session.execution.succeeded', 'session-1', policyFallback.repo),
+  );
+  await flush();
+  assert.equal(policyFallback.compactCalls.length, 0);
+  assert.equal(policyFallback.promptCalls.length, 0);
+});
+
+test('sowa_compact slice_pass manual and off modes return transition directives without pending', async (t) => {
+  const input = {
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  };
+
+  const manual = await createHarness(t, { stageFraming: true });
+  const manualDirective = await manual.execute(input);
+  assert.equal(manualDirective, manualSliceDirective());
+  manual.emit(makeEvent('session.execution.succeeded', 'session-1', manual.repo));
+  await flush();
+  assert.equal(manual.compactCalls.length, 0);
+  assert.equal(manual.promptCalls.length, 0);
+
+  const off = await createHarness(t, {
+    config: { compaction: { mode: 'off' } },
+    stageFraming: true,
+  });
+  const offDirective = await off.execute(input);
+  assert.equal(offDirective, offSliceDirective());
+  off.emit(makeEvent('session.execution.succeeded', 'session-1', off.repo));
+  await flush();
+  assert.equal(off.compactCalls.length, 0);
+  assert.equal(off.promptCalls.length, 0);
+});
+
+test('sowa_compact slice_pass auto ignores execution.auto_start false and records pending', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: false } },
+    stageFraming: true,
+  });
+  const directive = await h.execute({
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  });
+  assert.equal(directive, autoSliceDirective());
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 1);
 });
 
 test('sowa_compact rejects child sessions with directive and no pending state', async (t) => {

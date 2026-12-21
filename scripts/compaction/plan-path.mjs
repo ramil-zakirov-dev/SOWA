@@ -29,24 +29,24 @@ const resolveRepositoryRootPath = (root) => {
   return resolved;
 };
 
-const normalizeRelativePlanPath = (planPath) => {
-  if (!isNonEmptyString(planPath)) {
-    throw new Error('Plan path must be a non-empty repository-relative path');
+const normalizeRelativeFilePath = (filePath, label) => {
+  if (!isNonEmptyString(filePath)) {
+    throw new Error(`${label} must be a non-empty repository-relative path`);
   }
-  if (planPath.includes('\0')) {
-    throw new Error('Plan path must not contain NUL bytes');
+  if (filePath.includes('\0')) {
+    throw new Error(`${label} must not contain NUL bytes`);
   }
   if (
-    planPath.startsWith('/') ||
-    planPath.startsWith('\\') ||
-    /^[A-Za-z]:/.test(planPath)
+    filePath.startsWith('/') ||
+    filePath.startsWith('\\') ||
+    /^[A-Za-z]:/.test(filePath)
   ) {
-    throw new Error(`Plan path must be repository-relative, not absolute: "${planPath}"`);
+    throw new Error(`${label} must be repository-relative, not absolute: "${filePath}"`);
   }
 
-  const withPosixSeparators = planPath.replace(/\\/g, '/');
+  const withPosixSeparators = filePath.replace(/\\/g, '/');
   if (withPosixSeparators.startsWith('/') || /^[A-Za-z]:/.test(withPosixSeparators)) {
-    throw new Error(`Plan path must be repository-relative, not absolute: "${planPath}"`);
+    throw new Error(`${label} must be repository-relative, not absolute: "${filePath}"`);
   }
 
   let stripped = withPosixSeparators;
@@ -58,13 +58,13 @@ const normalizeRelativePlanPath = (planPath) => {
   for (const segment of stripped.split('/')) {
     if (segment === '' || segment === '.') continue;
     if (segment === '..') {
-      throw new Error(`Plan path must not contain ".." segments: "${planPath}"`);
+      throw new Error(`${label} must not contain ".." segments: "${filePath}"`);
     }
     segments.push(segment);
   }
 
   if (segments.length === 0) {
-    throw new Error(`Plan path must identify a file: "${planPath}"`);
+    throw new Error(`${label} must identify a file: "${filePath}"`);
   }
 
   return segments.join('/');
@@ -80,23 +80,23 @@ const isContained = (root, candidate) => {
   );
 };
 
-export function normalizePlanPath(root, planPath) {
+export function normalizeRepositoryFilePath(root, filePath, label = 'File path') {
   const resolvedRoot = resolveRepositoryRootPath(root);
-  const normalized = normalizeRelativePlanPath(planPath);
+  const normalized = normalizeRelativeFilePath(filePath, label);
   const candidate = path.resolve(resolvedRoot, ...normalized.split('/'));
 
   if (!isContained(resolvedRoot, candidate)) {
-    throw new Error(`Plan path resolves outside the repository root: "${planPath}"`);
+    throw new Error(`${label} resolves outside the repository root: "${filePath}"`);
   }
 
   let stats;
   try {
     stats = fs.statSync(candidate);
   } catch (err) {
-    throw new Error(`Plan path does not exist: "${normalized}" (${err.message})`);
+    throw new Error(`${label} does not exist: "${normalized}" (${err.message})`);
   }
   if (!stats.isFile()) {
-    throw new Error(`Plan path must resolve to a regular file: "${normalized}"`);
+    throw new Error(`${label} must resolve to a regular file: "${normalized}"`);
   }
 
   let realRoot;
@@ -105,14 +105,18 @@ export function normalizePlanPath(root, planPath) {
     realRoot = fs.realpathSync(resolvedRoot);
     realCandidate = fs.realpathSync(candidate);
   } catch (err) {
-    throw new Error(`Failed to resolve plan path "${normalized}": ${err.message}`);
+    throw new Error(`Failed to resolve ${label.toLowerCase()} "${normalized}": ${err.message}`);
   }
 
   if (!isContained(realRoot, realCandidate)) {
     throw new Error(
-      `Plan path resolves outside the repository root through a symlink: "${normalized}"`,
+      `${label} resolves outside the repository root through a symlink: "${normalized}"`,
     );
   }
 
   return normalized;
+}
+
+export function normalizePlanPath(root, planPath) {
+  return normalizeRepositoryFilePath(root, planPath, 'Plan path');
 }

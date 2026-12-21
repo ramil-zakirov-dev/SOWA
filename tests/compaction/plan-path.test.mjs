@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizePlanPath } from '../../scripts/compaction/plan-path.mjs';
+import {
+  normalizePlanPath,
+  normalizeRepositoryFilePath,
+} from '../../scripts/compaction/plan-path.mjs';
 
 const makeTempRoot = (t, prefix = 'sowa-plan-path-') => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -139,5 +142,54 @@ test('normalizePlanPath rejects invalid repository roots', (t) => {
   assert.throws(
     () => normalizePlanPath(path.join(root, 'missing'), 'docs/superpowers/plans/foo.md'),
     /exist|director/i,
+  );
+});
+
+test('normalizeRepositoryFilePath applies repository-relative rules with a custom label', (t) => {
+  const root = createRepo(t);
+  writeFile(
+    path.join(root, 'docs', 'superpowers', 'stages', 'demo-framing.md'),
+    '# Stage Framing: demo\n',
+  );
+  const label = 'Stage framing path';
+  const framingPath = 'docs/superpowers/stages/demo-framing.md';
+
+  assert.equal(normalizeRepositoryFilePath(root, framingPath, label), framingPath);
+
+  assert.throws(
+    () => normalizeRepositoryFilePath(root, 'docs/superpowers/stages/missing.md', label),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /Stage framing path/);
+      assert.match(err.message, /exist|not found/i);
+      return true;
+    },
+  );
+  assert.throws(
+    () => normalizeRepositoryFilePath(root, 'docs/superpowers/stages', label),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /Stage framing path/);
+      assert.match(err.message, /regular file|directory/i);
+      return true;
+    },
+  );
+  assert.throws(
+    () => normalizeRepositoryFilePath(root, '../outside.md', label),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /Stage framing path/);
+      assert.match(err.message, /\.\./);
+      return true;
+    },
+  );
+  assert.throws(
+    () => normalizeRepositoryFilePath(root, path.join(root, framingPath), label),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /Stage framing path/);
+      assert.match(err.message, /absolute|relative/i);
+      return true;
+    },
   );
 });
