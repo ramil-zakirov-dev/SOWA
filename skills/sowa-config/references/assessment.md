@@ -101,9 +101,10 @@ Recommend deviations only with observed evidence and explain why:
 - **Subagent shell timeout rules:** Recommend ordered regex rules under
   `subagents.shell_timeout.rules` only for known command families that need a
   different timeout from the default. Patterns match the full shell command
-  string, the first matching rule wins, `flags` is limited to `i`, `m`, and `s`,
-  and every rule's `timeout_ms` must be an integer between `1` and
-  `max_timeout_ms`. Keep patterns single-line and free of control characters.
+  string, the first matching rule wins, `flags` is limited to unique characters
+  from `i`, `m`, and `s`, and every rule's `timeout_ms` must be an integer
+  between `1` and `max_timeout_ms`. Keep patterns single-line and free of
+  control characters.
 - **Temporary background services:** The injected rule allows `background: true`
   only for long-running service or server commands with an explicit timeout
   selected by the same rule logic. Recommend explicit rules for known service

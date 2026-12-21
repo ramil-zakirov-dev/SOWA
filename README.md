@@ -127,8 +127,9 @@ Defaults: `max_timeout_ms: 3600000`, `default_timeout_ms: 3600000`,
 `rules: []`. The ceiling is fixed at `3600000` ms (one hour) and a project may
 only lower `max_timeout_ms`; `default_timeout_ms` defaults to `max_timeout_ms`
 and must be between `1` and `max_timeout_ms`. Rules are evaluated in order;
-each rule uses `pattern`, optional `flags` limited to `i`, `m`, and `s`, and
-`timeout_ms` between `1` and `max_timeout_ms`. Patterns must be non-empty
+each rule uses `pattern`, optional `flags` containing only unique characters
+from `i`, `m`, and `s`, and `timeout_ms` between `1` and `max_timeout_ms`.
+Patterns must be non-empty
 single-line strings with no control characters or Unicode line separators and
 must compile as regular expressions.
 
