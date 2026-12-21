@@ -4319,6 +4319,17 @@ const teardownStackLocked = async (
   if (mode === 'volumes') {
     if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
       await update({ mode, step: 'stop_sandbox', stopMode: 'volumes' });
+      const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+        mainRoot,
+        paths,
+        sliceId,
+        record: current,
+        sandboxRecord,
+        worktreePath,
+        operation: 'teardown',
+      });
+      current = ensured.record;
+      sandboxRecord = ensured.sandboxRecord;
       let stopped;
       try {
         stopped = await Promise.resolve(
@@ -4390,6 +4401,17 @@ const teardownStackLocked = async (
   }
   if (sandboxRecord.stackStatus !== 'stopped') {
     await update({ mode: 'containers', step: 'stop_sandbox' });
+    const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+      mainRoot,
+      paths,
+      sliceId,
+      record: current,
+      sandboxRecord,
+      worktreePath,
+      operation: 'teardown',
+    });
+    current = ensured.record;
+    sandboxRecord = ensured.sandboxRecord;
     let stopped;
     try {
       stopped = await Promise.resolve(
@@ -4756,6 +4778,17 @@ const runAbortFlow = async (ctx, { mainRoot, paths, sliceId }) => {
       if (mode === 'volumes') {
         if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
           await update({ mode, step: 'stop_sandbox', stopMode: 'volumes' });
+          const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+            mainRoot,
+            paths,
+            sliceId,
+            record: current,
+            sandboxRecord,
+            worktreePath,
+            operation: 'abort',
+          });
+          current = ensured.record;
+          sandboxRecord = ensured.sandboxRecord;
           let stopped;
           try {
             stopped = await Promise.resolve(
@@ -4821,6 +4854,17 @@ const runAbortFlow = async (ctx, { mainRoot, paths, sliceId }) => {
       } else if (mode === 'containers') {
         if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'stopped') {
           await update({ mode, step: 'stop_sandbox', stopMode: 'containers' });
+          const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+            mainRoot,
+            paths,
+            sliceId,
+            record: current,
+            sandboxRecord,
+            worktreePath,
+            operation: 'abort',
+          });
+          current = ensured.record;
+          sandboxRecord = ensured.sandboxRecord;
           let stopped;
           try {
             stopped = await Promise.resolve(

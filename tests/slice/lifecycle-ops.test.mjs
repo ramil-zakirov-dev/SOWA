@@ -632,6 +632,300 @@ test('abortSlice blocks before destructive cleanup when the bound session cannot
   assert.equal(branchExists(repo, `feat/${SLICE_ID}`), true);
 });
 
+test('abortSlice volumes and containers regenerate missing/stale derived before stop and preserve worktree/derived/exclude', async (t) => {
+  for (const mode of ['volumes', 'containers']) {
+    for (const derivedState of ['missing', 'stale']) {
+      const fixture = await setupDerivedSliceFixture(t, { onFailed: mode });
+      const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+      if (derivedState === 'missing') {
+        fs.rmSync(fixture.derivedPath, { force: true });
+      } else {
+        fixture.writeWorktreeFile(fixture.derivedRel, '# stale generated compose\n');
+      }
+      let stopObservation = null;
+      const deps = {
+        ...fixture.deps,
+        sandbox: {
+          ...fixture.deps.sandbox,
+          stopSandbox: (args) => {
+            stopObservation = {
+              mode: args.mode,
+              derivedComposeFile: args.sandboxRecord.derivedComposeFile,
+              derivedContent: fs.existsSync(fixture.derivedPath)
+                ? fs.readFileSync(fixture.derivedPath, 'utf8')
+                : null,
+            };
+            return fixture.deps.sandbox.stopSandbox(args);
+          },
+        },
+      };
+
+      const result = await abortSlice({
+        mainRoot: fixture.repo,
+        sliceId: fixture.sliceId,
+        deps,
+      });
+
+      const label = `${mode}/${derivedState}`;
+      assert.equal(result.phase, 'aborted', label);
+      assert.equal(result.cleanup?.abort?.cleanupComplete, true, label);
+      assert.ok(stopObservation, `${label}: stopSandbox was not called`);
+      assert.equal(stopObservation.mode, mode, label);
+      assert.equal(stopObservation.derivedComposeFile, fixture.derivedRel, label);
+      assert.equal(stopObservation.derivedContent, expectedContent, label);
+      assert.equal(fs.existsSync(fixture.worktreePath), true, label);
+      assert.equal(fs.existsSync(fixture.derivedPath), true, label);
+      assert.equal(fs.readFileSync(fixture.derivedPath, 'utf8'), expectedContent, label);
+      const excludeText = fixture.readExcludeText();
+      assert.match(excludeText, /# >>> sowa derived compose >>>/, label);
+      assert.ok(excludeText.includes(`/${fixture.derivedRel}`), label);
+      assert.deepEqual(getDirty(fixture.worktreePath), [], label);
+      assert.equal(
+        readSlice(fixture.statePaths, fixture.sliceId)?.derivedComposeFile,
+        fixture.derivedRel,
+        label,
+      );
+      if (mode === 'volumes') {
+        assert.equal(fixture.readSandboxRecord(), null, label);
+        assert.deepEqual(fixture.readAllocations().allocations, {}, label);
+      } else {
+        const sandboxAfter = fixture.readSandboxRecord();
+        assert.ok(sandboxAfter, label);
+        assert.equal(sandboxAfter.stackStatus, 'stopped', label);
+        assert.equal(sandboxAfter.derivedComposeFile, fixture.derivedRel, label);
+        assert.ok(
+          fixture.readAllocations().allocations[`${repoHash(fixture.repo)}:${fixture.sliceId}`],
+          label,
+        );
+      }
+    }
+  }
+
+  const noneFixture = await setupDerivedSliceFixture(t, { onFailed: 'none' });
+  const noneExpected = fs.readFileSync(noneFixture.derivedPath, 'utf8');
+  const noneSandboxBefore = noneFixture.readSandboxRecord();
+  const noneCallsBefore = noneFixture.sandboxCalls.length;
+  const noneResult = await abortSlice({
+    mainRoot: noneFixture.repo,
+    sliceId: noneFixture.sliceId,
+    deps: noneFixture.deps,
+  });
+  assert.equal(noneResult.phase, 'aborted');
+  assert.equal(noneResult.cleanup?.abort?.cleanupComplete, true);
+  assert.equal(noneFixture.sandboxCalls.length, noneCallsBefore);
+  assert.deepEqual(noneFixture.readSandboxRecord(), noneSandboxBefore);
+  assert.ok(
+    noneFixture.readAllocations().allocations[
+      `${repoHash(noneFixture.repo)}:${noneFixture.sliceId}`
+    ],
+  );
+  assert.equal(fs.existsSync(noneFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(noneFixture.derivedPath, 'utf8'), noneExpected);
+  assert.match(noneFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.deepEqual(getDirty(noneFixture.worktreePath), []);
+});
+
+test('abortSlice ensure/stop failure leaves aborted checkpoint and retries idempotently', async (t) => {
+  const invalidFixture = await setupDerivedSliceFixture(t, { onFailed: 'volumes' });
+  const invalidDerivedBefore = fs.readFileSync(invalidFixture.derivedPath, 'utf8');
+  const invalidSandboxBefore = invalidFixture.readSandboxRecord();
+  invalidFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    'services:\n  postgres:\n    image: postgres:16\n    extends: base.yml\n',
+    'invalid original compose',
+  );
+  const invalidCallsBefore = invalidFixture.sandboxCalls.length;
+
+  await assertSliceError(
+    abortSlice({
+      mainRoot: invalidFixture.repo,
+      sliceId: invalidFixture.sliceId,
+      deps: invalidFixture.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /abort/i);
+      assert.equal(err.details?.operation, 'abort');
+      assert.equal(err.details?.path, DERIVED_BASENAME);
+      return true;
+    },
+    'COMPOSE_DERIVED_REGENERATION_FAILED',
+  );
+
+  const invalidFailed = invalidFixture.readSliceRecord();
+  assert.ok(invalidFailed);
+  assert.equal(invalidFailed.phase, 'aborted');
+  assert.equal(invalidFailed.cleanup?.abort?.step, 'stop_sandbox');
+  assert.notEqual(invalidFailed.cleanup?.abort?.cleanupComplete, true);
+  assert.equal(fs.readFileSync(invalidFixture.derivedPath, 'utf8'), invalidDerivedBefore);
+  assert.deepEqual(invalidFixture.readSandboxRecord(), invalidSandboxBefore);
+  assert.match(invalidFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.equal(
+    invalidFixture.sandboxCalls
+      .slice(invalidCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+
+  invalidFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE,
+    'restore original compose',
+  );
+  const invalidRetried = await abortSlice({
+    mainRoot: invalidFixture.repo,
+    sliceId: invalidFixture.sliceId,
+    deps: invalidFixture.deps,
+  });
+  assert.equal(invalidRetried.phase, 'aborted');
+  assert.equal(invalidRetried.cleanup?.abort?.cleanupComplete, true);
+  assert.equal(invalidFixture.readSandboxRecord(), null);
+  assert.deepEqual(invalidFixture.readAllocations().allocations, {});
+  assert.equal(
+    invalidFixture.sandboxCalls
+      .slice(invalidCallsBefore)
+      .filter((call) => call.name === 'stopSandbox').length,
+    1,
+  );
+  assert.equal(fs.existsSync(invalidFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(invalidFixture.derivedPath, 'utf8'), invalidDerivedBefore);
+  assert.match(invalidFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.deepEqual(getDirty(invalidFixture.worktreePath), []);
+
+  const stopFixture = await setupDerivedSliceFixture(t, { onFailed: 'containers' });
+  const stopExpected = fs.readFileSync(stopFixture.derivedPath, 'utf8');
+  fs.rmSync(stopFixture.derivedPath, { force: true });
+  const stopCallsBefore = stopFixture.sandboxCalls.length;
+  let stopAttempts = 0;
+  const stopDeps = {
+    ...stopFixture.deps,
+    sandbox: {
+      ...stopFixture.deps.sandbox,
+      stopSandbox: (args) => {
+        stopAttempts += 1;
+        if (stopAttempts === 1) throw new Error('stop failed once');
+        return stopFixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  await assertSliceError(
+    abortSlice({
+      mainRoot: stopFixture.repo,
+      sliceId: stopFixture.sliceId,
+      deps: stopDeps,
+    }),
+    /stop failed once|stop sandbox/i,
+    'SANDBOX_STOP_FAILED',
+  );
+  const stopFailed = stopFixture.readSliceRecord();
+  assert.ok(stopFailed);
+  assert.equal(stopFailed.phase, 'aborted');
+  assert.equal(stopFailed.cleanup?.abort?.step, 'stop_sandbox');
+  assert.equal(stopFailed.cleanup?.abort?.stopMode, 'containers');
+  assert.notEqual(stopFailed.cleanup?.abort?.cleanupComplete, true);
+  assert.notEqual(stopFailed.cleanup?.abort?.sandboxStopped, true);
+  assert.equal(stopAttempts, 1);
+  assert.equal(fs.readFileSync(stopFixture.derivedPath, 'utf8'), stopExpected);
+  const stopExclude = stopFixture.readExcludeText();
+  assert.match(stopExclude, /# >>> sowa derived compose >>>/);
+  assert.ok(stopExclude.includes(`/${stopFixture.derivedRel}`));
+  assert.equal(stopFixture.readSandboxRecord().stackStatus, 'running');
+  assert.equal(
+    stopFixture.sandboxCalls
+      .slice(stopCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+  assert.deepEqual(getDirty(stopFixture.worktreePath), []);
+
+  const stopRetried = await abortSlice({
+    mainRoot: stopFixture.repo,
+    sliceId: stopFixture.sliceId,
+    deps: stopDeps,
+  });
+  assert.equal(stopRetried.phase, 'aborted');
+  assert.equal(stopRetried.cleanup?.abort?.cleanupComplete, true);
+  assert.equal(stopAttempts, 2);
+  const stoppedSandbox = stopFixture.readSandboxRecord();
+  assert.ok(stoppedSandbox);
+  assert.equal(stoppedSandbox.stackStatus, 'stopped');
+  assert.equal(stoppedSandbox.derivedComposeFile, stopFixture.derivedRel);
+  assert.ok(
+    stopFixture.readAllocations().allocations[
+      `${repoHash(stopFixture.repo)}:${stopFixture.sliceId}`
+    ],
+  );
+  assert.equal(fs.existsSync(stopFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(stopFixture.derivedPath, 'utf8'), stopExpected);
+  assert.match(stopFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.deepEqual(getDirty(stopFixture.worktreePath), []);
+
+  const driftFixture = await setupDerivedSliceFixture(t, { onFailed: 'volumes' });
+  const driftDerivedBefore = fs.readFileSync(driftFixture.derivedPath, 'utf8');
+  const driftSandboxBefore = driftFixture.readSandboxRecord();
+  driftFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE.replace('8234:5432', '8235:5432'),
+    'drift logical port',
+  );
+  const driftCallsBefore = driftFixture.sandboxCalls.length;
+
+  await assertSliceError(
+    abortSlice({
+      mainRoot: driftFixture.repo,
+      sliceId: driftFixture.sliceId,
+      deps: driftFixture.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /logical|port|mismatch/i);
+      assert.deepEqual(err.details?.recordedPorts, [8234]);
+      assert.deepEqual(err.details?.composePorts, [8235]);
+      return true;
+    },
+    'COMPOSE_PORTS_MISMATCH',
+  );
+
+  const driftFailed = driftFixture.readSliceRecord();
+  assert.ok(driftFailed);
+  assert.equal(driftFailed.phase, 'aborted');
+  assert.equal(driftFailed.cleanup?.abort?.step, 'stop_sandbox');
+  assert.notEqual(driftFailed.cleanup?.abort?.cleanupComplete, true);
+  assert.equal(fs.readFileSync(driftFixture.derivedPath, 'utf8'), driftDerivedBefore);
+  assert.deepEqual(driftFixture.readSandboxRecord(), driftSandboxBefore);
+  assert.match(driftFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.equal(
+    driftFixture.sandboxCalls
+      .slice(driftCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+
+  driftFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE,
+    'restore original compose ports',
+  );
+  const driftRetried = await abortSlice({
+    mainRoot: driftFixture.repo,
+    sliceId: driftFixture.sliceId,
+    deps: driftFixture.deps,
+  });
+  assert.equal(driftRetried.phase, 'aborted');
+  assert.equal(driftRetried.cleanup?.abort?.cleanupComplete, true);
+  assert.equal(driftFixture.readSandboxRecord(), null);
+  assert.deepEqual(driftFixture.readAllocations().allocations, {});
+  assert.equal(
+    driftFixture.sandboxCalls
+      .slice(driftCallsBefore)
+      .filter((call) => call.name === 'stopSandbox').length,
+    1,
+  );
+  assert.equal(fs.existsSync(driftFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(driftFixture.derivedPath, 'utf8'), driftDerivedBefore);
+  assert.match(driftFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.deepEqual(getDirty(driftFixture.worktreePath), []);
+});
+
 test('resumeSlice after volumes abort allocates a fresh sandbox allocation, starts the stack, confirms the session move, and transitions to active', async (t) => {
   const fixture = await setupActiveSlice(t, {
     sandbox: true,

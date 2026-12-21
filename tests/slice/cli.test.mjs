@@ -18,6 +18,7 @@ import {
   discardSlice,
   recoverSlice,
   resumeSlice,
+  teardownSlice,
 } from '../../scripts/slice/lifecycle.mjs';
 import { main, runCli } from '../../scripts/slice.mjs';
 import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
@@ -1126,6 +1127,110 @@ test('CLI slice discard and recover run real lifecycle and clean derived/exclude
   assert.equal(recoverExcludeText.includes(recoverFixture.derivedRel), false);
   assert.equal(recoverExcludeText.includes('# >>> sowa derived compose >>>'), false);
   assert.deepEqual(getDirty(recoverFixture.repo), []);
+});
+
+test('CLI slice abort preserves derived state and CLI slice teardown --volumes cleans derived/exclude through real lifecycle', async (t) => {
+  const abortFixture = await setupDerivedSliceFixture(t, { onFailed: 'volumes' });
+  const abortExpected = fs.readFileSync(abortFixture.derivedPath, 'utf8');
+  fs.rmSync(abortFixture.derivedPath, { force: true });
+  removeLocalExclude(abortFixture.repo, abortFixture.derivedRel);
+  let abortStopSawContent = null;
+  const abortDeps = {
+    ...abortFixture.deps,
+    sandbox: {
+      ...abortFixture.deps.sandbox,
+      stopSandbox: (args) => {
+        abortStopSawContent = fs.existsSync(abortFixture.derivedPath)
+          ? fs.readFileSync(abortFixture.derivedPath, 'utf8')
+          : null;
+        return abortFixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  const abortResult = await captureCli(['slice', 'abort', '--slice', abortFixture.sliceId], {
+    cwd: abortFixture.repo,
+    env: abortFixture.env,
+    stateHome: abortFixture.stateHome,
+    abortSlice: (request) =>
+      abortSlice({
+        ...request,
+        deps: abortDeps,
+      }),
+  });
+
+  assert.equal(abortResult.code, 0, abortResult.stderr);
+  assert.equal(abortResult.stderr, '');
+  assert.match(abortResult.stdout, /phase aborted/);
+  assert.equal(abortStopSawContent, abortExpected);
+  const abortedRecord = abortFixture.readSliceRecord();
+  assert.ok(abortedRecord);
+  assert.equal(abortedRecord.phase, 'aborted');
+  assert.equal(fs.existsSync(abortFixture.derivedPath), true);
+  assert.equal(fs.readFileSync(abortFixture.derivedPath, 'utf8'), abortExpected);
+  const abortExclude = abortFixture.readExcludeText();
+  assert.match(abortExclude, /# >>> sowa derived compose >>>/);
+  assert.ok(abortExclude.includes(`/${abortFixture.derivedRel}`));
+  assert.deepEqual(getDirty(abortFixture.worktreePath), []);
+  assert.equal(abortFixture.readSandboxRecord(), null);
+  assert.deepEqual(abortFixture.readAllocations().allocations, {});
+  assert.equal(fs.existsSync(abortFixture.statePaths.docsBackupDir(abortFixture.sliceId)), true);
+
+  const teardownFixture = await setupDerivedSliceFixture(t, { onVerifiedClosed: 'containers' });
+  const teardownExpected = fs.readFileSync(teardownFixture.derivedPath, 'utf8');
+  const closed = await closeSlice({
+    mainRoot: teardownFixture.repo,
+    sliceId: teardownFixture.sliceId,
+    deps: teardownFixture.deps,
+  });
+  assert.equal(closed.phase, 'closed_pending_teardown');
+  fs.rmSync(teardownFixture.derivedPath, { force: true });
+  let teardownStopSawContent = null;
+  const teardownDeps = {
+    ...teardownFixture.deps,
+    sandbox: {
+      ...teardownFixture.deps.sandbox,
+      stopSandbox: (args) => {
+        teardownStopSawContent = fs.existsSync(teardownFixture.derivedPath)
+          ? fs.readFileSync(teardownFixture.derivedPath, 'utf8')
+          : null;
+        return teardownFixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  const teardownResult = await captureCli(
+    ['slice', 'teardown', '--slice', teardownFixture.sliceId, '--volumes'],
+    {
+      cwd: teardownFixture.repo,
+      env: teardownFixture.env,
+      stateHome: teardownFixture.stateHome,
+      teardownSlice: (request) =>
+        teardownSlice({
+          ...request,
+          deps: teardownDeps,
+        }),
+    },
+  );
+
+  assert.equal(teardownResult.code, 0, teardownResult.stderr);
+  assert.equal(teardownResult.stderr, '');
+  assert.match(teardownResult.stdout, /torn down|removed/i);
+  assert.equal(teardownStopSawContent, teardownExpected);
+  assert.equal(getHead(teardownFixture.repo), teardownFixture.sliceTip);
+  assert.equal(teardownFixture.exists(teardownFixture.worktreePath), false);
+  assert.equal(teardownFixture.exists(teardownFixture.derivedPath), false);
+  assert.equal(teardownFixture.readSliceRecord(), null);
+  assert.equal(teardownFixture.readSandboxRecord(), null);
+  assert.deepEqual(teardownFixture.readAllocations().allocations, {});
+  assert.equal(
+    fs.existsSync(teardownFixture.statePaths.docsBackupDir(teardownFixture.sliceId)),
+    false,
+  );
+  const teardownExclude = teardownFixture.readExcludeText();
+  assert.equal(teardownExclude.includes(teardownFixture.derivedRel), false);
+  assert.equal(teardownExclude.includes('# >>> sowa derived compose >>>'), false);
+  assert.deepEqual(getDirty(teardownFixture.repo), []);
 });
 
 test('CLI module exports runCli and main', () => {

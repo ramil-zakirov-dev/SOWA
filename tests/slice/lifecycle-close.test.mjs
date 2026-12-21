@@ -35,7 +35,9 @@ import {
   reconcileClosing,
   recoverSlice,
   handleSessionBoundary,
+  abortSlice,
 } from '../../scripts/slice/lifecycle.mjs';
+import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const FIXED_MS = Date.parse('2026-12-20T10:00:00.000Z');
 const DEFAULT_COMPOSE =
@@ -1959,4 +1961,490 @@ test('reconcileClosing finalizes closing_remove_worktree cleanup when worktreeRe
   assert.equal(removeCalls.length, 1);
   assert.equal(path.resolve(removeCalls[0].root), path.resolve(repo));
   assert.equal(removeCalls[0].derivedRel, DERIVED_BASENAME);
+});
+
+test('teardownSlice active/aborted volumes and containers regenerate derived before stop and preserve worktree/derived/exclude', async (t) => {
+  const cases = [
+    { phase: 'active', mode: 'volumes', derivedState: 'missing' },
+    { phase: 'active', mode: 'containers', derivedState: 'stale' },
+    { phase: 'aborted', mode: 'volumes', derivedState: 'stale' },
+    { phase: 'aborted', mode: 'containers', derivedState: 'missing' },
+  ];
+  for (const { phase, mode, derivedState } of cases) {
+    const fixture = await setupDerivedSliceFixture(t, { onFailed: 'none' });
+    const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+    if (phase === 'aborted') {
+      const aborted = await abortSlice({
+        mainRoot: fixture.repo,
+        sliceId: fixture.sliceId,
+        deps: fixture.deps,
+      });
+      assert.equal(aborted.phase, 'aborted');
+    }
+    if (derivedState === 'missing') {
+      fs.rmSync(fixture.derivedPath, { force: true });
+    } else {
+      fixture.writeWorktreeFile(fixture.derivedRel, '# stale generated compose\n');
+    }
+    let stopObservation = null;
+    const deps = {
+      ...fixture.deps,
+      sandbox: {
+        ...fixture.deps.sandbox,
+        stopSandbox: (args) => {
+          stopObservation = {
+            mode: args.mode,
+            derivedComposeFile: args.sandboxRecord.derivedComposeFile,
+            derivedContent: fs.existsSync(fixture.derivedPath)
+              ? fs.readFileSync(fixture.derivedPath, 'utf8')
+              : null,
+          };
+          return fixture.deps.sandbox.stopSandbox(args);
+        },
+      },
+    };
+
+    const result = await teardownSlice({
+      mainRoot: fixture.repo,
+      sliceId: fixture.sliceId,
+      volumes: mode === 'volumes',
+      deps,
+    });
+
+    const label = `${phase}/${mode}/${derivedState}`;
+    assert.equal(result?.phase, phase, label);
+    assert.equal(result?.cleanup?.teardown?.cleanupComplete, true, label);
+    assert.ok(stopObservation, `${label}: stopSandbox was not called`);
+    assert.equal(stopObservation.mode, mode, label);
+    assert.equal(stopObservation.derivedComposeFile, fixture.derivedRel, label);
+    assert.equal(stopObservation.derivedContent, expectedContent, label);
+    assert.equal(fs.existsSync(fixture.worktreePath), true, label);
+    assert.equal(fs.existsSync(fixture.derivedPath), true, label);
+    assert.equal(fs.readFileSync(fixture.derivedPath, 'utf8'), expectedContent, label);
+    const excludeText = fixture.readExcludeText();
+    assert.match(excludeText, /# >>> sowa derived compose >>>/, label);
+    assert.ok(excludeText.includes(`/${fixture.derivedRel}`), label);
+    assert.deepEqual(getDirty(fixture.worktreePath), [], label);
+    assert.equal(branchExists(fixture.repo, `feat/${fixture.sliceId}`), true, label);
+    assert.equal(fixture.readSliceRecord()?.phase, phase, label);
+    assert.equal(fixture.readSliceRecord()?.derivedComposeFile, fixture.derivedRel, label);
+    if (mode === 'volumes') {
+      assert.equal(fixture.readSandboxRecord(), null, label);
+      assert.deepEqual(fixture.readAllocations().allocations, {}, label);
+    } else {
+      const sandboxAfter = fixture.readSandboxRecord();
+      assert.ok(sandboxAfter, label);
+      assert.equal(sandboxAfter.stackStatus, 'stopped', label);
+      assert.equal(sandboxAfter.derivedComposeFile, fixture.derivedRel, label);
+      assert.ok(
+        fixture.readAllocations().allocations[`${repoHash(fixture.repo)}:${fixture.sliceId}`],
+        label,
+      );
+    }
+  }
+});
+
+test('teardownSlice closed_pending_teardown containers preserves derived/exclude and volumes removes worktree/derived/unshared exclude idempotently', async (t) => {
+  const containerFixture = await setupDerivedSliceFixture(t, { onVerifiedClosed: 'none' });
+  const containerExpected = fs.readFileSync(containerFixture.derivedPath, 'utf8');
+  const containerClosed = await closeSlice({
+    mainRoot: containerFixture.repo,
+    sliceId: containerFixture.sliceId,
+    deps: containerFixture.deps,
+  });
+  assert.equal(containerClosed.phase, 'closed_pending_teardown');
+  fs.rmSync(containerFixture.derivedPath, { force: true });
+  realRemoveLocalExclude(containerFixture.repo, containerFixture.derivedRel);
+  let containerStopObservation = null;
+  const containerDeps = {
+    ...containerFixture.deps,
+    sandbox: {
+      ...containerFixture.deps.sandbox,
+      stopSandbox: (args) => {
+        containerStopObservation = {
+          mode: args.mode,
+          derivedComposeFile: args.sandboxRecord.derivedComposeFile,
+          derivedContent: fs.existsSync(containerFixture.derivedPath)
+            ? fs.readFileSync(containerFixture.derivedPath, 'utf8')
+            : null,
+        };
+        return containerFixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  const containerResult = await teardownSlice({
+    mainRoot: containerFixture.repo,
+    sliceId: containerFixture.sliceId,
+    volumes: false,
+    deps: containerDeps,
+  });
+
+  assert.equal(containerResult?.phase, 'closed_pending_teardown');
+  assert.equal(containerResult?.cleanup?.teardown?.cleanupComplete, true);
+  assert.ok(containerStopObservation, 'stopSandbox was not called');
+  assert.equal(containerStopObservation.mode, 'containers');
+  assert.equal(containerStopObservation.derivedComposeFile, containerFixture.derivedRel);
+  assert.equal(containerStopObservation.derivedContent, containerExpected);
+  assert.equal(fs.existsSync(containerFixture.worktreePath), true);
+  assert.equal(fs.existsSync(containerFixture.derivedPath), true);
+  assert.equal(fs.readFileSync(containerFixture.derivedPath, 'utf8'), containerExpected);
+  const containerExclude = containerFixture.readExcludeText();
+  assert.match(containerExclude, /# >>> sowa derived compose >>>/);
+  assert.ok(containerExclude.includes(`/${containerFixture.derivedRel}`));
+  assert.deepEqual(getDirty(containerFixture.worktreePath), []);
+  assert.equal(branchExists(containerFixture.repo, `feat/${containerFixture.sliceId}`), true);
+  const containerSandbox = containerFixture.readSandboxRecord();
+  assert.ok(containerSandbox);
+  assert.equal(containerSandbox.stackStatus, 'stopped');
+  assert.equal(containerSandbox.derivedComposeFile, containerFixture.derivedRel);
+  assert.ok(
+    containerFixture.readAllocations().allocations[
+      `${repoHash(containerFixture.repo)}:${containerFixture.sliceId}`
+    ],
+  );
+  assert.equal(
+    fs.existsSync(containerFixture.statePaths.docsBackupDir(containerFixture.sliceId)),
+    true,
+  );
+  assert.ok(containerFixture.readSliceRecord());
+
+  const volumeFixture = await setupDerivedSliceFixture(t, { onVerifiedClosed: 'containers' });
+  const volumeClosed = await closeSlice({
+    mainRoot: volumeFixture.repo,
+    sliceId: volumeFixture.sliceId,
+    deps: volumeFixture.deps,
+  });
+  assert.equal(volumeClosed.phase, 'closed_pending_teardown');
+  const volumeRemoveCalls = [];
+  const volumeDeps = {
+    ...volumeFixture.deps,
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        volumeRemoveCalls.push({ root, derivedRel });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  const volumeResult = await teardownSlice({
+    mainRoot: volumeFixture.repo,
+    sliceId: volumeFixture.sliceId,
+    volumes: true,
+    deps: volumeDeps,
+  });
+
+  assert.deepEqual(volumeResult, { deleted: true });
+  assert.equal(volumeFixture.readSliceRecord(), null);
+  assert.equal(volumeFixture.readSandboxRecord(), null);
+  assert.deepEqual(volumeFixture.readAllocations().allocations, {});
+  assert.equal(volumeFixture.exists(volumeFixture.worktreePath), false);
+  assert.equal(volumeFixture.exists(volumeFixture.derivedPath), false);
+  assert.equal(branchExists(volumeFixture.repo, `feat/${volumeFixture.sliceId}`), false);
+  assert.equal(
+    fs.existsSync(volumeFixture.statePaths.docsBackupDir(volumeFixture.sliceId)),
+    false,
+  );
+  assert.equal(getHead(volumeFixture.repo), volumeFixture.sliceTip);
+  assert.equal(volumeRemoveCalls.length, 1);
+  assert.equal(path.resolve(volumeRemoveCalls[0].root), path.resolve(volumeFixture.repo));
+  assert.equal(volumeRemoveCalls[0].derivedRel, volumeFixture.derivedRel);
+  const volumeExclude = volumeFixture.readExcludeText();
+  assert.equal(volumeExclude.includes(volumeFixture.derivedRel), false);
+  assert.equal(volumeExclude.includes('# >>> sowa derived compose >>>'), false);
+  assert.deepEqual(getDirty(volumeFixture.repo), []);
+  assert.ok(
+    volumeFixture.writeSnapshots.some(
+      (record) =>
+        record.phase === 'closing_remove_worktree' &&
+        record.cleanup?.close?.derivedComposeCleaned === true,
+    ),
+  );
+
+  for (const retryKind of ['teardownSlice', 'recoverSlice']) {
+    const fixture = await setupDerivedSliceFixture(t, { onVerifiedClosed: 'containers' });
+    const closed = await closeSlice({
+      mainRoot: fixture.repo,
+      sliceId: fixture.sliceId,
+      deps: fixture.deps,
+    });
+    assert.equal(closed.phase, 'closed_pending_teardown');
+    let attempts = 0;
+    const failingDeps = {
+      ...fixture.deps,
+      git: {
+        removeLocalExclude: (root, derivedRel) => {
+          attempts += 1;
+          if (attempts === 1) throw new Error('exclude removal failed');
+          return realRemoveLocalExclude(root, derivedRel);
+        },
+      },
+    };
+
+    await assertSliceError(
+      teardownSlice({
+        mainRoot: fixture.repo,
+        sliceId: fixture.sliceId,
+        volumes: true,
+        deps: failingDeps,
+      }),
+      /exclude removal failed|teardown/i,
+    );
+    const failed = fixture.readSliceRecord();
+    assert.ok(failed, retryKind);
+    assert.equal(failed.phase, 'closing_remove_worktree', retryKind);
+    assert.equal(failed.cleanup?.close?.worktreeRemoved, true, retryKind);
+    assert.notEqual(failed.cleanup?.close?.derivedComposeCleaned, true, retryKind);
+    assert.equal(fs.existsSync(fixture.worktreePath), false, retryKind);
+    assert.equal(
+      fs.existsSync(fixture.statePaths.docsBackupDir(fixture.sliceId)),
+      true,
+      retryKind,
+    );
+    assert.equal(
+      fixture.readExcludeText().includes(fixture.derivedRel),
+      true,
+      retryKind,
+    );
+    assert.equal(
+      fixture.writeSnapshots.some(
+        (record) => record.cleanup?.close?.derivedComposeCleaned === true,
+      ),
+      false,
+      retryKind,
+    );
+
+    const retryRemoveCalls = [];
+    const retryDeps = {
+      ...fixture.deps,
+      git: {
+        removeWorktree: () => {
+          throw new Error('removeWorktree must not be called after worktreeRemoved checkpoint');
+        },
+        removeLocalExclude: (root, derivedRel) => {
+          retryRemoveCalls.push({ root, derivedRel });
+          return realRemoveLocalExclude(root, derivedRel);
+        },
+      },
+    };
+    const retried =
+      retryKind === 'teardownSlice'
+        ? await teardownSlice({
+            mainRoot: fixture.repo,
+            sliceId: fixture.sliceId,
+            volumes: true,
+            deps: retryDeps,
+          })
+        : await recoverSlice({
+            mainRoot: fixture.repo,
+            sliceId: fixture.sliceId,
+            deps: retryDeps,
+          });
+
+    assert.deepEqual(retried, { deleted: true }, retryKind);
+    assert.equal(fixture.readSliceRecord(), null, retryKind);
+    assert.equal(fixture.readSandboxRecord(), null, retryKind);
+    assert.equal(
+      fs.existsSync(fixture.statePaths.docsBackupDir(fixture.sliceId)),
+      false,
+      retryKind,
+    );
+    const retryExclude = fixture.readExcludeText();
+    assert.equal(retryExclude.includes(fixture.derivedRel), false, retryKind);
+    assert.equal(retryExclude.includes('# >>> sowa derived compose >>>'), false, retryKind);
+    assert.equal(retryRemoveCalls.length, 1, retryKind);
+    assert.equal(retryRemoveCalls[0].derivedRel, fixture.derivedRel, retryKind);
+    assert.equal(path.resolve(retryRemoveCalls[0].root), path.resolve(fixture.repo), retryKind);
+  }
+
+  for (const otherKind of ['slice', 'sandbox']) {
+    const fixture = await setupDerivedSliceFixture(t, { onVerifiedClosed: 'containers' });
+    const closed = await closeSlice({
+      mainRoot: fixture.repo,
+      sliceId: fixture.sliceId,
+      deps: fixture.deps,
+    });
+    assert.equal(closed.phase, 'closed_pending_teardown');
+    const otherRecord = {
+      schemaVersion: 1,
+      sliceId: 'other-slice',
+      derivedComposeFile: `./${fixture.derivedRel}`,
+    };
+    if (otherKind === 'slice') {
+      writeSlice(fixture.statePaths, 'other-slice', otherRecord);
+    } else {
+      writeSandbox(fixture.statePaths, 'other-slice', otherRecord);
+    }
+    const sharedRemoves = [];
+    const sharedDeps = {
+      ...fixture.deps,
+      git: {
+        removeLocalExclude: (root, derivedRel) => {
+          sharedRemoves.push({ root, derivedRel });
+          return realRemoveLocalExclude(root, derivedRel);
+        },
+      },
+    };
+
+    const sharedResult = await teardownSlice({
+      mainRoot: fixture.repo,
+      sliceId: fixture.sliceId,
+      volumes: true,
+      deps: sharedDeps,
+    });
+
+    assert.deepEqual(sharedResult, { deleted: true }, otherKind);
+    assert.equal(sharedRemoves.length, 0, otherKind);
+    const sharedExclude = fixture.readExcludeText();
+    assert.match(sharedExclude, /# >>> sowa derived compose >>>/, otherKind);
+    assert.ok(sharedExclude.includes(`/${fixture.derivedRel}`), otherKind);
+    assert.equal(fixture.readSliceRecord(), null, otherKind);
+    assert.equal(fixture.exists(fixture.worktreePath), false, otherKind);
+    assert.ok(
+      otherKind === 'slice'
+        ? readSlice(fixture.statePaths, 'other-slice')
+        : readSandbox(fixture.statePaths, 'other-slice'),
+      otherKind,
+    );
+  }
+});
+
+test('teardownSlice fails closed on invalid original compose and retries after restore', async (t) => {
+  const invalidFixture = await setupDerivedSliceFixture(t, { onFailed: 'containers' });
+  const invalidDerivedBefore = fs.readFileSync(invalidFixture.derivedPath, 'utf8');
+  const invalidSandboxBefore = invalidFixture.readSandboxRecord();
+  invalidFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    'services:\n  postgres:\n    image: postgres:16\n    extends: base.yml\n',
+    'invalid original compose',
+  );
+  const invalidCallsBefore = invalidFixture.sandboxCalls.length;
+
+  await assertSliceError(
+    teardownSlice({
+      mainRoot: invalidFixture.repo,
+      sliceId: invalidFixture.sliceId,
+      volumes: true,
+      deps: invalidFixture.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /teardown/i);
+      assert.equal(err.details?.operation, 'teardown');
+      assert.equal(err.details?.path, invalidFixture.derivedRel);
+      return true;
+    },
+    'COMPOSE_DERIVED_REGENERATION_FAILED',
+  );
+
+  const invalidFailed = invalidFixture.readSliceRecord();
+  assert.ok(invalidFailed);
+  assert.equal(invalidFailed.phase, 'active');
+  assert.equal(invalidFailed.cleanup?.teardown?.step, 'stop_sandbox');
+  assert.notEqual(invalidFailed.cleanup?.teardown?.cleanupComplete, true);
+  assert.equal(fs.existsSync(invalidFixture.worktreePath), true);
+  assert.equal(fs.existsSync(invalidFixture.derivedPath), true);
+  assert.equal(fs.readFileSync(invalidFixture.derivedPath, 'utf8'), invalidDerivedBefore);
+  assert.deepEqual(invalidFixture.readSandboxRecord(), invalidSandboxBefore);
+  assert.match(invalidFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.equal(
+    invalidFixture.sandboxCalls
+      .slice(invalidCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+
+  invalidFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE,
+    'restore original compose',
+  );
+  const invalidRetried = await teardownSlice({
+    mainRoot: invalidFixture.repo,
+    sliceId: invalidFixture.sliceId,
+    volumes: true,
+    deps: invalidFixture.deps,
+  });
+  assert.equal(invalidRetried.phase, 'active');
+  assert.equal(invalidRetried.cleanup?.teardown?.cleanupComplete, true);
+  assert.equal(invalidFixture.readSandboxRecord(), null);
+  assert.deepEqual(invalidFixture.readAllocations().allocations, {});
+  assert.ok(invalidFixture.readSliceRecord());
+  assert.equal(fs.existsSync(invalidFixture.worktreePath), true);
+  assert.equal(fs.readFileSync(invalidFixture.derivedPath, 'utf8'), invalidDerivedBefore);
+  const restoredExclude = invalidFixture.readExcludeText();
+  assert.match(restoredExclude, /# >>> sowa derived compose >>>/);
+  assert.ok(restoredExclude.includes(`/${invalidFixture.derivedRel}`));
+  assert.deepEqual(getDirty(invalidFixture.worktreePath), []);
+  assert.equal(
+    invalidFixture.sandboxCalls
+      .slice(invalidCallsBefore)
+      .filter((call) => call.name === 'stopSandbox').length,
+    1,
+  );
+
+  const driftFixture = await setupDerivedSliceFixture(t, { onFailed: 'containers' });
+  const driftDerivedBefore = fs.readFileSync(driftFixture.derivedPath, 'utf8');
+  const driftSandboxBefore = driftFixture.readSandboxRecord();
+  driftFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE.replace('8234:5432', '8235:5432'),
+    'drift logical port',
+  );
+  const driftCallsBefore = driftFixture.sandboxCalls.length;
+
+  await assertSliceError(
+    teardownSlice({
+      mainRoot: driftFixture.repo,
+      sliceId: driftFixture.sliceId,
+      volumes: true,
+      deps: driftFixture.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /logical|port|mismatch/i);
+      assert.deepEqual(err.details?.recordedPorts, [8234]);
+      assert.deepEqual(err.details?.composePorts, [8235]);
+      return true;
+    },
+    'COMPOSE_PORTS_MISMATCH',
+  );
+
+  const driftFailed = driftFixture.readSliceRecord();
+  assert.ok(driftFailed);
+  assert.equal(driftFailed.phase, 'active');
+  assert.equal(driftFailed.cleanup?.teardown?.step, 'stop_sandbox');
+  assert.notEqual(driftFailed.cleanup?.teardown?.cleanupComplete, true);
+  assert.equal(fs.readFileSync(driftFixture.derivedPath, 'utf8'), driftDerivedBefore);
+  assert.deepEqual(driftFixture.readSandboxRecord(), driftSandboxBefore);
+  assert.match(driftFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.equal(
+    driftFixture.sandboxCalls
+      .slice(driftCallsBefore)
+      .some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+
+  driftFixture.commitWorktreeFile(
+    'docker-compose.yml',
+    STANDARD_COMPOSE,
+    'restore original compose ports',
+  );
+  const driftRetried = await teardownSlice({
+    mainRoot: driftFixture.repo,
+    sliceId: driftFixture.sliceId,
+    volumes: true,
+    deps: driftFixture.deps,
+  });
+  assert.equal(driftRetried.phase, 'active');
+  assert.equal(driftRetried.cleanup?.teardown?.cleanupComplete, true);
+  assert.equal(driftFixture.readSandboxRecord(), null);
+  assert.deepEqual(driftFixture.readAllocations().allocations, {});
+  assert.equal(fs.readFileSync(driftFixture.derivedPath, 'utf8'), driftDerivedBefore);
+  assert.match(driftFixture.readExcludeText(), /# >>> sowa derived compose >>>/);
+  assert.deepEqual(getDirty(driftFixture.worktreePath), []);
+  assert.equal(
+    driftFixture.sandboxCalls
+      .slice(driftCallsBefore)
+      .filter((call) => call.name === 'stopSandbox').length,
+    1,
+  );
 });
