@@ -19,7 +19,7 @@ import {
 } from './scripts/compaction/controller.mjs';
 import { normalizePlanPath } from './scripts/compaction/plan-path.mjs';
 import { resolvePolicyForDirectory } from './scripts/compaction/policy.mjs';
-import { resolveSessionDirectory } from './scripts/compaction/root.mjs';
+import { resolveSessionDirectory } from './scripts/root.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
 import * as gitModule from './scripts/slice/git.mjs';
 import * as lifecycleModule from './scripts/slice/lifecycle.mjs';
@@ -327,8 +327,6 @@ const wrapSliceToolError = (err, toolName) => {
   return new Error(`${toolName} failed: ${detail}`);
 };
 
-const SESSION_LOOKUP_UNAVAILABLE =
-  'ctx.session.get is unavailable; cannot read the session directory';
 const SESSION_MOVE_UNAVAILABLE =
   'ctx.session.move is unavailable; cannot move the session';
 
@@ -347,42 +345,7 @@ export function createSessionController(ctx) {
       };
     },
     async getDirectory(sessionId) {
-      if (!isNonEmptyString(sessionId)) {
-        throw new Error('Session directory lookup requires a non-empty session id');
-      }
-      const sessionApi = ctx?.session;
-      if (!sessionApi || typeof sessionApi.get !== 'function') {
-        throw new Error(SESSION_LOOKUP_UNAVAILABLE);
-      }
-      const result = await Promise.resolve(sessionApi.get({ sessionID: sessionId }));
-      if (!isPlainObject(result)) {
-        throw new Error('Session lookup returned no usable record');
-      }
-      if (result.error != null) {
-        throw new Error(`Session lookup failed: ${describeErrorValue(result.error)}`);
-      }
-      if (result.response && result.response.ok === false) {
-        throw new Error(
-          `Session lookup failed: ${describeErrorValue(
-            result.response.error ?? result.response,
-          )}`,
-        );
-      }
-      const session = 'data' in result ? result.data : result;
-      if (!isPlainObject(session)) {
-        throw new Error('Session lookup returned no usable session record');
-      }
-      if (session.id !== sessionId) {
-        throw new Error(
-          `Session lookup returned an invalid session identity for "${sessionId}"`,
-        );
-      }
-      if (!isNonEmptyString(session.directory)) {
-        throw new Error(
-          `Session lookup returned an invalid directory for session "${sessionId}"`,
-        );
-      }
-      return session.directory;
+      return resolveSessionDirectory(ctx, sessionId);
     },
     async move(sessionId, directory) {
       if (!isNonEmptyString(sessionId)) {

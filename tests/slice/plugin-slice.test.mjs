@@ -175,12 +175,14 @@ const createPluginSession = ({ initialDirectory }) => {
   const api = {
     async get(request) {
       state.getCalls.push(request);
-      return { data: { id: request.sessionID, directory: state.directory } };
+      return { data: { id: request.sessionID, location: { directory: state.directory } } };
     },
     async move(request) {
       state.moveCalls.push(request);
       state.directory = request.directory;
-      return { data: { id: request.sessionID, directory: request.directory } };
+      return {
+        data: { id: request.sessionID, location: { directory: request.directory } },
+      };
     },
   };
   return { state, api };
@@ -271,7 +273,10 @@ test('loadWorkflowBootstrap replaces {{SOWA_CLI}} and keys cache by resolved CLI
   assert.notEqual(bootstrapA, bootstrapB);
 });
 
-test('createSessionController unwraps wrapped and direct session results and moves sessions', async () => {
+test('createSessionController unwraps wrapped and direct session results and moves sessions', async (t) => {
+  const dirA = makeTempDir(t, 'sowa-plugin-session-a-');
+  const dirB = makeTempDir(t, 'sowa-plugin-session-b-');
+  const missingDir = path.join(dirA, 'missing-directory');
   const calls = [];
   let mode = 'wrapped';
   const ctx = {
@@ -279,13 +284,13 @@ test('createSessionController unwraps wrapped and direct session results and mov
       async get(request) {
         calls.push({ op: 'get', request });
         if (mode === 'wrapped') {
-          return { data: { id: request.sessionID, directory: '/wrapped/dir' } };
+          return { data: { id: request.sessionID, location: { directory: dirA } } };
         }
         if (mode === 'direct') {
-          return { id: request.sessionID, directory: '/direct/dir' };
+          return { id: request.sessionID, location: { directory: dirB } };
         }
         if (mode === 'wrong-id') {
-          return { data: { id: 'other', directory: '/other/dir' } };
+          return { data: { id: 'other', location: { directory: dirA } } };
         }
         if (mode === 'error') {
           return { error: 'lookup exploded' };
@@ -293,8 +298,19 @@ test('createSessionController unwraps wrapped and direct session results and mov
         if (mode === 'response-not-ok') {
           return { response: { ok: false, error: 'not ok' } };
         }
+        if (mode === 'ok-false') {
+          return { ok: false };
+        }
+        if (mode === 'top-level-directory') {
+          return { data: { id: request.sessionID, directory: dirA } };
+        }
+        if (mode === 'missing-directory') {
+          return {
+            data: { id: request.sessionID, location: { directory: missingDir } },
+          };
+        }
         if (mode === 'move-error') {
-          return { id: request.sessionID, directory: '/dir' };
+          return { id: request.sessionID, location: { directory: dirA } };
         }
         return null;
       },
@@ -302,17 +318,17 @@ test('createSessionController unwraps wrapped and direct session results and mov
         calls.push({ op: 'move', request });
         if (mode === 'move-error') return { error: 'move exploded' };
         if (mode === 'move-response-not-ok') return { response: { ok: false } };
-        return { data: { id: request.sessionID, directory: request.directory } };
+        return { data: { id: request.sessionID, location: { directory: request.directory } } };
       },
     },
   };
   const controller = createSessionController(ctx);
 
-  assert.equal(await controller.getDirectory('sess-1'), '/wrapped/dir');
+  assert.equal(await controller.getDirectory('sess-1'), dirA);
   assert.deepEqual(calls.at(-1), { op: 'get', request: { sessionID: 'sess-1' } });
 
   mode = 'direct';
-  assert.equal(await controller.getDirectory('sess-2'), '/direct/dir');
+  assert.equal(await controller.getDirectory('sess-2'), dirB);
 
   mode = 'wrong-id';
   await assert.rejects(controller.getDirectory('sess-3'), /identity|session/i);
@@ -322,6 +338,18 @@ test('createSessionController unwraps wrapped and direct session results and mov
 
   mode = 'response-not-ok';
   await assert.rejects(controller.getDirectory('sess-5'), /lookup failed|not ok/i);
+
+  mode = 'ok-false';
+  await assert.rejects(controller.getDirectory('sess-6'), /failed/i);
+
+  mode = 'top-level-directory';
+  await assert.rejects(controller.getDirectory('sess-7'), /location\.directory/i);
+
+  mode = 'missing-directory';
+  await assert.rejects(
+    controller.getDirectory('sess-8'),
+    /does not exist|not a directory/i,
+  );
 
   mode = 'wrapped';
   await controller.move('sess-1', '/target/dir');
@@ -340,16 +368,27 @@ test('createSessionController unwraps wrapped and direct session results and mov
 test('createSessionController fails closed when session methods are missing', async () => {
   const controller = createSessionController({ session: {} });
   assert.deepEqual(controller.capabilities, { getDirectory: false, move: false });
-  await assert.rejects(controller.getDirectory('sess-1'), /session\.get.*unavailable/i);
+  await assert.rejects(
+    controller.getDirectory('sess-1'),
+    /session\.get.*require|require.*session\.get/i,
+  );
   await assert.rejects(controller.move('sess-1', '/target'), /session\.move.*unavailable/i);
 
   const noSession = createSessionController({});
   assert.deepEqual(noSession.capabilities, { getDirectory: false, move: false });
-  await assert.rejects(noSession.getDirectory('sess-1'), /session\.get.*unavailable/i);
+  await assert.rejects(
+    noSession.getDirectory('sess-1'),
+    /session\.get.*require|require.*session\.get/i,
+  );
   await assert.rejects(noSession.move('sess-1', '/target'), /session\.move.*unavailable/i);
 
   const capable = createSessionController({
-    session: { get: async () => ({ data: { id: 'sess-1', directory: '/repo' } }), move: async () => {} },
+    session: {
+      get: async () => ({
+        data: { id: 'sess-1', location: { directory: path.resolve(os.tmpdir()) } },
+      }),
+      move: async () => {},
+    },
   });
   assert.deepEqual(capable.capabilities, { getDirectory: true, move: true });
 });
@@ -465,16 +504,19 @@ test('registerSliceTools registers seven tools with JSON input schemas', async (
 
 test('slice tools forward canonical inputs and session adapters to lifecycle helpers', async (t) => {
   const definitions = new Map();
+  const sessionDir = makeTempDir(t, 'sowa-plugin-tool-session-');
   const contextSession = {
     getCalls: [],
     moveCalls: [],
     async get(request) {
       contextSession.getCalls.push(request);
-      return { data: { id: request.sessionID, directory: '/resolved/worktree' } };
+      return { data: { id: request.sessionID, location: { directory: sessionDir } } };
     },
     async move(request) {
       contextSession.moveCalls.push(request);
-      return { data: { id: request.sessionID, directory: request.directory } };
+      return {
+        data: { id: request.sessionID, location: { directory: request.directory } },
+      };
     },
   };
   const ctx = {
@@ -550,7 +592,7 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   assert.equal(startCall.args.stateHome, stateHome);
   assert.equal(typeof startCall.args.session.getDirectory, 'function');
   assert.equal(typeof startCall.args.session.move, 'function');
-  assert.equal(await startCall.args.session.getDirectory('session-42'), '/resolved/worktree');
+  assert.equal(await startCall.args.session.getDirectory('session-42'), sessionDir);
   assert.deepEqual(contextSession.getCalls.at(-1), { sessionID: 'session-42' });
   await startCall.args.session.move('session-42', '/next/dir');
   assert.deepEqual(contextSession.moveCalls.at(-1), {
@@ -772,8 +814,9 @@ test('createSliceGuard returns silently when no slice is bound', async () => {
   assert.equal(boundaryCalled, false);
 });
 
-test('createSliceGuard delegates bound sessions and propagates blocked results', async () => {
+test('createSliceGuard delegates bound sessions and propagates blocked results', async (t) => {
   const stubMainRoot = path.resolve(os.tmpdir(), 'sowa-plugin-guard-stub-main');
+  const boundDir = makeTempDir(t, 'sowa-plugin-guard-bound-');
   const boundaryCalls = [];
   const getCalls = [];
   const guard = createSliceGuard({
@@ -781,7 +824,7 @@ test('createSliceGuard delegates bound sessions and propagates blocked results',
       session: {
         async get(request) {
           getCalls.push(request);
-          return { data: { id: request.sessionID, directory: '/bound/dir' } };
+          return { data: { id: request.sessionID, location: { directory: boundDir } } };
         },
         async move() {},
       },
@@ -808,7 +851,7 @@ test('createSliceGuard delegates bound sessions and propagates blocked results',
   assert.equal(boundaryCalls.length, 1);
   assert.equal(boundaryCalls[0].mainRoot, stubMainRoot);
   assert.equal(boundaryCalls[0].sessionId, 'session-1');
-  assert.equal(boundaryCalls[0].directory, '/bound/dir');
+  assert.equal(boundaryCalls[0].directory, boundDir);
   assert.equal(boundaryCalls[0].env.GUARD_ENV, 'yes');
   assert.equal(
     boundaryCalls[0].stateHome,
@@ -816,7 +859,7 @@ test('createSliceGuard delegates bound sessions and propagates blocked results',
   );
   assert.equal(typeof boundaryCalls[0].session.getDirectory, 'function');
   assert.equal(typeof boundaryCalls[0].session.move, 'function');
-  assert.equal(await boundaryCalls[0].session.getDirectory('session-1'), '/bound/dir');
+  assert.equal(await boundaryCalls[0].session.getDirectory('session-1'), boundDir);
   assert.deepEqual(getCalls.at(-1), { sessionID: 'session-1' });
 });
 
@@ -989,7 +1032,12 @@ const createSetupContext = ({ toolTransform, sessionGet } = {}) => {
         if (!hooks.has(name)) hooks.set(name, []);
         hooks.get(name).push(fn);
       },
-      get: sessionGet ?? (async ({ sessionID }) => ({ id: sessionID, directory: '/tmp' })),
+      get:
+        sessionGet ??
+        (async ({ sessionID }) => ({
+          id: sessionID,
+          location: { directory: path.resolve(os.tmpdir()) },
+        })),
     },
   };
   if (toolTransform !== null) {
@@ -1046,10 +1094,11 @@ test('setup still works when ctx.tool.transform is unavailable and warns', async
   assert.ok(warns.some((args) => String(args[0]).includes('tool.transform')));
 });
 
-test('setup composed session hook propagates guard blocking errors', async () => {
+test('setup composed session hook propagates guard blocking errors', async (t) => {
+  const hookDir = makeTempDir(t, 'sowa-plugin-setup-hook-');
   const { ctx, hooks } = createSetupContext({
     sessionGet: async ({ sessionID }) => ({
-      data: { id: sessionID, directory: '/tmp/wt' },
+      data: { id: sessionID, location: { directory: hookDir } },
     }),
   });
   const { logger } = errorLogger();
