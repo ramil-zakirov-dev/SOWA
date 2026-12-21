@@ -11,8 +11,14 @@ import {
   getDirty,
   getGitCommonDir,
   getHead,
+  getInfoExcludePath,
+  removeLocalExclude as realRemoveLocalExclude,
   removeWorktree as realRemoveWorktree,
 } from '../../scripts/slice/git.mjs';
+import {
+  stopSandbox as realStopSandbox,
+  waitForHealth as realWaitForHealth,
+} from '../../scripts/slice/sandbox.mjs';
 import * as stateModule from '../../scripts/slice/state.mjs';
 import {
   readAllocations,
@@ -20,6 +26,7 @@ import {
   readSlice,
   resolveStatePaths,
   writeSandbox,
+  writeSlice,
 } from '../../scripts/slice/state.mjs';
 import {
   startSlice,
@@ -33,6 +40,16 @@ const FIXED_MS = Date.parse('2026-12-20T10:00:00.000Z');
 const DEFAULT_COMPOSE =
   'services:\n  postgres:\n    image: postgres:16\n    ports:\n      - "127.0.0.1:${SOWA_HOST_PORT_5432:?port}:5432"\n';
 const PG_TEMPLATE = 'postgresql://u:${PG_PASS}@{ip}:5432/db';
+const STANDARD_COMPOSE = [
+  'services:',
+  '  postgres:',
+  '    image: postgres:16',
+  '    container_name: my-postgres',
+  '    ports:',
+  '      - "8234:5432"',
+  '',
+].join('\n');
+const DERIVED_BASENAME = '.sowa-compose.generated.yml';
 const SLICE_ID = 'demo-slice';
 
 const runGit = (cwd, args, { allowFailure = false } = {}) => {
@@ -161,6 +178,15 @@ const writeDocs = (repo, { specContent = '# Spec\n', planContent = '# Plan\n' } 
 const statePathsFor = (repo) =>
   resolveStatePaths(repo, { commonDir: getGitCommonDir(repo) });
 
+const readExcludeText = (repo) => {
+  try {
+    return fs.readFileSync(getInfoExcludePath(repo), 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return '';
+    throw err;
+  }
+};
+
 const assertSliceError = async (promise, pattern, code) => {
   await assert.rejects(promise, (err) => {
     assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}: ${err?.message}`);
@@ -264,6 +290,8 @@ const setupActiveSlice = async (
     withSession = false,
     extraCommit = true,
     session,
+    composeText = DEFAULT_COMPOSE,
+    configOverrides = {},
   } = {},
 ) => {
   const config = makeConfig({
@@ -271,11 +299,12 @@ const setupActiveSlice = async (
     healthService: sandbox ? 'postgres' : null,
     env: sandbox ? { PG_URL: PG_TEMPLATE } : {},
     onVerifiedClosed,
+    ...configOverrides,
   });
   const repo = sandbox
     ? setupRepo(t, {
         config,
-        files: { 'docker-compose.yml': DEFAULT_COMPOSE },
+        files: { 'docker-compose.yml': composeText },
       })
     : setupRepo(t, { config });
   const docs = writeDocs(repo);
@@ -1231,4 +1260,319 @@ test('handleSessionBoundary confirms awaiting_session_move into active and rolls
   assert.ok(typeof blocked.blocked === 'string' && blocked.blocked.length > 0);
   assert.equal(readSlice(fixture.statePaths, 'stuck-slice').phase, 'rolling_back');
   assert.equal(fs.existsSync(stuckWorktree), true);
+});
+
+test('closeSlice volumes runs compose from the derived path and removes the derived file and unused exclude entry', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onVerifiedClosed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  const { repo, statePaths, worktreePath, deps } = fixture;
+  const derivedPath = path.join(worktreePath, DERIVED_BASENAME);
+  const sliceBefore = readSlice(statePaths, SLICE_ID);
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  assert.equal(sliceBefore.derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(sandboxBefore.derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(fs.existsSync(derivedPath), true);
+  assert.match(readExcludeText(repo), /# >>> sowa derived compose >>>/);
+  assert.match(readExcludeText(repo), /\/\.sowa-compose\.generated\.yml/);
+
+  const spawnCalls = [];
+  const removeCalls = [];
+  const closeDeps = {
+    ...deps,
+    sandbox: { ...fixture.sandboxApi, stopSandbox: realStopSandbox },
+    sandboxDeps: {
+      ...deps.sandboxDeps,
+      spawn: (command, args) => {
+        spawnCalls.push({ command, args });
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    },
+    git: {
+      removeLocalExclude: (root, derivedRel) => {
+        removeCalls.push({
+          root,
+          derivedRel,
+          sandboxRecord: readSandbox(statePaths, SLICE_ID),
+          lockExists: fs.existsSync(path.join(statePaths.locksDir, 'local-exclude.lock')),
+        });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  const result = await closeSlice({
+    mainRoot: repo,
+    sliceId: SLICE_ID,
+    env: fixture.env,
+    stateHome: fixture.stateHome,
+    deps: closeDeps,
+  });
+
+  assert.deepEqual(result, { deleted: true });
+  assert.equal(spawnCalls.length, 1);
+  const args = spawnCalls[0].args;
+  const fileIndex = args.indexOf('-f');
+  const projectIndex = args.indexOf('-p');
+  assert.ok(fileIndex >= 0, `missing -f in ${args.join(' ')}`);
+  assert.equal(args[fileIndex + 1], DERIVED_BASENAME);
+  assert.ok(projectIndex >= 0, `missing -p in ${args.join(' ')}`);
+  assert.equal(args[projectIndex + 1], sandboxBefore.projectName);
+  assert.ok(args.includes('down'));
+  assert.ok(args.includes('-v'));
+  assert.ok(args.includes(`SOWA_HOST_PORT_8234=${sandboxBefore.portMap['8234']}`));
+  assert.equal(fs.existsSync(worktreePath), false);
+  assert.equal(fs.existsSync(path.join(repo, DERIVED_BASENAME)), false);
+  assert.equal(readExcludeText(repo).includes(DERIVED_BASENAME), false);
+  assert.equal(readExcludeText(repo).includes('# >>> sowa derived compose >>>'), false);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(path.resolve(removeCalls[0].root), path.resolve(repo));
+  assert.equal(removeCalls[0].derivedRel, DERIVED_BASENAME);
+  assert.equal(removeCalls[0].sandboxRecord, null);
+  assert.equal(removeCalls[0].lockExists, true);
+  assert.equal(readSlice(statePaths, SLICE_ID), null);
+  assert.equal(readSandbox(statePaths, SLICE_ID), null);
+  assert.deepEqual(readAllocations(fixture.stateHome).allocations, {});
+});
+
+test('closeSlice volumes keeps the managed exclude entry while another slice or sandbox record references the derived path', async (t) => {
+  for (const otherKind of ['slice', 'sandbox']) {
+    const fixture = await setupActiveSlice(t, {
+      sandbox: true,
+      onVerifiedClosed: 'volumes',
+      composeText: STANDARD_COMPOSE,
+    });
+    const { repo, statePaths, worktreePath, deps } = fixture;
+    const otherRecord = {
+      schemaVersion: 1,
+      sliceId: 'other-slice',
+      derivedComposeFile: `./${DERIVED_BASENAME}`,
+    };
+    if (otherKind === 'slice') {
+      writeSlice(statePaths, 'other-slice', otherRecord);
+    } else {
+      writeSandbox(statePaths, 'other-slice', otherRecord);
+    }
+    const removeCalls = [];
+    const closeDeps = {
+      ...deps,
+      git: {
+        removeLocalExclude: (root, derivedRel) => {
+          removeCalls.push({ root, derivedRel });
+          return realRemoveLocalExclude(root, derivedRel);
+        },
+      },
+    };
+
+    const result = await closeSlice({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      env: fixture.env,
+      stateHome: fixture.stateHome,
+      deps: closeDeps,
+    });
+
+    assert.deepEqual(result, { deleted: true });
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(removeCalls.length, 0);
+    const excludeText = readExcludeText(repo);
+    assert.match(excludeText, /# >>> sowa derived compose >>>/);
+    assert.match(excludeText, /\/\.sowa-compose\.generated\.yml/);
+    assert.equal(readSlice(statePaths, SLICE_ID), null);
+    assert.ok(
+      otherKind === 'slice'
+        ? readSlice(statePaths, 'other-slice')
+        : readSandbox(statePaths, 'other-slice'),
+    );
+  }
+});
+
+test('closeSlice volumes fails closed when the derived compose file is missing at health check', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onVerifiedClosed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  const { repo, statePaths, worktreePath, deps } = fixture;
+  const derivedPath = path.join(worktreePath, DERIVED_BASENAME);
+  fs.rmSync(derivedPath);
+  assert.equal(fs.existsSync(derivedPath), false);
+  const callsBefore = fixture.sandboxCalls.length;
+  const spawnCalls = [];
+  const closeDeps = {
+    ...deps,
+    sandbox: { ...fixture.sandboxApi, waitForHealth: realWaitForHealth },
+    sandboxDeps: {
+      ...deps.sandboxDeps,
+      spawn: (command, args) => {
+        spawnCalls.push({ command, args });
+        return { status: 1, stdout: '', stderr: 'no such file' };
+      },
+    },
+  };
+
+  await assertSliceError(
+    closeSlice({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      env: fixture.env,
+      stateHome: fixture.stateHome,
+      deps: closeDeps,
+    }),
+    /health|compose|sandbox/i,
+    'SANDBOX_UNHEALTHY',
+  );
+
+  assert.equal(spawnCalls.length, 1);
+  const args = spawnCalls[0].args;
+  const fileIndex = args.indexOf('-f');
+  assert.ok(fileIndex >= 0, `missing -f in ${args.join(' ')}`);
+  assert.equal(args[fileIndex + 1], DERIVED_BASENAME);
+  assert.equal(fs.existsSync(derivedPath), false);
+  assert.equal(fs.existsSync(worktreePath), true);
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, 'active');
+  assert.equal(getHead(repo), fixture.integrationBaseSha);
+  assert.equal(
+    fixture.sandboxCalls.slice(callsBefore).some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+  assert.match(readExcludeText(repo), /\/\.sowa-compose\.generated\.yml/);
+  assert.equal(readSlice(statePaths, SLICE_ID).mergedSha, null);
+});
+
+test('closeSlice rejects a force-added derived compose file tracked on the slice branch before merge', async (t) => {
+  for (const recordHasDerivedField of [true, false]) {
+    const fixture = await setupActiveSlice(t, {
+      sandbox: true,
+      onVerifiedClosed: 'volumes',
+      composeText: STANDARD_COMPOSE,
+    });
+    const { repo, statePaths, worktreePath, deps } = fixture;
+    runGit(worktreePath, ['add', '-f', DERIVED_BASENAME]);
+    runGit(worktreePath, ['commit', '-m', 'track derived compose']);
+    const trackedTip = getBranchTip(repo, `feat/${SLICE_ID}`);
+    if (!recordHasDerivedField) {
+      const current = readSlice(statePaths, SLICE_ID);
+      const { derivedComposeFile: _removedDerived, ...withoutDerived } = current;
+      writeSlice(statePaths, SLICE_ID, withoutDerived);
+    }
+    const callsBefore = fixture.sandboxCalls.length;
+
+    await assertSliceError(
+      closeSlice({
+        mainRoot: repo,
+        sliceId: SLICE_ID,
+        env: fixture.env,
+        stateHome: fixture.stateHome,
+        deps,
+      }),
+      /tracked|derived|conflict/i,
+      'COMPOSE_DERIVED_PATH_CONFLICT',
+    );
+
+    assert.equal(readSlice(statePaths, SLICE_ID).phase, 'active');
+    assert.equal(getHead(repo), fixture.integrationBaseSha);
+    assert.equal(getBranchTip(repo, `feat/${SLICE_ID}`), trackedTip);
+    assert.equal(fs.existsSync(worktreePath), true);
+    assert.equal(branchExists(repo, `feat/${SLICE_ID}`), true);
+    assert.equal(
+      fixture.sandboxCalls.slice(callsBefore).some((call) => call.name === 'stopSandbox'),
+      false,
+    );
+  }
+});
+
+test('reconcileClosing rejects a completed merge whose slice branch tracks the derived compose file', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onVerifiedClosed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  const { repo, statePaths, worktreePath, deps } = fixture;
+  runGit(worktreePath, ['add', '-f', DERIVED_BASENAME]);
+  runGit(worktreePath, ['commit', '-m', 'track derived compose']);
+  const trackedTip = getBranchTip(repo, `feat/${SLICE_ID}`);
+  runGit(repo, ['merge', '--ff-only', `feat/${SLICE_ID}`]);
+  assert.equal(getHead(repo), trackedTip);
+  const snapshotsBefore = fixture.writeSnapshots.length;
+  const callsBefore = fixture.sandboxCalls.length;
+
+  await assertSliceError(
+    reconcileClosing({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      deps,
+    }),
+    /tracked|derived|conflict/i,
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+  );
+
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, 'active');
+  assert.equal(fixture.writeSnapshots.length, snapshotsBefore);
+  assert.equal(fs.existsSync(worktreePath), true);
+  assert.equal(branchExists(repo, `feat/${SLICE_ID}`), true);
+  assert.equal(
+    fixture.sandboxCalls.slice(callsBefore).some((call) => call.name === 'stopSandbox'),
+    false,
+  );
+});
+
+test('reconcileClosing finalizes closing_remove_worktree cleanup when worktreeRemoved is already checkpointed', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onVerifiedClosed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  const { repo, statePaths, worktreePath, deps, sliceTip } = fixture;
+  runGit(repo, ['merge', '--ff-only', `feat/${SLICE_ID}`]);
+  assert.equal(getHead(repo), sliceTip);
+  realRemoveWorktree(repo, SLICE_ID, { force: true });
+  assert.equal(fs.existsSync(worktreePath), false);
+  assert.match(readExcludeText(repo), /# >>> sowa derived compose >>>/);
+  const current = readSlice(statePaths, SLICE_ID);
+  writeSlice(statePaths, SLICE_ID, {
+    ...current,
+    phase: 'closing_remove_worktree',
+    mergedSha: sliceTip,
+    pendingMove: null,
+    sessionId: null,
+    cleanup: {
+      ...current.cleanup,
+      close: {
+        mode: 'volumes',
+        step: 'remove_worktree',
+        worktreeRemoved: true,
+        cleanupComplete: true,
+        sessionConfirmed: true,
+      },
+    },
+  });
+  const removeCalls = [];
+  const finalizeDeps = {
+    ...deps,
+    git: {
+      removeWorktree: forbiddenDep('removeWorktree'),
+      removeLocalExclude: (root, derivedRel) => {
+        removeCalls.push({ root, derivedRel });
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  const result = await reconcileClosing({
+    mainRoot: repo,
+    sliceId: SLICE_ID,
+    deps: finalizeDeps,
+  });
+
+  assert.deepEqual(result, { deleted: true });
+  assert.equal(readSlice(statePaths, SLICE_ID), null);
+  assert.equal(fs.existsSync(statePaths.docsBackupDir(SLICE_ID)), false);
+  assert.equal(readExcludeText(repo).includes(DERIVED_BASENAME), false);
+  assert.equal(readExcludeText(repo).includes('# >>> sowa derived compose >>>'), false);
+  assert.equal(removeCalls.length, 1);
+  assert.equal(path.resolve(removeCalls[0].root), path.resolve(repo));
+  assert.equal(removeCalls[0].derivedRel, DERIVED_BASENAME);
 });

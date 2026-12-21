@@ -23,6 +23,7 @@ import {
   readSandbox,
   readSlice,
   resolveStatePaths,
+  writeSandbox,
   writeSlice,
 } from '../../scripts/slice/state.mjs';
 import {
@@ -40,6 +41,32 @@ const FIXED_MS = Date.parse('2026-12-20T10:00:00.000Z');
 const DEFAULT_COMPOSE =
   'services:\n  postgres:\n    image: postgres:16\n    ports:\n      - "127.0.0.1:${SOWA_HOST_PORT_5432:?port}:5432"\n';
 const PG_TEMPLATE = 'postgresql://u:${PG_PASS}@{ip}:5432/db';
+const STANDARD_COMPOSE = [
+  'services:',
+  '  postgres:',
+  '    image: postgres:16',
+  '    container_name: my-postgres',
+  '    ports:',
+  '      - "8234:5432"',
+  '',
+].join('\n');
+const CONTAINER_NAME_ONLY_COMPOSE = [
+  'services:',
+  '  postgres:',
+  '    image: postgres:16',
+  '    container_name: solo-postgres',
+  '',
+].join('\n');
+const LEGACY_CONTAINER_NAME_COMPOSE = [
+  'services:',
+  '  postgres:',
+  '    image: postgres:16',
+  '    container_name: legacy-postgres',
+  '    ports:',
+  '      - "127.0.0.1:${SOWA_HOST_PORT_5432:?port}:5432"',
+  '',
+].join('\n');
+const DERIVED_BASENAME = '.sowa-compose.generated.yml';
 const SLICE_ID = 'demo-slice';
 
 const runGit = (cwd, args, { allowFailure = false } = {}) => {
@@ -281,6 +308,8 @@ const setupActiveSlice = async (
     extraCommit = true,
     sliceId = SLICE_ID,
     docs: docsOverride,
+    composeText = DEFAULT_COMPOSE,
+    configOverrides = {},
   } = {},
 ) => {
   const config = makeConfig({
@@ -289,10 +318,11 @@ const setupActiveSlice = async (
     env: sandbox ? { PG_URL: PG_TEMPLATE } : {},
     onVerifiedClosed,
     onFailed,
+    ...configOverrides,
   });
   const repo = setupRepo(t, {
     config,
-    files: sandbox ? { 'docker-compose.yml': DEFAULT_COMPOSE } : {},
+    files: sandbox ? { 'docker-compose.yml': composeText } : {},
   });
   const docs = docsOverride ?? writeDocs(repo);
   const stateHome = makeTempDir(t, 'sowa-ops-home-');
@@ -755,7 +785,7 @@ test('resumeSlice fails closed on managed compose .env before allocation or stac
     ).length;
     fs.writeFileSync(
       path.join(worktreePath, '.env'),
-      'SOWA_HOST_PORT_5432=1\nLOOPBACK_IP=127.0.0.99\n',
+      'SOWA_HOST_PORT_5432=1\nLOOPBACK_IP=127.0.0.99\nOTHER_SECRET=do-not-leak\n',
     );
 
     await assertSliceError(
@@ -766,7 +796,12 @@ test('resumeSlice fails closed on managed compose .env before allocation or stac
         session,
         deps,
       }),
-      /SOWA_HOST_PORT_5432|LOOPBACK_IP/,
+      (err) => {
+        assert.match(err.message, /SOWA_HOST_PORT_5432/);
+        assert.doesNotMatch(err.message, /do-not-leak/);
+        assert.deepEqual(err.details?.keys, ['SOWA_HOST_PORT_5432']);
+        return true;
+      },
       'COMPOSE_DOTENV_MANAGED_KEY',
     );
 
@@ -2070,4 +2105,272 @@ test('handleSessionBoundary blocks an aborted slice whose bound session is not i
   assert.deepEqual(mainBoundary, {});
   assert.equal(fs.existsSync(worktreePath), true);
   assert.equal(readSlice(statePaths, SLICE_ID).phase, 'aborted');
+});
+
+const stripSandboxDerivedComposeFile = (statePaths, sliceId) => {
+  const current = readSandbox(statePaths, sliceId);
+  const { derivedComposeFile: _removedDerived, ...rest } = current;
+  writeSandbox(statePaths, sliceId, rest);
+  return rest;
+};
+
+test('resumeSlice fails closed with COMPOSE_DERIVED_RECORD_MISSING when a standard compose has no derived compose record', async (t) => {
+  const assertResumeFailsWithoutStackCalls = async (fixture) => {
+    const callsBefore = fixture.sandboxCalls.length;
+    await assertSliceError(
+      resumeSlice({
+        mainRoot: fixture.repo,
+        sliceId: SLICE_ID,
+        deps: fixture.deps,
+      }),
+      /derived|compose|resume/i,
+      'COMPOSE_DERIVED_RECORD_MISSING',
+    );
+    const newCalls = fixture.sandboxCalls.slice(callsBefore).map((call) => call.name);
+    assert.equal(newCalls.includes('allocateSandbox'), false);
+    assert.equal(newCalls.includes('startSandbox'), false);
+    assert.equal(newCalls.includes('waitForHealth'), false);
+  };
+
+  const stopped = await setupActiveSlice(t, {
+    sandbox: true,
+    composeText: STANDARD_COMPOSE,
+  });
+  await abortSlice({
+    mainRoot: stopped.repo,
+    sliceId: SLICE_ID,
+    deps: stopped.deps,
+  });
+  const stoppedSandbox = stripSandboxDerivedComposeFile(stopped.statePaths, SLICE_ID);
+  await assertResumeFailsWithoutStackCalls(stopped);
+  assert.deepEqual(readSandbox(stopped.statePaths, SLICE_ID), stoppedSandbox);
+  assert.equal(readSlice(stopped.statePaths, SLICE_ID).phase, 'aborted');
+
+  const containerOnly = await setupActiveSlice(t, {
+    sandbox: true,
+    composeText: CONTAINER_NAME_ONLY_COMPOSE,
+  });
+  await abortSlice({
+    mainRoot: containerOnly.repo,
+    sliceId: SLICE_ID,
+    deps: containerOnly.deps,
+  });
+  stripSandboxDerivedComposeFile(containerOnly.statePaths, SLICE_ID);
+  await assertResumeFailsWithoutStackCalls(containerOnly);
+  assert.equal(readSlice(containerOnly.statePaths, SLICE_ID).phase, 'aborted');
+
+  const destroyed = await setupActiveSlice(t, {
+    sandbox: true,
+    composeText: STANDARD_COMPOSE,
+  });
+  writeSlice(destroyed.statePaths, SLICE_ID, {
+    ...readSlice(destroyed.statePaths, SLICE_ID),
+    phase: 'aborted',
+  });
+  writeSandbox(destroyed.statePaths, SLICE_ID, {
+    ...readSandbox(destroyed.statePaths, SLICE_ID),
+    stackStatus: 'destroyed',
+  });
+  await assertResumeFailsWithoutStackCalls(destroyed);
+  assert.equal(readSandbox(destroyed.statePaths, SLICE_ID), null);
+  assert.deepEqual(readAllocations(destroyed.stateHome).allocations, {});
+  assert.equal(readSlice(destroyed.statePaths, SLICE_ID).phase, 'aborted');
+
+  const absent = await setupActiveSlice(t, {
+    sandbox: true,
+    onFailed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  await abortSlice({
+    mainRoot: absent.repo,
+    sliceId: SLICE_ID,
+    deps: absent.deps,
+  });
+  assert.equal(readSandbox(absent.statePaths, SLICE_ID), null);
+  assert.deepEqual(readAllocations(absent.stateHome).allocations, {});
+  await assertResumeFailsWithoutStackCalls(absent);
+  assert.equal(readSandbox(absent.statePaths, SLICE_ID), null);
+  assert.equal(readSlice(absent.statePaths, SLICE_ID).phase, 'aborted');
+});
+
+test('resumeSlice keeps legacy tokenized compose compatible without a derived compose record including literal container_name', async (t) => {
+  const assertLegacyResume = async (fixture, { expectAllocate }) => {
+    const callsBefore = fixture.sandboxCalls.length;
+    const resumed = await resumeSlice({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      deps: fixture.deps,
+    });
+    assert.equal(resumed.phase, 'active');
+    const newCalls = fixture.sandboxCalls.slice(callsBefore);
+    const allocates = newCalls.filter((call) => call.name === 'allocateSandbox');
+    const starts = newCalls.filter((call) => call.name === 'startSandbox');
+    assert.equal(allocates.length, expectAllocate ? 1 : 0);
+    assert.equal(starts.length, 1);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(starts[0].args.sandboxRecord, 'derivedComposeFile'),
+      false,
+    );
+    assert.equal(starts[0].args.sandboxRecord.composeFile, 'docker-compose.yml');
+    const running = readSandbox(fixture.statePaths, SLICE_ID);
+    assert.equal(running.stackStatus, 'running');
+    assert.equal(running.composeFile, 'docker-compose.yml');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(running, 'derivedComposeFile'),
+      false,
+    );
+  };
+
+  const stoppedLegacy = await setupActiveSlice(t, { sandbox: true });
+  await abortSlice({
+    mainRoot: stoppedLegacy.repo,
+    sliceId: SLICE_ID,
+    deps: stoppedLegacy.deps,
+  });
+  stripSandboxDerivedComposeFile(stoppedLegacy.statePaths, SLICE_ID);
+  await assertLegacyResume(stoppedLegacy, { expectAllocate: false });
+
+  const stoppedContainerName = await setupActiveSlice(t, {
+    sandbox: true,
+    composeText: LEGACY_CONTAINER_NAME_COMPOSE,
+  });
+  await abortSlice({
+    mainRoot: stoppedContainerName.repo,
+    sliceId: SLICE_ID,
+    deps: stoppedContainerName.deps,
+  });
+  stripSandboxDerivedComposeFile(stoppedContainerName.statePaths, SLICE_ID);
+  await assertLegacyResume(stoppedContainerName, { expectAllocate: false });
+
+  const freshContainerName = await setupActiveSlice(t, {
+    sandbox: true,
+    onFailed: 'volumes',
+    composeText: LEGACY_CONTAINER_NAME_COMPOSE,
+  });
+  await abortSlice({
+    mainRoot: freshContainerName.repo,
+    sliceId: SLICE_ID,
+    deps: freshContainerName.deps,
+  });
+  assert.equal(readSandbox(freshContainerName.statePaths, SLICE_ID), null);
+  await assertLegacyResume(freshContainerName, { expectAllocate: true });
+});
+
+test('resumeSlice .env preflight allows LOOPBACK_IP and non-interpolated COMPOSE_PROJECT_NAME and rejects interpolated COMPOSE_PROJECT_NAME', async (t) => {
+  const allowed = await setupActiveSlice(t, {
+    sandbox: true,
+    onFailed: 'volumes',
+  });
+  await abortSlice({
+    mainRoot: allowed.repo,
+    sliceId: SLICE_ID,
+    deps: allowed.deps,
+  });
+  assert.equal(readSandbox(allowed.statePaths, SLICE_ID), null);
+  writeFile(
+    allowed.worktreePath,
+    '.env',
+    'LOOPBACK_IP=127.0.0.99\nCOMPOSE_PROJECT_NAME=custom-name\nOTHER_KEY=ok\n',
+  );
+  const allowedResult = await resumeSlice({
+    mainRoot: allowed.repo,
+    sliceId: SLICE_ID,
+    deps: allowed.deps,
+  });
+  assert.equal(allowedResult.phase, 'active');
+  assert.equal(readSandbox(allowed.statePaths, SLICE_ID).stackStatus, 'running');
+  assert.equal(
+    fs.readFileSync(path.join(allowed.worktreePath, '.env'), 'utf8'),
+    'LOOPBACK_IP=127.0.0.99\nCOMPOSE_PROJECT_NAME=custom-name\nOTHER_KEY=ok\n',
+  );
+
+  const interpolatedCompose = [
+    'services:',
+    '  postgres:',
+    '    image: postgres:16',
+    '    environment:',
+    '      PROJECT_NAME: "${COMPOSE_PROJECT_NAME}"',
+    '    ports:',
+    '      - "8234:5432"',
+    '',
+  ].join('\n');
+  const interpolated = await setupActiveSlice(t, {
+    sandbox: true,
+    composeText: interpolatedCompose,
+  });
+  await abortSlice({
+    mainRoot: interpolated.repo,
+    sliceId: SLICE_ID,
+    deps: interpolated.deps,
+  });
+  writeFile(
+    interpolated.worktreePath,
+    '.env',
+    'COMPOSE_PROJECT_NAME=custom-secret\nOTHER_SECRET=do-not-leak\n',
+  );
+  const callsBefore = interpolated.sandboxCalls.length;
+  await assertSliceError(
+    resumeSlice({
+      mainRoot: interpolated.repo,
+      sliceId: SLICE_ID,
+      deps: interpolated.deps,
+    }),
+    (err) => {
+      assert.match(err.message, /COMPOSE_PROJECT_NAME/);
+      assert.doesNotMatch(err.message, /custom-secret/);
+      assert.doesNotMatch(err.message, /do-not-leak/);
+      assert.deepEqual(err.details?.keys, ['COMPOSE_PROJECT_NAME']);
+      return true;
+    },
+    'COMPOSE_DOTENV_MANAGED_KEY',
+  );
+  assert.equal(interpolated.sandboxCalls.length, callsBefore);
+  assert.equal(readSlice(interpolated.statePaths, SLICE_ID).phase, 'aborted');
+});
+
+test('resumeSlice rejects invalid compose validation results with COMPOSE_INVALID_RESULT', async (t) => {
+  const fixture = await setupActiveSlice(t, { sandbox: true });
+  await abortSlice({
+    mainRoot: fixture.repo,
+    sliceId: SLICE_ID,
+    deps: fixture.deps,
+  });
+  const sandboxBefore = readSandbox(fixture.statePaths, SLICE_ID);
+  const callsBefore = fixture.sandboxCalls.length;
+  const base = {
+    logicalPorts: [5432],
+    composeAbs: path.join(fixture.worktreePath, 'docker-compose.yml'),
+    baseDir: fixture.worktreePath,
+    derivedRel: DERIVED_BASENAME,
+    interpolatedVars: [],
+    requiresDerivation: false,
+  };
+  const variants = [
+    { ...base, derivedRel: undefined },
+    { ...base, derivedRel: '../outside.yml' },
+    { ...base, derivedRel: '' },
+    { ...base, interpolatedVars: undefined },
+    { ...base, interpolatedVars: ['OK', 42] },
+    { ...base, requiresDerivation: undefined },
+    { ...base, requiresDerivation: 'false' },
+  ];
+  for (const variant of variants) {
+    await assertSliceError(
+      resumeSlice({
+        mainRoot: fixture.repo,
+        sliceId: SLICE_ID,
+        deps: {
+          ...fixture.deps,
+          compose: {
+            validateCompose: () => variant,
+          },
+        },
+      }),
+      /invalid result/i,
+      'COMPOSE_INVALID_RESULT',
+    );
+  }
+  assert.equal(fixture.sandboxCalls.length, callsBefore);
+  assert.deepEqual(readSandbox(fixture.statePaths, SLICE_ID), sandboxBefore);
+  assert.equal(readSlice(fixture.statePaths, SLICE_ID).phase, 'aborted');
 });
