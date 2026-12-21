@@ -17,6 +17,7 @@ export const AUTO_EXECUTE_METADATA_SOURCE = 'sowa.auto_execute';
 
 const KNOWN_EVENT_TYPES = new Set(COMPACTION_EVENT_TYPES);
 const STARTED_BUFFER_MAX = 16;
+const STARTED_BUFFER_TTL_MS = 30 * 1000;
 const EXECUTION_CANCEL_TYPES = new Set([
   'session.execution.started',
   'session.execution.failed',
@@ -137,8 +138,12 @@ export function createCompactionController(options = {}) {
     if (disposed) return;
     subscriptionActive = Boolean(active);
     if (!subscriptionActive && pending.size > 0) {
+      const cleared = pending.size;
       for (const record of pending.values()) invalidateRecord(record);
       pending.clear();
+      warn(
+        `event subscription became inactive; cleared ${cleared} pending compaction gate(s)`,
+      );
     }
   };
 
@@ -292,7 +297,10 @@ export function createCompactionController(options = {}) {
         }
 
         record.requestId = requestId;
-        const buffered = record.startedBuffer;
+        const now = currentTime();
+        const buffered = record.startedBuffer
+          .filter((entry) => now - entry.at <= STARTED_BUFFER_TTL_MS)
+          .map((entry) => entry.inputID);
         record.startedBuffer = [];
 
         if (buffered.length > 1) {
@@ -381,6 +389,10 @@ export function createCompactionController(options = {}) {
     const inputID = extractInputId(data);
 
     if (record.phase === 'requesting') {
+      const now = currentTime();
+      record.startedBuffer = record.startedBuffer.filter(
+        (entry) => now - entry.at <= STARTED_BUFFER_TTL_MS,
+      );
       if (record.startedBuffer.length >= STARTED_BUFFER_MAX) {
         clearRecord(
           sessionID,
@@ -389,7 +401,7 @@ export function createCompactionController(options = {}) {
         );
         return;
       }
-      record.startedBuffer.push(inputID);
+      record.startedBuffer.push({ inputID, at: now });
       return;
     }
 

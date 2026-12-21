@@ -170,3 +170,46 @@ test('policyFromConfig maps compaction and execution sections', () => {
   );
   assert.deepEqual(policyFromConfig({}), { mode: 'manual', method: 'host', autoStart: false });
 });
+
+test('policyFromConfig normalizes malformed input and enforces defaults', () => {
+  assert.deepEqual(policyFromConfig(null), {
+    mode: 'manual',
+    method: 'host',
+    autoStart: false,
+  });
+  assert.deepEqual(policyFromConfig({ compaction: 'auto', execution: { autoStart: true } }), {
+    mode: 'manual',
+    method: 'host',
+    autoStart: false,
+  });
+  assert.deepEqual(
+    policyFromConfig({
+      compaction: { mode: 'auto', method: 'bogus' },
+      execution: { autoStart: true },
+    }),
+    { mode: 'auto', method: 'host', autoStart: true },
+  );
+  assert.deepEqual(
+    policyFromConfig({
+      compaction: { mode: 'off', method: 'host' },
+      execution: { autoStart: true },
+    }),
+    { mode: 'off', method: 'host', autoStart: false },
+  );
+});
+
+test('resolvePolicyForDirectory never throws when the logger throws', (t) => {
+  const root = makeTempRoot(t);
+  writeConfig(root, '{"compaction": ');
+  const logger = {
+    warn: () => {
+      throw new Error('logger exploded');
+    },
+  };
+
+  const result = resolvePolicyForDirectory(root, { logger });
+
+  assert.equal(result.root, path.resolve(root));
+  assert.deepEqual(result.policy, { mode: 'manual', method: 'host', autoStart: false });
+  assert.equal(result.fallback, true);
+});

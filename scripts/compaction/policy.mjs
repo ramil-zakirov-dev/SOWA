@@ -14,30 +14,39 @@ const manualPolicy = () => ({
 });
 
 const warn = (logger, message, err) => {
-  const detail = err instanceof Error ? err.message : err === undefined ? '' : String(err);
+  let detail = '';
+  try {
+    detail = err instanceof Error ? err.message : err === undefined ? '' : String(err);
+  } catch {
+    detail = 'unprintable error';
+  }
   const line = detail ? `${message}: ${detail}` : message;
-  if (logger && typeof logger.warn === 'function') {
-    logger.warn(line);
-  } else {
-    console.warn(line);
+  try {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(line);
+    } else {
+      console.warn(line);
+    }
+  } catch {
+    // Warning logging must never break policy resolution.
   }
 };
 
-export function policyFromConfig(config) {
-  const compaction =
-    config && typeof config === 'object' && !Array.isArray(config)
-      ? config.compaction
-      : undefined;
-  const execution =
-    config && typeof config === 'object' && !Array.isArray(config)
-      ? config.execution
-      : undefined;
+const isPlainObject = (value) =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
 
-  return {
-    mode: compaction?.mode ?? DEFAULT_POLICY.mode,
-    method: compaction?.method ?? DEFAULT_POLICY.method,
-    autoStart: execution?.autoStart ?? DEFAULT_POLICY.autoStart,
-  };
+export function policyFromConfig(config) {
+  const compaction = isPlainObject(config) && isPlainObject(config.compaction) ? config.compaction : {};
+  const execution = isPlainObject(config) && isPlainObject(config.execution) ? config.execution : {};
+
+  const mode =
+    compaction.mode === 'auto' || compaction.mode === 'off' || compaction.mode === 'manual'
+      ? compaction.mode
+      : DEFAULT_POLICY.mode;
+  const method = compaction.method === 'host' ? compaction.method : DEFAULT_POLICY.method;
+  const autoStart = mode === 'auto' && execution.autoStart === true;
+
+  return { mode, method, autoStart };
 }
 
 export function resolvePolicyForDirectory(directory, options = {}) {

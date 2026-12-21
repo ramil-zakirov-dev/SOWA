@@ -189,6 +189,9 @@ test('setSubscriptionActive(false) makes automation unavailable and clears pendi
   assert.equal(h.controller.canAutomate(), false);
   assert.equal(h.controller.inspect('session-1'), null);
   assert.equal(h.controller.size(), 0);
+  assert.equal(h.warnings.length, 1);
+  assert.match(h.warnings[0], /^\[sowa\]/);
+  assert.match(h.warnings[0], /cleared 1 pending/i);
 });
 
 test('registerGate stores awaiting_turn_end entries and overwrites with a warning', () => {
@@ -459,6 +462,26 @@ test('early started events are buffered while compact is unresolved and reconcil
   assert.equal(multiple.controller.inspect('session-1'), null);
   assert.equal(multiple.promptCalls.length, 0);
   assert.ok(multiple.warnings.some((w) => /^\[sowa\]/.test(w)));
+});
+
+test('early started events older than the buffer TTL are ignored during reconciliation', async () => {
+  const resolveDeferred = deferred();
+  const h = makeHarness({ compact: () => resolveDeferred.promise });
+  registerPending(h, 'session-1');
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  h.controller.handleEvent(compactionStarted('session-1', 'req-stale'));
+
+  h.advance(31_000);
+  resolveDeferred.resolve({ id: 'req-stale' });
+  await flush();
+
+  assert.equal(h.controller.inspect('session-1').phase, 'awaiting_compaction');
+  assert.equal(h.controller.inspect('session-1').correlated, false);
+
+  h.controller.handleEvent(compactionEnded('session-1'));
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.promptCalls.length, 0);
+  assert.ok(h.warnings.some((w) => /^\[sowa\]/.test(w) && /correlat|ended/i.test(w)));
 });
 
 test('a second started event while correlated clears pending and prevents injection', async () => {

@@ -958,6 +958,23 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
     const mode = policy.mode === 'auto' || policy.mode === 'off' ? policy.mode : 'manual';
     const autoStart = policy.autoStart === true;
 
+    let normalizedPlanPath;
+    if (gate === 'plan_ready') {
+      if (!isNonEmptyString(resolved.root)) {
+        warnCompaction(
+          logger,
+          `[sowa] repository root is unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
+        );
+        return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+      }
+      try {
+        normalizedPlanPath = normalizePlanPath(resolved.root, planPathInput);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`${COMPACTION_TOOL_NAME} rejected plan_path: ${detail}`);
+      }
+    }
+
     if (mode === 'manual' || mode === 'off') {
       return buildCompactionDirective({ mode, gate, autoStart });
     }
@@ -968,16 +985,6 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         `[sowa] automatic compaction capabilities are unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
       );
       return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
-    }
-
-    let normalizedPlanPath;
-    if (gate === 'plan_ready') {
-      try {
-        normalizedPlanPath = normalizePlanPath(resolved.root, planPathInput);
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new Error(`${COMPACTION_TOOL_NAME} rejected plan_path: ${detail}`);
-      }
     }
 
     try {
@@ -1408,6 +1415,27 @@ export function createSliceGuard({ ctx, logger = console, deps = {} } = {}) {
   };
 }
 
+const createUnavailableCompactionController = () => ({
+  setSubscriptionActive() {},
+  canAutomate() {
+    return false;
+  },
+  registerGate() {
+    throw new Error('compaction controller is unavailable');
+  },
+  cancelPending() {
+    return false;
+  },
+  handleEvent() {},
+  inspect() {
+    return null;
+  },
+  size() {
+    return 0;
+  },
+  dispose() {},
+});
+
 /**
  * OpenCode V2 plugin setup entry point.
  */
@@ -1436,7 +1464,14 @@ export async function setup(ctx, options = {}) {
     logger.error('[sowa] slice tool registration failed:', err);
   }
 
-  const controller = createCompactionController({ ctx, logger });
+  const controller = (() => {
+    try {
+      return createCompactionController({ ctx, logger });
+    } catch (err) {
+      logger.error('[sowa] compaction controller creation failed:', err);
+      return createUnavailableCompactionController();
+    }
+  })();
   let compactionTool = { registered: false };
   try {
     compactionTool = await registerCompactionTool(ctx, {

@@ -464,6 +464,27 @@ test('sowa_compact rejects child sessions with directive and no pending state', 
   assert.equal(h.promptCalls.length, 0);
 });
 
+test('sowa_compact manual and off modes reject invalid plan_path for plan_ready', async (t) => {
+  const variants = [
+    { label: 'manual', options: { planPath: PLAN_PATH } },
+    { label: 'off', options: { config: { compaction: { mode: 'off' } }, planPath: PLAN_PATH } },
+  ];
+
+  for (const variant of variants) {
+    const h = await createHarness(t, variant.options);
+    await assert.rejects(
+      () => h.execute({ gate: 'plan_ready', plan_path: 'docs/superpowers/plans/missing.md' }),
+      /plan path|plan_path|does not exist/i,
+      variant.label,
+    );
+    await assert.rejects(
+      () => h.execute({ gate: 'plan_ready', plan_path: '../outside.md' }),
+      /\.\.|relative|plan path/i,
+      variant.label,
+    );
+  }
+});
+
 test('sowa_compact rejects invalid gate and missing plan_path', async (t) => {
   const h = await createHarness(t, {
     config: { compaction: { mode: 'auto' } },
@@ -725,7 +746,9 @@ test('startCompactionEvents stop aborts signal, stops loop, and clears pending s
   assert.equal(controller.inspect('session-1'), null);
   assert.equal(controller.size(), 0);
   assert.equal(controller.canAutomate(), false);
-  assert.equal(warnings.length, 0);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /^\[sowa\]/);
+  assert.match(warnings[0], /cleared 1 pending/i);
   stream.end();
 });
 
