@@ -18,6 +18,7 @@ import {
   createCompactionController,
 } from './scripts/compaction/controller.mjs';
 import { normalizePlanPath, normalizeRepositoryFilePath } from './scripts/compaction/plan-path.mjs';
+import { countPlanTasks, shouldSkipPlanCompaction } from './scripts/compaction/plan-tasks.mjs';
 import { resolvePolicyForDirectory } from './scripts/compaction/policy.mjs';
 import { resolveRepositoryRoot, resolveSessionDirectory } from './scripts/root.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
@@ -992,6 +993,7 @@ export function buildCompactionDirective({
   mode,
   gate,
   autoStart,
+  skipCompaction = false,
   stageId,
   sliceId,
   nextSliceId,
@@ -1005,6 +1007,9 @@ export function buildCompactionDirective({
     throw new Error(
       `buildCompactionDirective requires gate plan_ready or slice_pass; received "${gate}"`,
     );
+  }
+  if (typeof skipCompaction !== 'boolean') {
+    throw new Error('buildCompactionDirective requires skipCompaction to be a boolean');
   }
 
   if (gate === 'slice_pass') {
@@ -1027,6 +1032,19 @@ export function buildCompactionDirective({
       return `${transition} Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.`;
     }
     return `${transition} Compaction mode is auto: SOWA will compact context automatically after this turn and then start a new turn to brainstorm and deeply explore next slice ${nextSlice}. Stop now: produce only the slice completion report, do not start brainstorming or any execution in this turn, and wait.`;
+  }
+
+  if (skipCompaction === true) {
+    if (mode === 'manual') {
+      return "Compaction is skipped for this 1-2 task plan: stop the current turn now, report the saved plan path, task count, and route, and wait for the owner's next message to start execution.";
+    }
+    if (mode === 'off') {
+      return "Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.";
+    }
+    if (autoStart === true) {
+      return 'Compaction is skipped for this 1-2 task plan with automatic execution enabled: SOWA will start execution automatically in a new turn after this turn completes. In this turn only produce the stop-gate report and do not start execution now.';
+    }
+    return "Compaction is skipped for this 1-2 task plan: stop now, produce only the stop-gate report, end the turn, and wait for the owner's next instruction; no execution will start automatically.";
   }
 
   if (mode === 'manual') {
@@ -1112,6 +1130,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
             nextSliceId: sliceContext.nextSliceId,
           }
         : {};
+    let skipCompaction = false;
     const sessionID = requireToolSessionId(context, COMPACTION_TOOL_NAME);
 
     const hasSessionGet = typeof ctx?.session?.get === 'function';
@@ -1140,6 +1159,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           mode: 'manual',
           gate,
           autoStart: false,
+          skipCompaction,
           ...sliceDirectiveFields,
         }),
       };
@@ -1159,6 +1179,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           mode: 'manual',
           gate,
           autoStart: false,
+          skipCompaction,
           ...sliceDirectiveFields,
         }),
       };
@@ -1175,6 +1196,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           mode: 'manual',
           gate,
           autoStart: false,
+          skipCompaction,
           ...sliceDirectiveFields,
         }),
       };
@@ -1192,7 +1214,12 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           `[sowa] repository root is unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
         );
         return {
-          content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }),
+          content: buildCompactionDirective({
+            mode: 'manual',
+            gate,
+            autoStart: false,
+            skipCompaction,
+          }),
         };
       }
       try {
@@ -1200,6 +1227,16 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
         throw new Error(`${COMPACTION_TOOL_NAME} rejected plan_path: ${detail}`);
+      }
+      const taskCount = countPlanTasks(resolved.root, normalizedPlanPath);
+      if (taskCount === null) {
+        warnCompaction(
+          logger,
+          `[sowa] failed to count plan tasks for ${COMPACTION_TOOL_NAME}; using the normal compaction path`,
+        );
+        skipCompaction = false;
+      } else {
+        skipCompaction = shouldSkipPlanCompaction(taskCount);
       }
     } else {
       if (!isNonEmptyString(resolved.root)) {
@@ -1212,6 +1249,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
             mode: 'manual',
             gate,
             autoStart: false,
+            skipCompaction,
             ...sliceDirectiveFields,
           }),
         };
@@ -1231,6 +1269,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           mode,
           gate,
           autoStart,
+          skipCompaction,
           ...sliceDirectiveFields,
         }),
       };
@@ -1246,6 +1285,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           mode: 'manual',
           gate,
           autoStart: false,
+          skipCompaction,
           ...sliceDirectiveFields,
         }),
       };
@@ -1256,7 +1296,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         sessionID,
         gate,
         ...(gate === 'plan_ready'
-          ? { planPath: normalizedPlanPath }
+          ? { planPath: normalizedPlanPath, skipCompaction }
           : {
               stageId: sliceContext.stageId,
               sliceId: sliceContext.sliceId,
@@ -1273,6 +1313,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         mode: 'auto',
         gate,
         autoStart,
+        skipCompaction,
         ...sliceDirectiveFields,
       }),
     };

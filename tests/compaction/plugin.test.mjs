@@ -41,6 +41,27 @@ const offSliceDirective = () =>
 const autoSliceDirective = () =>
   `${sliceTransition()} Compaction mode is auto: SOWA will compact context automatically after this turn and then start a new turn to brainstorm and deeply explore next slice ${NEXT_SLICE_ID}. Stop now: produce only the slice completion report, do not start brainstorming or any execution in this turn, and wait.`;
 
+const manualPlanDirective = () =>
+  "Compaction mode is manual: stop the current turn now and tell the owner to compact context manually, then wait for the owner's next message.";
+
+const offPlanDirective = () =>
+  "Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.";
+
+const autoPlanDirective = () =>
+  "Compaction mode is auto: SOWA will compact context automatically after this turn and before the next model call or waiting prompts. Stop now and wait for the owner's next instruction; no execution will start automatically.";
+
+const autoExecPlanDirective = () =>
+  'Compaction mode is auto with automatic execution enabled: SOWA will compact context and then start execution automatically after this turn completes. In this turn only produce the stop-gate report and do not start execution now.';
+
+const manualSkipPlanDirective = () =>
+  "Compaction is skipped for this 1-2 task plan: stop the current turn now, report the saved plan path, task count, and route, and wait for the owner's next message to start execution.";
+
+const autoSkipPlanDirective = () =>
+  "Compaction is skipped for this 1-2 task plan: stop now, produce only the stop-gate report, end the turn, and wait for the owner's next instruction; no execution will start automatically.";
+
+const autoExecSkipPlanDirective = () =>
+  'Compaction is skipped for this 1-2 task plan with automatic execution enabled: SOWA will start execution automatically in a new turn after this turn completes. In this turn only produce the stop-gate report and do not start execution now.';
+
 const makeTempDir = (t, prefix) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() =>
@@ -160,7 +181,9 @@ const compactionStarted = (sessionID, inputID, directory) => {
 const createHarness = async (t, options = {}) => {
   const repo = options.repo ?? makeTempDir(t, 'sowa-compaction-plugin-');
   if (options.config !== undefined) writeConfig(repo, options.config);
-  if (options.planPath) writeRepoFile(repo, options.planPath, '# plan\n');
+  if (options.planPath) {
+    writeRepoFile(repo, options.planPath, options.planContent ?? '# plan\n');
+  }
   if (options.stageFraming) {
     writeStageFraming(
       repo,
@@ -187,39 +210,45 @@ const createHarness = async (t, options = {}) => {
     ...(options.parentID ? { parentID: options.parentID } : {}),
   };
 
+  const sessionApi = {
+    hook: async (name, fn) => {
+      if (!hooks.has(name)) hooks.set(name, []);
+      hooks.get(name).push(fn);
+    },
+    get: async ({ sessionID: requested }) => {
+      if (options.getSession) return options.getSession(requested);
+      if (options.sessions && options.sessions[requested]) {
+        return options.sessions[requested];
+      }
+      if (requested === defaultSession.id) return defaultSession;
+      return {
+        id: requested,
+        location: { directory: options.sessionDirectory ?? repo },
+      };
+    },
+  };
+  if (!options.omitCompact) {
+    sessionApi.compact = async (args) => {
+      compactCalls.push(args);
+      if (options.compact) return options.compact(args);
+      return { id: options.requestId ?? 'req-1' };
+    };
+  }
+  if (!options.omitPrompt) {
+    sessionApi.prompt = async (args) => {
+      promptCalls.push(args);
+      if (options.prompt) return options.prompt(args);
+      return {};
+    };
+  }
+
   const ctx = {
     agent: {
       transform: async (fn) => {
         fn({ add: (agent) => registeredAgents.push(agent.id) });
       },
     },
-    session: {
-      hook: async (name, fn) => {
-        if (!hooks.has(name)) hooks.set(name, []);
-        hooks.get(name).push(fn);
-      },
-      get: async ({ sessionID: requested }) => {
-        if (options.getSession) return options.getSession(requested);
-        if (options.sessions && options.sessions[requested]) {
-          return options.sessions[requested];
-        }
-        if (requested === defaultSession.id) return defaultSession;
-        return {
-          id: requested,
-          location: { directory: options.sessionDirectory ?? repo },
-        };
-      },
-      compact: async (args) => {
-        compactCalls.push(args);
-        if (options.compact) return options.compact(args);
-        return { id: options.requestId ?? 'req-1' };
-      },
-      prompt: async (args) => {
-        promptCalls.push(args);
-        if (options.prompt) return options.prompt(args);
-        return {};
-      },
-    },
+    session: sessionApi,
   };
 
   if (!options.noTool) {
@@ -1310,4 +1339,336 @@ test('event subscription failure clears pending state on the controller', async 
   assert.equal(controller.size(), 0);
   assert.equal(controller.canAutomate(), false);
   assert.ok(warnings.some((line) => /subscription failed/i.test(line)));
+});
+
+test('buildCompactionDirective returns exact skip and non-skip plan_ready directives', () => {
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'manual',
+      gate: 'plan_ready',
+      autoStart: false,
+      skipCompaction: true,
+    }),
+    manualSkipPlanDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'off',
+      gate: 'plan_ready',
+      autoStart: false,
+      skipCompaction: true,
+    }),
+    offPlanDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'auto',
+      gate: 'plan_ready',
+      autoStart: false,
+      skipCompaction: true,
+    }),
+    autoSkipPlanDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'auto',
+      gate: 'plan_ready',
+      autoStart: true,
+      skipCompaction: true,
+    }),
+    autoExecSkipPlanDirective(),
+  );
+
+  assert.equal(
+    buildCompactionDirective({ mode: 'manual', gate: 'plan_ready', autoStart: false }),
+    manualPlanDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({ mode: 'off', gate: 'plan_ready', autoStart: false }),
+    offPlanDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({ mode: 'auto', gate: 'plan_ready', autoStart: false }),
+    autoPlanDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({ mode: 'auto', gate: 'plan_ready', autoStart: true }),
+    autoExecPlanDirective(),
+  );
+
+  const sliceContext = {
+    stageId: STAGE_ID,
+    sliceId: SLICE_ID,
+    nextSliceId: NEXT_SLICE_ID,
+  };
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'manual',
+      gate: 'slice_pass',
+      autoStart: false,
+      ...sliceContext,
+    }),
+    manualSliceDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'off',
+      gate: 'slice_pass',
+      autoStart: false,
+      ...sliceContext,
+    }),
+    offSliceDirective(),
+  );
+  assert.equal(
+    buildCompactionDirective({
+      mode: 'auto',
+      gate: 'slice_pass',
+      autoStart: false,
+      ...sliceContext,
+    }),
+    autoSliceDirective(),
+  );
+});
+
+test('sowa_compact manual mode skips compaction for a one-task plan without pending state', async (t) => {
+  const h = await createHarness(t, {
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: Only\n',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, manualSkipPlanDirective());
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+  assert.deepEqual(h.warnings, []);
+});
+
+test('sowa_compact off mode returns the off directive for a two-task plan without pending state', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'off' } },
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: A\n\n### Task 2: B\n',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, offPlanDirective());
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+});
+
+test('sowa_compact auto small plan with auto_start false records skip pending and honors later policy change', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: false } },
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: A\n',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, autoSkipPlanDirective());
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+
+  writeConfig(h.repo, { compaction: { mode: 'auto' }, execution: { auto_start: true } });
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls[0], {
+    sessionID: 'session-1',
+    text: buildAutoExecutePrompt(PLAN_PATH, { compactionSkipped: true }),
+    metadata: {
+      source: AUTO_EXECUTE_METADATA_SOURCE,
+      gate: 'plan_ready',
+      plan_path: PLAN_PATH,
+    },
+    delivery: 'steer',
+    resume: true,
+  });
+  assert.deepEqual(h.warnings, []);
+});
+
+test('sowa_compact auto small plan with auto_start true injects one skipped prompt without compacting', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: A\n\n### Task 2: B\n',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, autoExecSkipPlanDirective());
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls[0], {
+    sessionID: 'session-1',
+    text: buildAutoExecutePrompt(PLAN_PATH, { compactionSkipped: true }),
+    metadata: {
+      source: AUTO_EXECUTE_METADATA_SOURCE,
+      gate: 'plan_ready',
+      plan_path: PLAN_PATH,
+    },
+    delivery: 'steer',
+    resume: true,
+  });
+  assert.deepEqual(h.warnings, []);
+});
+
+test('sowa_compact keeps the normal compacted path for a three-task plan', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: A\n\n### Task 2: B\n\n### Task 3: C\n',
+    requestId: 'req-3',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, autoExecPlanDirective());
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 1);
+  assert.deepEqual(h.compactCalls[0], { sessionID: 'session-1' });
+
+  h.emit(compactionStarted('session-1', 'req-3', h.repo));
+  await flush();
+  h.emit(makeEvent('session.compaction.ended', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls[0], {
+    sessionID: 'session-1',
+    text: buildAutoExecutePrompt(PLAN_PATH),
+    metadata: {
+      source: AUTO_EXECUTE_METADATA_SOURCE,
+      gate: 'plan_ready',
+      plan_path: PLAN_PATH,
+    },
+    delivery: 'steer',
+    resume: true,
+  });
+});
+
+test('sowa_compact keeps the normal compacted path for a plan with zero task headings', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+    planPath: PLAN_PATH,
+    requestId: 'req-zero',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, autoExecPlanDirective());
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 1);
+
+  h.emit(compactionStarted('session-1', 'req-zero', h.repo));
+  await flush();
+  h.emit(makeEvent('session.compaction.ended', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.promptCalls[0].text, buildAutoExecutePrompt(PLAN_PATH));
+});
+
+test('sowa_compact small-plan capability fallback returns manual skip directive without pending state', async (t) => {
+  const scenarios = [
+    { label: 'noEvent', options: { noEvent: true }, canEmit: false },
+    { label: 'omitCompact', options: { omitCompact: true }, canEmit: true },
+    { label: 'omitPrompt', options: { omitPrompt: true }, canEmit: true },
+  ];
+
+  for (const scenario of scenarios) {
+    const h = await createHarness(t, {
+      ...scenario.options,
+      config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+      planPath: PLAN_PATH,
+      planContent: '# Plan\n\n### Task 1: A\n',
+    });
+    const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+    assert.equal(directive, manualSkipPlanDirective(), scenario.label);
+    assert.ok(
+      h.warnings.some(
+        (line) =>
+          /^\[sowa\]/.test(line) && /unavailable/i.test(line) && /manual/i.test(line),
+      ),
+      scenario.label,
+    );
+    if (scenario.canEmit) {
+      h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+      await flush();
+      assert.equal(
+        h.warnings.some((line) => /pending gate cleared/i.test(line)),
+        false,
+        scenario.label,
+      );
+    }
+    assert.equal(h.compactCalls.length, 0, scenario.label);
+    assert.equal(h.promptCalls.length, 0, scenario.label);
+  }
+});
+
+test('sowa_compact warns and keeps the normal path when plan task counting fails to read', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: A\n',
+    requestId: 'req-read-fail',
+  });
+  const planFile = path.resolve(h.repo, ...PLAN_PATH.split('/'));
+  const originalReadFileSync = fs.readFileSync;
+  fs.readFileSync = function patchedReadFileSync(filePath, ...rest) {
+    if (path.resolve(String(filePath)) === planFile) {
+      throw new Error('read exploded');
+    }
+    return originalReadFileSync.call(this, filePath, ...rest);
+  };
+  let directive;
+  try {
+    directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+  }
+
+  assert.equal(directive, autoExecPlanDirective());
+  assert.ok(
+    h.warnings.some((line) => /^\[sowa\]/.test(line) && /plan tasks/i.test(line)),
+  );
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 1);
+
+  h.emit(compactionStarted('session-1', 'req-read-fail', h.repo));
+  await flush();
+  h.emit(makeEvent('session.compaction.ended', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.promptCalls[0].text, buildAutoExecutePrompt(PLAN_PATH));
+});
+
+test('owner prompt hook cancels a pending skipped gate before execution.succeeded', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: true } },
+    planPath: PLAN_PATH,
+    planContent: '# Plan\n\n### Task 1: A\n',
+  });
+  const directive = await h.execute({ gate: 'plan_ready', plan_path: PLAN_PATH });
+  assert.equal(directive, autoExecSkipPlanDirective());
+  assert.ok(h.hooks.has('prompt'));
+
+  await h.hooks.get('prompt')[0]({ sessionID: 'session-1' });
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+  assert.ok(h.warnings.some((line) => /owner prompt admitted/i.test(line)));
 });
