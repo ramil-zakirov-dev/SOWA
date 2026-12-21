@@ -6,13 +6,20 @@ import path from 'node:path';
 import {
   AUTO_EXECUTE_METADATA_SOURCE,
   COMPACTION_EVENT_TYPES,
+  NEXT_SLICE_BRAINSTORM_METADATA_SOURCE,
   PENDING_MAX,
   PENDING_TTL_MS,
   buildAutoExecutePrompt,
+  buildNextSlicePrompt,
   createCompactionController,
 } from '../../scripts/compaction/controller.mjs';
 
 const PLAN_PATH = 'docs/superpowers/plans/2026-12-21-workflow-compaction-autostart.md';
+const SLICE_CONTEXT = {
+  stageId: 'stage-1',
+  sliceId: 'S1',
+  nextSliceId: 'S2',
+};
 
 const deferred = () => {
   let resolve;
@@ -144,6 +151,9 @@ const compactionFailed = (sessionID, directory = '/repo') =>
 
 const registerPending = (h, sessionID = 'session-1', gate = 'plan_ready', planPath = PLAN_PATH) => {
   h.controller.setSubscriptionActive(true);
+  if (gate === 'slice_pass') {
+    return h.controller.registerGate({ sessionID, gate, ...SLICE_CONTEXT });
+  }
   return h.controller.registerGate({ sessionID, gate, planPath });
 };
 
@@ -160,7 +170,7 @@ const toCorrelated = async (h, sessionID = 'session-1', options = {}) => {
   );
 };
 
-test('exports compaction event types, pending limits, and auto-execute prompt builder', () => {
+test('exports compaction event types, pending limits, and prompt builders', () => {
   assert.deepEqual(COMPACTION_EVENT_TYPES, [
     'session.execution.started',
     'session.execution.succeeded',
@@ -176,6 +186,29 @@ test('exports compaction event types, pending limits, and auto-execute prompt bu
   assert.equal(
     buildAutoExecutePrompt(PLAN_PATH),
     `SOWA: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+  );
+  assert.equal(NEXT_SLICE_BRAINSTORM_METADATA_SOURCE, 'sowa.next_slice_brainstorm');
+  assert.equal(
+    buildNextSlicePrompt({ stageId: 'stage-1', sliceId: 'S1', nextSliceId: 'S2' }),
+    'SOWA: slice S1 completed successfully in stage stage-1. Begin brainstorming and deep exploration of next slice S2 from docs/superpowers/stages/stage-1-framing.md, following the SOWA workflow rules.',
+  );
+  assert.throws(() => buildNextSlicePrompt(), /stageId/);
+  for (const missing of ['stageId', 'sliceId', 'nextSliceId']) {
+    const input = { stageId: 'stage-1', sliceId: 'S1', nextSliceId: 'S2' };
+    delete input[missing];
+    assert.throws(() => buildNextSlicePrompt(input), new RegExp(missing));
+  }
+  assert.throws(
+    () => buildNextSlicePrompt({ stageId: '', sliceId: 'S1', nextSliceId: 'S2' }),
+    /stageId/,
+  );
+  assert.throws(
+    () => buildNextSlicePrompt({ stageId: 'stage-1', sliceId: 42, nextSliceId: 'S2' }),
+    /sliceId/,
+  );
+  assert.throws(
+    () => buildNextSlicePrompt({ stageId: 'stage-1', sliceId: 'S1', nextSliceId: '   ' }),
+    /nextSliceId/,
   );
 });
 
@@ -221,20 +254,53 @@ test('registerGate stores awaiting_turn_end entries and overwrites with a warnin
     phase: 'awaiting_turn_end',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: null,
     correlated: false,
   });
   assert.equal(h.controller.size(), 1);
   assert.equal(h.controller.inspect('missing-session'), null);
 
-  h.controller.registerGate({ sessionID: 'session-2', gate: 'slice_pass' });
+  h.controller.registerGate({
+    sessionID: 'session-2',
+    gate: 'slice_pass',
+    stageId: 'stage-1',
+    sliceId: 'S1',
+    nextSliceId: 'S2',
+  });
   assert.deepEqual(h.controller.inspect('session-2'), {
     phase: 'awaiting_turn_end',
     gate: 'slice_pass',
     planPath: null,
+    stageId: 'stage-1',
+    sliceId: 'S1',
+    nextSliceId: 'S2',
     requestId: null,
     correlated: false,
   });
+  assert.throws(
+    () => h.controller.registerGate({ sessionID: 'session-3', gate: 'slice_pass' }),
+    /stageId/,
+  );
+  for (const missing of ['stageId', 'sliceId', 'nextSliceId']) {
+    const sliceContext = { ...SLICE_CONTEXT };
+    delete sliceContext[missing];
+    assert.throws(
+      () =>
+        h.controller.registerGate({
+          sessionID: 'session-missing',
+          gate: 'slice_pass',
+          ...sliceContext,
+        }),
+      new RegExp(missing),
+    );
+  }
+  assert.throws(
+    () => h.controller.registerGate({ sessionID: 'session-no-plan', gate: 'plan_ready' }),
+    /planPath/,
+  );
 
   h.controller.registerGate({
     sessionID: 'session-1',
@@ -247,6 +313,9 @@ test('registerGate stores awaiting_turn_end entries and overwrites with a warnin
     phase: 'awaiting_turn_end',
     gate: 'plan_ready',
     planPath: 'docs/plans/replacement.md',
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: null,
     correlated: false,
   });
@@ -333,6 +402,9 @@ test('execution.succeeded re-reads policy from event location and requests compa
     phase: 'awaiting_compaction',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: 'req-1',
     correlated: false,
   });
@@ -397,6 +469,9 @@ test('compaction.started correlates only an exact inputID match', async () => {
     phase: 'awaiting_compaction',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: 'req-1',
     correlated: false,
   });
@@ -407,6 +482,9 @@ test('compaction.started correlates only an exact inputID match', async () => {
     phase: 'correlated',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: 'req-1',
     correlated: true,
   });
@@ -441,6 +519,9 @@ test('early started events are buffered while compact is unresolved and reconcil
     phase: 'requesting',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: null,
     correlated: false,
   });
@@ -452,6 +533,9 @@ test('early started events are buffered while compact is unresolved and reconcil
     phase: 'correlated',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: 'req-early',
     correlated: true,
   });
@@ -546,7 +630,7 @@ test('correlated ended clears pending, re-reads policy from event location, and 
   assert.equal(h.promptCalls.length, 1);
 });
 
-test('ended does not prompt when autoStart is false, gate is slice_pass, or mode changed', async () => {
+test('ended does not prompt when autoStart is false for plan_ready or mode changed', async () => {
   const autoStartOff = makeHarness({
     policy: { mode: 'auto', method: 'host', autoStart: false },
   });
@@ -555,20 +639,353 @@ test('ended does not prompt when autoStart is false, gate is slice_pass, or mode
   assert.equal(autoStartOff.controller.inspect('session-1'), null);
   assert.equal(autoStartOff.promptCalls.length, 0);
 
-  const slicePass = makeHarness();
-  await toCorrelated(slicePass, 'session-1', { gate: 'slice_pass' });
-  slicePass.controller.handleEvent(compactionEnded('session-1'));
-  assert.equal(slicePass.controller.inspect('session-1'), null);
-  assert.equal(slicePass.promptCalls.length, 0);
-
   for (const mode of ['manual', 'off']) {
-    const changed = makeHarness();
-    await toCorrelated(changed, 'session-1');
-    changed.policyState.value = { mode, method: 'host', autoStart: false };
-    changed.controller.handleEvent(compactionEnded('session-1'));
-    assert.equal(changed.controller.inspect('session-1'), null, mode);
-    assert.equal(changed.promptCalls.length, 0, mode);
+    for (const gate of ['plan_ready', 'slice_pass']) {
+      const changed = makeHarness();
+      await toCorrelated(changed, 'session-1', { gate });
+      changed.policyState.value = { mode, method: 'host', autoStart: false };
+      changed.controller.handleEvent(compactionEnded('session-1'));
+      assert.equal(changed.controller.inspect('session-1'), null, `${mode} ${gate}`);
+      assert.equal(changed.promptCalls.length, 0, `${mode} ${gate}`);
+    }
   }
+});
+
+test('ended injects one next-slice prompt for auto slice_pass regardless of autoStart', async () => {
+  for (const autoStart of [false, true]) {
+    const h = makeHarness({
+      policy: { mode: 'auto', method: 'host', autoStart },
+    });
+    await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+    h.controller.handleEvent(compactionEnded('session-1'));
+
+    assert.deepEqual(
+      h.promptCalls,
+      [
+        {
+          sessionID: 'session-1',
+          text: buildNextSlicePrompt({
+            stageId: 'stage-1',
+            sliceId: 'S1',
+            nextSliceId: 'S2',
+          }),
+          metadata: {
+            source: NEXT_SLICE_BRAINSTORM_METADATA_SOURCE,
+            gate: 'slice_pass',
+            stage_id: 'stage-1',
+            slice_id: 'S1',
+            next_slice_id: 'S2',
+          },
+          delivery: 'steer',
+          resume: true,
+        },
+      ],
+      String(autoStart),
+    );
+    assert.deepEqual(h.snapshotsAtPrompt, [null], String(autoStart));
+    assert.equal(h.controller.inspect('session-1'), null, String(autoStart));
+    assert.deepEqual(h.warnings, [], String(autoStart));
+
+    h.controller.handleEvent(compactionEnded('session-1'));
+    assert.equal(h.promptCalls.length, 1, String(autoStart));
+  }
+});
+
+test('owner cancel during finalizing async policy read prevents injection', async (t) => {
+  const directory = makeTempDir(t);
+  const lookup = deferred();
+  const h = makeHarness({
+    sessionDirectory: directory,
+    getSession: () => lookup.promise,
+  });
+  await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+
+  assert.deepEqual(h.controller.inspect('session-1'), {
+    phase: 'finalizing',
+    gate: 'slice_pass',
+    planPath: null,
+    stageId: 'stage-1',
+    sliceId: 'S1',
+    nextSliceId: 'S2',
+    requestId: 'req-1',
+    correlated: true,
+  });
+
+  assert.equal(h.controller.cancelPending('session-1', 'owner prompt admitted'), true);
+  assert.equal(h.controller.inspect('session-1'), null);
+
+  lookup.resolve({ data: { id: 'session-1', location: { directory } } });
+  await flush();
+  await flush();
+
+  assert.equal(h.promptCalls.length, 0);
+  assert.equal(h.controller.inspect('session-1'), null);
+});
+
+test('duplicate ended during finalizing is ignored and policy resolution injects once', async (t) => {
+  const directory = makeTempDir(t);
+  const lookup = deferred();
+  const h = makeHarness({
+    sessionDirectory: directory,
+    getSession: () => lookup.promise,
+  });
+  await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'finalizing');
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  h.controller.handleEvent(compactionEnded('session-1', '/repo'));
+  assert.equal(h.sessionGetCalls.length, 1);
+  assert.equal(h.promptCalls.length, 0);
+  assert.equal(h.controller.inspect('session-1').phase, 'finalizing');
+
+  lookup.resolve({ data: { id: 'session-1', location: { directory } } });
+  await flush();
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls[0], {
+    sessionID: 'session-1',
+    text: buildNextSlicePrompt({
+      stageId: 'stage-1',
+      sliceId: 'S1',
+      nextSliceId: 'S2',
+    }),
+    metadata: {
+      source: NEXT_SLICE_BRAINSTORM_METADATA_SOURCE,
+      gate: 'slice_pass',
+      stage_id: 'stage-1',
+      slice_id: 'S1',
+      next_slice_id: 'S2',
+    },
+    delivery: 'steer',
+    resume: true,
+  });
+  assert.deepEqual(h.snapshotsAtPrompt, [null]);
+  assert.equal(h.controller.inspect('session-1'), null);
+
+  h.controller.handleEvent(compactionEnded('session-1', '/repo'));
+  await flush();
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('execution and compaction failures during finalizing clear pending and prevent late injection', async (t) => {
+  const eventFactories = {
+    'session.execution.started': (sessionID) =>
+      executionEvent('session.execution.started', sessionID),
+    'session.execution.failed': (sessionID) =>
+      executionEvent('session.execution.failed', sessionID),
+    'session.execution.interrupted': (sessionID) =>
+      executionEvent('session.execution.interrupted', sessionID),
+    'session.compaction.failed': (sessionID) => compactionFailed(sessionID),
+  };
+
+  for (const [label, makeEvent] of Object.entries(eventFactories)) {
+    const directory = makeTempDir(t);
+    const lookup = deferred();
+    const h = makeHarness({
+      sessionDirectory: directory,
+      getSession: () => lookup.promise,
+    });
+    await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+    h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+    assert.equal(h.controller.inspect('session-1').phase, 'finalizing', label);
+
+    h.controller.handleEvent(makeEvent('session-1'));
+
+    assert.equal(h.controller.inspect('session-1'), null, label);
+    assert.equal(h.controller.size(), 0, label);
+    assert.ok(h.warnings.some((w) => /^\[sowa\]/.test(w)), label);
+
+    lookup.resolve({ data: { id: 'session-1', location: { directory } } });
+    await flush();
+    await flush();
+
+    assert.equal(h.promptCalls.length, 0, label);
+    assert.equal(h.controller.inspect('session-1'), null, label);
+  }
+});
+
+test('policy change to manual or off during finalizing async read clears pending without prompt', async (t) => {
+  for (const mode of ['manual', 'off']) {
+    const directory = makeTempDir(t);
+    const lookup = deferred();
+    const h = makeHarness({
+      sessionDirectory: directory,
+      getSession: () => lookup.promise,
+    });
+    await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+    h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+    h.policyState.value = { mode, method: 'host', autoStart: false };
+
+    lookup.resolve({ data: { id: 'session-1', location: { directory } } });
+    await flush();
+    await flush();
+
+    assert.equal(h.promptCalls.length, 0, mode);
+    assert.equal(h.controller.inspect('session-1'), null, mode);
+    assert.deepEqual(h.warnings, [], mode);
+  }
+});
+
+test('dispose and subscription deactivation during finalizing prevent late prompt injection', async (t) => {
+  const disposeDirectory = makeTempDir(t);
+  const disposeLookup = deferred();
+  const disposed = makeHarness({
+    sessionDirectory: disposeDirectory,
+    getSession: () => disposeLookup.promise,
+  });
+  await toCorrelated(disposed, 'session-1', { gate: 'slice_pass' });
+  disposed.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  assert.equal(disposed.controller.inspect('session-1').phase, 'finalizing');
+
+  disposed.controller.dispose();
+  assert.equal(disposed.controller.inspect('session-1'), null);
+  assert.equal(disposed.controller.size(), 0);
+
+  disposeLookup.resolve({
+    data: { id: 'session-1', location: { directory: disposeDirectory } },
+  });
+  await flush();
+  await flush();
+  assert.equal(disposed.promptCalls.length, 0);
+  assert.equal(disposed.controller.inspect('session-1'), null);
+
+  const inactiveDirectory = makeTempDir(t);
+  const inactiveLookup = deferred();
+  const inactive = makeHarness({
+    sessionDirectory: inactiveDirectory,
+    getSession: () => inactiveLookup.promise,
+  });
+  await toCorrelated(inactive, 'session-1', { gate: 'slice_pass' });
+  inactive.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  assert.equal(inactive.controller.inspect('session-1').phase, 'finalizing');
+
+  inactive.controller.setSubscriptionActive(false);
+  assert.equal(inactive.controller.inspect('session-1'), null);
+  assert.equal(inactive.controller.size(), 0);
+  assert.ok(inactive.warnings.some((w) => /cleared 1 pending/i.test(w)));
+
+  inactiveLookup.resolve({
+    data: { id: 'session-1', location: { directory: inactiveDirectory } },
+  });
+  await flush();
+  await flush();
+  assert.equal(inactive.promptCalls.length, 0);
+  assert.equal(inactive.controller.inspect('session-1'), null);
+});
+
+test('policy read failure during finalizing clears pending with a warning and never injects', async (t) => {
+  const directory = makeTempDir(t);
+  const lookup = deferred();
+  const h = makeHarness({
+    sessionDirectory: directory,
+    getSession: () => lookup.promise,
+  });
+  await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'finalizing');
+
+  lookup.reject(new Error('session lookup exploded'));
+  await flush();
+  await flush();
+
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.controller.size(), 0);
+  assert.equal(h.promptCalls.length, 0);
+  assert.ok(
+    h.warnings.some((w) => /^\[sowa\]/.test(w) && /session lookup exploded/.test(w)),
+  );
+
+  let failPolicy = false;
+  const policyDirectory = makeTempDir(t);
+  const policyLookup = deferred();
+  const policyFailure = makeHarness({
+    sessionDirectory: policyDirectory,
+    getSession: () => policyLookup.promise,
+    resolvePolicy: (dir) => {
+      if (failPolicy) throw new Error('late policy exploded');
+      return {
+        root: dir,
+        policy: { mode: 'auto', method: 'host', autoStart: true },
+        fallback: false,
+      };
+    },
+  });
+  await toCorrelated(policyFailure, 'session-1', { gate: 'slice_pass' });
+  policyFailure.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  failPolicy = true;
+  policyLookup.resolve({
+    data: { id: 'session-1', location: { directory: policyDirectory } },
+  });
+  await flush();
+  await flush();
+
+  assert.equal(policyFailure.controller.inspect('session-1'), null);
+  assert.equal(policyFailure.promptCalls.length, 0);
+  assert.ok(policyFailure.warnings.some((w) => /late policy exploded/.test(w)));
+});
+
+test('prompt rejection during finalizing warns once, clears pending, and does not retry', async (t) => {
+  const directory = makeTempDir(t);
+  const lookup = deferred();
+  const h = makeHarness({
+    sessionDirectory: directory,
+    getSession: () => lookup.promise,
+    prompt: () => Promise.reject(new Error('slice prompt exploded')),
+  });
+  await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+  assert.equal(h.controller.inspect('session-1').phase, 'finalizing');
+
+  lookup.resolve({ data: { id: 'session-1', location: { directory } } });
+  await flush();
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.snapshotsAtPrompt, [null]);
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.warnings.filter((w) => /slice prompt exploded/.test(w)).length, 1);
+
+  h.controller.handleEvent(compactionEnded('session-1', '/repo'));
+  await flush();
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.warnings.filter((w) => /slice prompt exploded/.test(w)).length, 1);
+});
+
+test('sync prompt throw during finalizing warns once, clears pending, and does not retry', async (t) => {
+  const directory = makeTempDir(t);
+  const lookup = deferred();
+  const h = makeHarness({
+    sessionDirectory: directory,
+    getSession: () => lookup.promise,
+    prompt: () => {
+      throw new Error('sync slice prompt boom');
+    },
+  });
+  await toCorrelated(h, 'session-1', { gate: 'slice_pass' });
+
+  h.controller.handleEvent(compactionEndedWithoutLocation('session-1'));
+
+  lookup.resolve({ data: { id: 'session-1', location: { directory } } });
+  await flush();
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.warnings.filter((w) => /sync slice prompt boom/.test(w)).length, 1);
+
+  h.controller.handleEvent(compactionEnded('session-1', '/repo'));
+  await flush();
+  assert.equal(h.promptCalls.length, 1);
 });
 
 test('compaction.failed clears correlated pending state with a warning', async () => {
@@ -680,6 +1097,9 @@ test('execution.started from the compaction wake does not cancel awaiting_compac
     phase: 'awaiting_compaction',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: 'req-1',
     correlated: false,
   });
@@ -739,6 +1159,9 @@ test('host auto-compaction while awaiting_turn_end and events for other sessions
     phase: 'awaiting_turn_end',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: null,
     correlated: false,
   });
@@ -753,6 +1176,9 @@ test('host auto-compaction while awaiting_turn_end and events for other sessions
     phase: 'awaiting_turn_end',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: null,
     correlated: false,
   });
@@ -968,6 +1394,9 @@ test('execution.succeeded without event location resolves session directory and 
     phase: 'awaiting_compaction',
     gate: 'plan_ready',
     planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
     requestId: 'req-1',
     correlated: false,
   });

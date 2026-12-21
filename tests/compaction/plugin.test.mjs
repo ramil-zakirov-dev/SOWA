@@ -14,7 +14,9 @@ import {
 import {
   AUTO_EXECUTE_METADATA_SOURCE,
   COMPACTION_EVENT_TYPES,
+  NEXT_SLICE_BRAINSTORM_METADATA_SOURCE,
   buildAutoExecutePrompt,
+  buildNextSlicePrompt,
   createCompactionController,
 } from '../../scripts/compaction/controller.mjs';
 
@@ -1062,6 +1064,95 @@ test('auto flow correlates compaction events and injects one execution prompt af
   h.emit(makeEvent('session.compaction.ended', 'session-1', h.repo));
   await flush();
   assert.equal(h.promptCalls.length, 1);
+});
+
+test('auto flow correlates compaction events and injects one next-slice brainstorm prompt after slice_pass compaction', async (t) => {
+  const h = await createHarness(t, {
+    config: { compaction: { mode: 'auto' }, execution: { auto_start: false } },
+    stageFraming: true,
+    requestId: 'req-slice-42',
+  });
+  const directive = await h.execute({
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  });
+  assert.equal(directive, autoSliceDirective());
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 0);
+
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.compactCalls.length, 1);
+  assert.deepEqual(h.compactCalls[0], { sessionID: 'session-1' });
+
+  h.emit(compactionStarted('session-1', 'req-slice-42', h.repo));
+  await flush();
+  h.emit(makeEvent('session.compaction.ended', 'session-1', h.repo));
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls[0], {
+    sessionID: 'session-1',
+    text: buildNextSlicePrompt({
+      stageId: STAGE_ID,
+      sliceId: SLICE_ID,
+      nextSliceId: NEXT_SLICE_ID,
+    }),
+    metadata: {
+      source: NEXT_SLICE_BRAINSTORM_METADATA_SOURCE,
+      gate: 'slice_pass',
+      stage_id: STAGE_ID,
+      slice_id: SLICE_ID,
+      next_slice_id: NEXT_SLICE_ID,
+    },
+    delivery: 'steer',
+    resume: true,
+  });
+
+  h.emit(makeEvent('session.compaction.ended', 'session-1', h.repo));
+  await flush();
+  assert.equal(h.promptCalls.length, 1);
+});
+
+test('owner prompt hook during finalizing async policy read prevents next-slice injection', async (t) => {
+  const repo = makeTempDir(t, 'sowa-compaction-finalizing-');
+  let resolveLookup;
+  const lookupPromise = new Promise((resolve) => {
+    resolveLookup = resolve;
+  });
+  let deferLookup = false;
+  const h = await createHarness(t, {
+    repo,
+    config: { compaction: { mode: 'auto' } },
+    stageFraming: true,
+    getSession: async (requested) => {
+      if (deferLookup) return lookupPromise;
+      return { id: requested, location: { directory: repo } };
+    },
+  });
+  await h.execute({
+    gate: 'slice_pass',
+    stage_id: STAGE_ID,
+    slice_id: SLICE_ID,
+    next_slice_id: NEXT_SLICE_ID,
+  });
+  h.emit(makeEvent('session.execution.succeeded', 'session-1', repo));
+  await flush();
+  h.emit(compactionStarted('session-1', 'req-1', repo));
+  await flush();
+
+  deferLookup = true;
+  h.emit({ type: 'session.compaction.ended', data: { sessionID: 'session-1', reason: 'user' } });
+  await h.hooks.get('prompt')[0]({ sessionID: 'session-1' });
+
+  resolveLookup({ id: 'session-1', location: { directory: repo } });
+  await flush();
+  await flush();
+
+  assert.equal(h.promptCalls.length, 0);
+  assert.ok(h.warnings.some((line) => /owner prompt admitted/i.test(line)));
 });
 
 test('setup cleanup aborts subscription, stops loop, and disposes pending state', async (t) => {

@@ -15,6 +15,7 @@ export const COMPACTION_EVENT_TYPES = Object.freeze([
 export const PENDING_MAX = 256;
 export const PENDING_TTL_MS = 15 * 60 * 1000;
 export const AUTO_EXECUTE_METADATA_SOURCE = 'sowa.auto_execute';
+export const NEXT_SLICE_BRAINSTORM_METADATA_SOURCE = 'sowa.next_slice_brainstorm';
 
 const KNOWN_EVENT_TYPES = new Set(COMPACTION_EVENT_TYPES);
 const STARTED_BUFFER_MAX = 16;
@@ -41,6 +42,19 @@ export function buildAutoExecutePrompt(planPath) {
     throw new Error('buildAutoExecutePrompt requires a non-empty repository-relative plan path');
   }
   return `SOWA: context compaction completed. Execute the saved plan at ${planPath} now, following the SOWA workflow rules.`;
+}
+
+export function buildNextSlicePrompt({ stageId, sliceId, nextSliceId } = {}) {
+  if (!isNonEmptyString(stageId)) {
+    throw new Error('buildNextSlicePrompt requires a non-empty stageId');
+  }
+  if (!isNonEmptyString(sliceId)) {
+    throw new Error('buildNextSlicePrompt requires a non-empty sliceId');
+  }
+  if (!isNonEmptyString(nextSliceId)) {
+    throw new Error('buildNextSlicePrompt requires a non-empty nextSliceId');
+  }
+  return `SOWA: slice ${sliceId} completed successfully in stage ${stageId}. Begin brainstorming and deep exploration of next slice ${nextSliceId} from docs/superpowers/stages/${stageId}-framing.md, following the SOWA workflow rules.`;
 }
 
 export function createCompactionController(options = {}) {
@@ -110,8 +124,11 @@ export function createCompactionController(options = {}) {
     phase: record.phase,
     gate: record.gate,
     planPath: record.planPath ?? null,
+    stageId: record.stageId ?? null,
+    sliceId: record.sliceId ?? null,
+    nextSliceId: record.nextSliceId ?? null,
     requestId: record.requestId ?? null,
-    correlated: record.phase === 'correlated',
+    correlated: record.phase === 'correlated' || record.phase === 'finalizing',
   });
 
   const clearRecord = (sessionID, record, message) => {
@@ -148,7 +165,7 @@ export function createCompactionController(options = {}) {
     }
   };
 
-  const registerGate = ({ sessionID, gate, planPath } = {}) => {
+  const registerGate = ({ sessionID, gate, planPath, stageId, sliceId, nextSliceId } = {}) => {
     if (disposed) return null;
     if (!isNonEmptyString(sessionID)) {
       throw new Error('registerGate requires a non-empty sessionID');
@@ -158,6 +175,17 @@ export function createCompactionController(options = {}) {
     }
     if (gate === 'plan_ready' && !isNonEmptyString(planPath)) {
       throw new Error('registerGate requires a non-empty planPath for gate "plan_ready"');
+    }
+    if (gate === 'slice_pass') {
+      if (!isNonEmptyString(stageId)) {
+        throw new Error('registerGate requires a non-empty stageId for gate "slice_pass"');
+      }
+      if (!isNonEmptyString(sliceId)) {
+        throw new Error('registerGate requires a non-empty sliceId for gate "slice_pass"');
+      }
+      if (!isNonEmptyString(nextSliceId)) {
+        throw new Error('registerGate requires a non-empty nextSliceId for gate "slice_pass"');
+      }
     }
 
     pruneExpired();
@@ -173,6 +201,9 @@ export function createCompactionController(options = {}) {
       sessionID,
       gate,
       planPath: gate === 'plan_ready' ? planPath : null,
+      stageId: gate === 'slice_pass' ? stageId : null,
+      sliceId: gate === 'slice_pass' ? sliceId : null,
+      nextSliceId: gate === 'slice_pass' ? nextSliceId : null,
       phase: 'awaiting_turn_end',
       generation: nextGeneration(),
       createdAt: currentTime(),
@@ -467,6 +498,20 @@ export function createCompactionController(options = {}) {
     }
   };
 
+  const submitPrompt = (sessionID, payload, failureMessage) => {
+    let promptResult;
+    try {
+      const sessionApi = ctx.session;
+      promptResult = sessionApi.prompt.call(sessionApi, payload);
+    } catch (err) {
+      warn(`${failureMessage} for session "${sessionID}"`, err);
+      return;
+    }
+    Promise.resolve(promptResult).catch((err) => {
+      warn(`${failureMessage} for session "${sessionID}"`, err);
+    });
+  };
+
   const handleCompactionEnded = (event, sessionID) => {
     const record = pending.get(sessionID);
     if (!record) return;
@@ -479,57 +524,140 @@ export function createCompactionController(options = {}) {
       );
       return;
     }
+    if (record.phase === 'finalizing') return;
     if (record.phase !== 'correlated') return;
 
-    const { gate, planPath } = record;
-    pending.delete(sessionID);
-    invalidateRecord(record);
+    record.phase = 'finalizing';
+    record.generation = nextGeneration();
+    const token = record.generation;
+    const { gate, planPath, stageId, sliceId, nextSliceId } = record;
 
     const applyPolicy = (policy) => {
-      if (!policy || gate !== 'plan_ready' || policy.mode !== 'auto' || policy.autoStart !== true) {
-        return;
-      }
-      if (!isNonEmptyString(planPath)) return;
-      if (!canAutomate()) {
-        warn(
-          `automatic execution prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+      if (!isCurrent(sessionID, record, token) || record.phase !== 'finalizing') return;
+      if (!policy || typeof policy !== 'object') {
+        clearRecord(
+          sessionID,
+          record,
+          `failed to evaluate compaction policy after compaction for session "${sessionID}"`,
         );
         return;
       }
-
-      const payload = {
-        sessionID,
-        text: buildAutoExecutePrompt(planPath),
-        metadata: {
-          source: AUTO_EXECUTE_METADATA_SOURCE,
-          gate: 'plan_ready',
-          plan_path: planPath,
-        },
-        delivery: 'steer',
-        resume: true,
-      };
-
-      let promptResult;
-      try {
-        const sessionApi = ctx.session;
-        promptResult = sessionApi.prompt.call(sessionApi, payload);
-      } catch (err) {
-        warn(`failed to inject automatic execution prompt for session "${sessionID}"`, err);
+      if (policy.mode !== 'auto') {
+        clearRecord(sessionID, record, null);
         return;
       }
-      Promise.resolve(promptResult).catch((err) => {
-        warn(`failed to inject automatic execution prompt for session "${sessionID}"`, err);
-      });
+
+      if (gate === 'plan_ready') {
+        if (policy.autoStart !== true) {
+          clearRecord(sessionID, record, null);
+          return;
+        }
+        if (!isNonEmptyString(planPath)) {
+          clearRecord(
+            sessionID,
+            record,
+            `automatic execution prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+          );
+          return;
+        }
+        if (!canAutomate()) {
+          clearRecord(
+            sessionID,
+            record,
+            `automatic execution prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+          );
+          return;
+        }
+        const payload = {
+          sessionID,
+          text: buildAutoExecutePrompt(planPath),
+          metadata: {
+            source: AUTO_EXECUTE_METADATA_SOURCE,
+            gate: 'plan_ready',
+            plan_path: planPath,
+          },
+          delivery: 'steer',
+          resume: true,
+        };
+        clearRecord(sessionID, record, null);
+        submitPrompt(sessionID, payload, 'failed to inject automatic execution prompt');
+        return;
+      }
+
+      if (gate === 'slice_pass') {
+        if (
+          !isNonEmptyString(stageId) ||
+          !isNonEmptyString(sliceId) ||
+          !isNonEmptyString(nextSliceId)
+        ) {
+          clearRecord(
+            sessionID,
+            record,
+            `next-slice brainstorming prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+          );
+          return;
+        }
+        if (!canAutomate()) {
+          clearRecord(
+            sessionID,
+            record,
+            `next-slice brainstorming prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+          );
+          return;
+        }
+        let text;
+        try {
+          text = buildNextSlicePrompt({ stageId, sliceId, nextSliceId });
+        } catch (err) {
+          clearRecord(
+            sessionID,
+            record,
+            `next-slice brainstorming prompt is unavailable for session "${sessionID}": ${describeError(err)}`,
+          );
+          return;
+        }
+        const payload = {
+          sessionID,
+          text,
+          metadata: {
+            source: NEXT_SLICE_BRAINSTORM_METADATA_SOURCE,
+            gate: 'slice_pass',
+            stage_id: stageId,
+            slice_id: sliceId,
+            next_slice_id: nextSliceId,
+          },
+          delivery: 'steer',
+          resume: true,
+        };
+        clearRecord(sessionID, record, null);
+        submitPrompt(sessionID, payload, 'failed to inject next-slice brainstorming prompt');
+        return;
+      }
+
+      clearRecord(sessionID, record, null);
     };
 
-    const policy = readPolicy(event, sessionID);
+    const failClosed = (err) => {
+      if (!isCurrent(sessionID, record, token) || record.phase !== 'finalizing') return;
+      clearRecord(
+        sessionID,
+        record,
+        `failed to evaluate compaction policy after compaction for session "${sessionID}": ${describeError(err)}`,
+      );
+    };
+
+    let policy;
+    try {
+      policy = readPolicy(event, sessionID);
+    } catch (err) {
+      failClosed(err);
+      return;
+    }
     if (policy && typeof policy.then === 'function') {
-      policy.then((value) => applyPolicy(value)).catch((err) => {
-        warn(
-          `failed to evaluate compaction policy after compaction for session "${sessionID}"`,
-          err,
-        );
-      });
+      policy.then(
+        (value) => applyPolicy(value),
+        (err) => failClosed(err),
+      );
       return;
     }
     applyPolicy(policy);
