@@ -59,11 +59,37 @@ without the skill API log a warning and skip skill registration without
 affecting agents, tools, or hooks.
 
 The skill covers the whole `.sowa/config.json` (worktree isolation, WSL Podman
-sandbox, compaction policy, and auto-start execution). It assesses the project
-read-only, proposes a complete configuration with rationale, prerequisites,
-risks, and follow-up manual steps, and asks the user for `explicit confirmation`
-before writing. After confirmation it creates or updates only
-`.sowa/config.json` and validates it with `config validate`.
+sandbox, compaction policy, auto-start execution, and subagent shell timeout
+policy). It assesses the project read-only against a `full-enablement target`,
+classifies gaps into repository-change gaps, external/machine prerequisites,
+and objective platform limitations, and proposes an `enablement spec` when
+repository changes are required. The skill keeps the sandbox enabled when WSL
+Podman, the portproxy helper, or `${VAR}` environment variables are not yet
+ready, and reports external machine prerequisites with exact commands without
+running installers, elevated `portproxy` commands, or slice lifecycle commands.
+
+When the project has no repository-change gaps (ready path), the skill proposes
+the exact target configuration with rationale, prerequisites, risks, and
+follow-ups, asks for `explicit confirmation`, then preflights
+`.sowa/config.json` for pre-existing git changes, writes it, validates it with
+`config validate`, and commits that path path-scoped only after validation.
+
+When repository-change gaps exist (enablement path), the skill proposes the
+enablement spec inline with exact file-by-file repository changes, the target
+configuration, gap classification, a path-scoped commit plan, external
+prerequisites, and acceptance checks. After `explicit confirmation` it persists
+the spec at `docs/superpowers/specs/YYYY-MM-DD-sowa-enablement-design.md`,
+applies the agreed SOWA-related repository changes (for example `.gitignore`
+rules, a compliant compose file, reserved `.env` key removal, or the
+enablement spec), writes `.sowa/config.json`, validates before any commit, and
+only then commits the agreed paths path-scoped. A dirty tracked target path is
+a blocker reported to the owner; an untracked agreed target file is inspected
+and then updated or committed; unrelated dirty files, `.env`, and other
+secret-bearing files are never committed. A non-git project is initialized
+with `git init` and a baseline initial commit of existing project files plus
+the agreed SOWA files after validation passes (excluding git-ignored and
+secret-bearing files), or leaves worktree and sandbox disabled with a recorded
+owner decision if the owner declines the baseline commit.
 
 Supporting references are
 `skills/sowa-config/references/schema.md` and
@@ -74,10 +100,12 @@ verified manually and remain `Not verified` in automated tests; unit tests mock
 
 The plugin also registers an argument-less `/sowa-init` slash command through
 `ctx.command.transform`. Invoking it accepts no arguments and submits a fixed prompt
-(invocation argument text is ignored) with the `sowa-config` skill attached, so
-the agent follows the skill's assessment, question, proposal,
-explicit-confirmation, write, and validation workflow. The command registers
-only when `sowa-config` was registered during the same plugin setup pass
+(invocation argument text is ignored) with the `sowa-config` skill
+attached, so the agent follows the skill's read-only assessment, gap
+classification against the full-enablement target, proposal,
+explicit-confirmation, write, validation, and path-scoped commit workflow. The
+command registers only when `sowa-config` was registered during the same
+plugin setup pass
 (setup-time snapshot): a later `ctx.skill.reload()` removal or redefinition does
 not unregister or re-gate it. `/sowa-init` is allowed in any current session.
 When `ctx.command.transform` or `ctx.session.prompt` is unavailable, the plugin

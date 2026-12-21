@@ -11,11 +11,11 @@ Configure the whole `.sowa/config.json` for a project across all five sections:
 subagent prompt.
 
 Read `references/schema.md` for the complete configuration contract and
-`references/assessment.md` for the read-only assessment checklist,
-recommendation rules, proposal format, validation handling, and write protocol
-before proposing anything. The shell timeout policy is read at plugin
-`setup`/agent registration, while compaction and execution policy are re-read
-at each decision point.
+`references/assessment.md` for the read-only assessment checklist, the
+full-enablement target, gap classification, proposal format, validation
+handling, and write protocol before proposing anything. The shell timeout
+policy is read at plugin `setup`/agent registration, while compaction and
+execution policy are re-read at each decision point.
 
 ## Hard Rules
 
@@ -24,69 +24,112 @@ at each decision point.
 - Never invent configuration keys, values, or defaults; use only what
   `references/schema.md` defines.
 - Never write any file before `explicit confirmation`. After confirmation,
-  write only `.sowa/config.json`, creating `.sowa/` if it does not exist.
-- Never store secrets in `.sowa/config.json`. Use `${VAR}` templates and report
-  the required environment variable names instead of values.
-- Do not run installers, slice lifecycle commands, or `portproxy` commands, and
-  do not edit `.gitignore`, compose files, `.env` files, or any other project
-  file. Report required external changes as follow-up manual steps.
+  write `.sowa/config.json` and only the agreed SOWA-related repository changes
+  from the enablement spec; in the enablement path commit only those agreed
+  paths path-scoped and never commit unrelated dirty files.
+- Before writing in a git repository, check `git status` for every agreed
+  target path: a tracked target with pre-existing modified or staged changes is
+  a blocker that must be reported to the owner and not overwritten or
+  committed; an untracked target file explicitly listed in the confirmed
+  proposal may be updated and committed only after inspecting its content and
+  preserving unrelated settings. A non-git project has no git preflight until
+  after `git init`.
+- Never stage or commit `.env` or any other secret-bearing file (including
+  files listed in `worktree.copy`); edits to remove reserved `.env` keys
+  remain uncommitted follow-ups.
+- Validate `.sowa/config.json` before committing; never commit a config that
+  fails schema validation (`CONFIG_MISSING_ENV` is schema-valid and does not
+  block a commit).
+- Preserve unrelated file content and existing valid configuration settings.
+- Never store secrets in `.sowa/config.json`; use `${VAR}` templates and
+  report required environment variable names instead of values; never print
+  secret values; edit `.env` only to remove reserved `LOOPBACK_IP`,
+  `COMPOSE_PROJECT_NAME`, or `SOWA_HOST_PORT_*` keys when agreed.
+- Do not run installers, elevated `portproxy` commands, or slice lifecycle
+  commands; report them as external prerequisites. Do not amend or rewrite
+  existing commits.
 - Write JSON with two-space indentation and a trailing newline.
 - Report to the user in the user's language.
 
 ## Workflow
 
-1. Assess the project read-only. Locate the project root (the nearest git root,
-   the nearest `.sowa/config.json` ancestor, or the current directory). Read an
-   existing `.sowa/config.json` if present and run
-   `{{SOWA_CLI}} config validate` on it to capture its current validation
-   state. Inspect the repository shape, `.gitignore`, compose file candidates
-   and their slice-preflight rules (host-port token shape, unsupported keys,
-   `.env` reserved keys), tracked status of the config and compose files,
-   environment variable names, workflow artifacts, long-running command
-   families, and temporary background services using
-   `references/assessment.md`.
-2. Ask the user only for decisions the project cannot answer, such as desired
-   compaction behavior, whether to enable worktree isolation and sandbox,
-   whether auto-start execution is wanted, and whether subagent shell timeout
-   rules or a lower ceiling are needed for long-running commands and services.
-3. Propose the configuration. Show the exact proposed `.sowa/config.json` JSON,
-   explain every non-default choice with rationale, list prerequisites, risks,
-   and follow-up manual steps, and ask the user for `explicit confirmation`.
-4. On confirmation, create or update `.sowa/config.json`. Preserve unrelated
-   valid settings from an existing config and apply the agreed changes. If an
-   existing config is invalid, diagnose the exact validation error first and
-   propose the corrected full file before writing it.
-5. Run `{{SOWA_CLI}} config validate` from the project and report the written
-   path, validation result, and remaining follow-up manual steps.
-   `config validate` checks only the configuration file, not slice-start
+1. Assess the project read-only using `references/assessment.md`. Locate the
+   project root (the nearest git root, the nearest `.sowa/config.json`
+   ancestor, or the current directory). Read an existing `.sowa/config.json` if
+   present and run `{{SOWA_CLI}} config validate` on it to capture its current
+   validation state. Inspect the repository shape, `.gitignore`, compose file
+   candidates and their slice-preflight rules (host-port token shape,
+   unsupported keys, `.env` reserved keys), compose seeds, tracked and
+   target-path git status, secret-bearing files, environment variable names,
+   sandbox readiness, workflow artifacts, long-running command families, and
+   temporary background services.
+2. Build the target configuration from the full-enablement target in
+   `references/assessment.md` and classify every gap as a repository-change
+   gap, an external/machine prerequisite, or an objective platform limitation.
+   No capability is disabled merely because a prerequisite is missing.
+3. **Ready path (no repository-change gaps):** Propose the exact target
+   configuration with rationale, prerequisites, risks, and follow-up manual
+   steps; ask for `explicit confirmation`. After confirmation, preflight
+   `.sowa/config.json` for pre-existing git changes, write it, validate it with
+   `{{SOWA_CLI}} config validate`, and commit that path path-scoped only after
+   validation.
+4. **Enablement path (repository-change gaps exist):** Propose a one-time
+   enablement spec inline with exact file-by-file repository changes, the
+   target configuration, gap classification, a path-scoped commit plan with
+   commit message, external prerequisites, and acceptance checks; ask for
+   `explicit confirmation`. After confirmation, preflight the agreed target
+   paths for pre-existing git changes when the project is a git repository,
+   persist the spec at
+   `docs/superpowers/specs/YYYY-MM-DD-sowa-enablement-design.md`, apply the
+   agreed SOWA-related repository changes, write `.sowa/config.json`, validate the config, and only then commit the agreed paths path-scoped. For
+   a non-git project, `git init` and the baseline initial commit happen after
+   validation. Report remaining external prerequisites.
+5. Report external machine prerequisites with exact commands (for example
+   `{{SOWA_CLI}} portproxy install`) without running them; keep the sandbox
+   enabled in the configuration. Report WSL Podman setup, the portproxy helper
+   command, and the exported `${VAR}` environment variable names as
+   prerequisites, not reasons to disable the sandbox.
+6. Run `{{SOWA_CLI}} config validate` from the project before any commit and
+   report the written path, validation result, and remaining follow-up manual
+   steps. `config validate` checks only the configuration file, not slice-start
    preconditions such as tracked files, compose tokens, `.gitignore`, a clean
    tree, or the portproxy helper; report those separately from the assessment.
    - If validation fails with `references missing environment variable <NAME>`
      (code `CONFIG_MISSING_ENV`), the file is schema-valid: do not rewrite or
-     weaken the sandbox section. Keep the file, report the missing environment
-     variable as an external prerequisite, and ask whether to keep the sandbox
-     enabled or configure the environment variable.
-   - For any other validation failure after writing, report the exact error and
-     do not claim success. Fix mechanical mistakes, or re-propose semantic
-     changes for confirmation.
-6. If the user declines or wants changes, do not write. Revise the proposal
+     weaken the sandbox section. Keep the schema-valid file, commit is allowed
+     with the sandbox enabled, and report the missing environment variable as
+     an external prerequisite. Disabling the sandbox requires a separate
+     explicit owner decision and a re-confirmed configuration change.
+   - For any other validation failure after writing, report the exact error,
+     do not claim success, and do not commit. Fix mechanical mistakes and
+     re-validate, or re-propose semantic changes for confirmation.
+   - If an existing `.sowa/config.json` is invalid, diagnose the exact
+     validation error first and propose the corrected full file before writing.
+7. If the user declines or requests changes, do not write. Revise the proposal
    after further user input and ask for `explicit confirmation` again.
 
 ## Follow-Up Reporting
 
-When worktree isolation or sandbox is enabled, report the applicable manual
-steps from `references/assessment.md` and `references/schema.md`:
+Report only remaining external prerequisites and unresolved blockers:
 
-- commit `.sowa/config.json` and the configured compose file at HEAD;
-- keep `.worktrees/` committed in `.gitignore`;
-- start slice work from a clean main working tree;
-- export the required `${VAR}` environment variables;
-- install the Windows portproxy helper with `{{SOWA_CLI}} portproxy install`
-  when it is needed, reporting the command without running it.
+- WSL Podman availability or installation for the Windows sandbox.
+- The Windows portproxy helper: report `{{SOWA_CLI}} portproxy install` as not
+  run and leave installation as an elevated external prerequisite.
+- Exported `${VAR}` environment variable names required by `sandbox.env`.
+- Unrelated dirty files in the main working tree that block slice start when
+  worktree isolation is enabled.
+- An untracked enablement spec file when a non-git owner declined the baseline
+  commit (worktree and sandbox stay disabled with the recorded owner decision).
+- Any unresolved blocker such as a dirty tracked target path, a failed commit,
+  or validation errors that could not be resolved mechanically.
+
+Config and compose commits already handled by the skill are not follow-up
+steps.
 
 ## References
 
 - `references/schema.md` — complete `.sowa/config.json` schema, defaults,
   cross-field rules, template tokens, external prerequisites, and examples.
-- `references/assessment.md` — read-only assessment checklist, recommendation
-  matrix, proposal format, validation handling, and write protocol.
+- `references/assessment.md` — read-only assessment checklist,
+  full-enablement target, gap classification, proposal format, validation
+  handling, and write protocol.
