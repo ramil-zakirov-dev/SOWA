@@ -52,6 +52,26 @@ For local development, point OpenCode V2 at this repository directory
 > live agent registration against your OpenCode V2 host build; unit tests mock
 > the V2 host context.
 
+## Configuring a Project with the `sowa-config` Skill
+
+The plugin registers a `sowa-config` skill through `ctx.skill.transform`. Hosts
+without the skill API log a warning and skip skill registration without
+affecting agents, tools, or hooks.
+
+The skill covers the whole `.sowa/config.json` (worktree isolation, WSL Podman
+sandbox, compaction policy, and auto-start execution). It assesses the project
+read-only, proposes a complete configuration with rationale, prerequisites,
+risks, and follow-up manual steps, and asks the user for `explicit confirmation`
+before writing. After confirmation it creates or updates only
+`.sowa/config.json` and validates it with `config validate`.
+
+Supporting references are
+`skills/sowa-config/references/schema.md` and
+`skills/sowa-config/references/assessment.md`. Live OpenCode V2 host skill
+registration, advertisement, skill loading, and reference resolution are
+verified manually and remain `Not verified` in automated tests; unit tests mock
+`ctx.skill.transform`.
+
 ## Configuring Agent Models and Reasoning
 
 SOWA agent definitions intentionally contain no `model` field: the repository

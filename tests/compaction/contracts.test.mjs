@@ -39,6 +39,7 @@ const makeFixtureRoot = (t) => {
     path.join(REPO_ROOT, 'rules', 'workflow.md'),
     path.join(rulesDir, 'workflow.md'),
   );
+  fs.cpSync(path.join(REPO_ROOT, 'skills'), path.join(dir, 'skills'), { recursive: true });
   return dir;
 };
 

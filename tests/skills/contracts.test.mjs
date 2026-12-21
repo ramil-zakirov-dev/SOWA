@@ -1,0 +1,211 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { checkContracts } from '../../scripts/check-contracts.mjs';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const CHECK_SCRIPT = path.join(REPO_ROOT, 'scripts', 'check-contracts.mjs');
+const readRepoFile = (relPath) =>
+  fs.readFileSync(path.join(REPO_ROOT, ...relPath.split('/')), 'utf8');
+
+const makeFixtureRoot = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sowa-skill-contracts-'));
+  t.after(() =>
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  );
+  for (const name of ['agents', 'rules', 'skills']) {
+    fs.cpSync(path.join(REPO_ROOT, name), path.join(dir, name), { recursive: true });
+  }
+  return dir;
+};
+
+const writeSkillFile = (fixture, relPath, content = '') => {
+  const target = path.join(fixture, ...relPath.split('/'));
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, 'utf8');
+  return target;
+};
+
+const replaceSkillToken = (fixture, relPath, token) => {
+  const target = path.join(fixture, ...relPath.split('/'));
+  const raw = fs.readFileSync(target, 'utf8');
+  assert.ok(raw.includes(token), `fixture ${relPath} should contain ${token}`);
+  fs.writeFileSync(target, raw.split(token).join(''), 'utf8');
+};
+
+test('checkContracts passes on the repository and CLI reports one skill', () => {
+  assert.deepEqual(checkContracts(), []);
+  assert.deepEqual(checkContracts({ root: REPO_ROOT }), []);
+
+  const result = spawnSync(process.execPath, [CHECK_SCRIPT], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /sowa check-contracts: ok/);
+  assert.equal(
+    result.stdout.trim(),
+    'sowa check-contracts: ok (6 agents, 1 skill, workflow.md)',
+  );
+});
+
+test('checkContracts reports a missing skills directory', (t) => {
+  const fixture = makeFixtureRoot(t);
+  fs.rmSync(path.join(fixture, 'skills'), { recursive: true, force: true });
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) => error.includes('skills/') && error.includes('directory missing'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
+test('checkContracts reports a missing expected skill file', (t) => {
+  const fixture = makeFixtureRoot(t);
+  fs.rmSync(path.join(fixture, 'skills', 'sowa-config', 'SKILL.md'));
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some((error) => error.includes('skills/sowa-config/SKILL.md: missing')),
+    JSON.stringify(errors),
+  );
+});
+
+test('checkContracts reports an unexpected skill directory', (t) => {
+  const fixture = makeFixtureRoot(t);
+  writeSkillFile(
+    fixture,
+    'skills/extra/SKILL.md',
+    ['---', 'name: Extra', 'description: Extra skill', '---', '', 'Body.'].join('\n'),
+  );
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) =>
+        error.includes('skills/extra/SKILL.md') && error.includes('unexpected'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
+test('checkContracts reports skill frontmatter parse errors', (t) => {
+  const fixture = makeFixtureRoot(t);
+  const skillPath = path.join(fixture, 'skills', 'sowa-config', 'SKILL.md');
+  const raw = fs.readFileSync(skillPath, 'utf8');
+  const withoutDescription = raw.replace(/^description:.*$/m, '');
+  assert.notEqual(withoutDescription, raw);
+  fs.writeFileSync(skillPath, withoutDescription, 'utf8');
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) =>
+        error.includes('skills/sowa-config/SKILL.md') &&
+        error.includes('Skill "sowa-config"') &&
+        error.includes('description'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
+test('checkContracts reports an empty skill body', (t) => {
+  const fixture = makeFixtureRoot(t);
+  const skillPath = path.join(fixture, 'skills', 'sowa-config', 'SKILL.md');
+  const raw = fs.readFileSync(skillPath, 'utf8');
+  const match = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n/);
+  assert.ok(match);
+  fs.writeFileSync(skillPath, `${match[0]}\n`, 'utf8');
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) =>
+        error.includes('skills/sowa-config/SKILL.md') && error.includes('empty skill body'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
+test('checkContracts reports missing required skill tokens', (t) => {
+  for (const token of ['config validate', 'explicit confirmation']) {
+    const fixture = makeFixtureRoot(t);
+    replaceSkillToken(fixture, 'skills/sowa-config/SKILL.md', token);
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some(
+        (error) =>
+          error.includes('skills/sowa-config/SKILL.md') &&
+          error.includes('missing required token') &&
+          error.includes(token),
+      ),
+      `expected missing token error for ${token}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
+test('checkContracts reports missing skill reference files', (t) => {
+  for (const ref of ['references/schema.md', 'references/assessment.md']) {
+    const fixture = makeFixtureRoot(t);
+    fs.rmSync(path.join(fixture, 'skills', 'sowa-config', ...ref.split('/')));
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some((error) => error.includes(`skills/sowa-config/${ref}: missing`)),
+      `expected missing reference error for ${ref}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
+test('checkContracts reports forbidden patterns in skill markdown', (t) => {
+  for (const [relPath, injection] of [
+    ['skills/sowa-config/SKILL.md', 'Contact C:\\Users\\demo for details.'],
+    ['skills/sowa-config/references/assessment.md', 'Use opencode-go/model for this agent.'],
+  ]) {
+    const fixture = makeFixtureRoot(t);
+    const target = path.join(fixture, ...relPath.split('/'));
+    fs.appendFileSync(target, `\n${injection}\n`, 'utf8');
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some((error) => error.includes(relPath) && error.includes('forbidden')),
+      `expected forbidden pattern error in ${relPath}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
+test('checkContracts rejects the CLI placeholder in skill references', (t) => {
+  const fixture = makeFixtureRoot(t);
+  const target = path.join(fixture, 'skills', 'sowa-config', 'references', 'schema.md');
+  fs.appendFileSync(target, '\n{{SOWA_CLI}}\n', 'utf8');
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) =>
+        error.includes('skills/sowa-config/references/schema.md') &&
+        error.includes('forbidden {{SOWA_CLI}} placeholder in references'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
+test('README documents the sowa-config skill and validation command', () => {
+  const readme = readRepoFile('README.md');
+  for (const token of ['sowa-config', 'config validate', 'ctx.skill.transform']) {
+    assert.ok(readme.includes(token), `README.md is missing token: ${token}`);
+  }
+  assert.ok(readme.includes('skills/sowa-config/references/schema.md'));
+  assert.ok(readme.includes('skills/sowa-config/references/assessment.md'));
+  assert.ok(readme.includes('explicit confirmation'));
+  assert.match(readme, /Not verified/);
+});

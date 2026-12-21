@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Contract guard for SOWA agent definitions and workflow rules.
+ * Contract guard for SOWA agent and skill definitions and workflow rules.
  * Checks frontmatter integrity, required report sections, isolation and
  * compaction contract tokens, and guards against hardcoded model names,
  * personal paths, or stale per-slice AGENTS.md rules.
@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseAgentMarkdown } from '../index.js';
+import { parseAgentMarkdown, parseSkillMarkdown } from '../index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -69,12 +69,45 @@ const AGENT_ISOLATION_TOKENS = {
   'slice-verifier': ['{{SOWA_CLI}}', 'slice exec'],
 };
 
+const EXPECTED_SKILLS = ['sowa-config'];
+
+const SKILL_REQUIRED_TOKENS = [
+  '{{SOWA_CLI}}',
+  'config validate',
+  '.sowa/config.json',
+  'references/schema.md',
+  'references/assessment.md',
+  'explicit confirmation',
+  'references missing environment variable',
+];
+
+const SKILL_REFERENCE_FILES = ['references/schema.md', 'references/assessment.md'];
+
 const checkTextHygiene = (errors, relPath, text) => {
   for (const rule of FORBIDDEN_PATTERNS) {
     if (rule.regex.test(text)) {
       errors.push(`${relPath}: forbidden ${rule.name}`);
     }
   }
+};
+
+const listFilesRecursive = (dir) => {
+  const files = [];
+  const walk = (current) => {
+    const entries = fs
+      .readdirSync(current, { withFileTypes: true })
+      .sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        files.push(fullPath);
+      }
+    }
+  };
+  walk(dir);
+  return files;
 };
 
 export function checkContracts({ root = ROOT } = {}) {
@@ -174,6 +207,97 @@ export function checkContracts({ root = ROOT } = {}) {
     }
   }
 
+  // 3. Skills directory matches expected set and contracts
+  const skillsDir = path.join(rootDir, 'skills');
+  if (!fs.existsSync(skillsDir)) {
+    errors.push('skills/: directory missing');
+  } else {
+    const actualSkillIds = fs
+      .readdirSync(skillsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .filter((id) => {
+        try {
+          return fs.statSync(path.join(skillsDir, id, 'SKILL.md')).isFile();
+        } catch {
+          return false;
+        }
+      })
+      .sort();
+
+    const expectedIds = [...EXPECTED_SKILLS].sort();
+    for (const id of expectedIds) {
+      if (!actualSkillIds.includes(id)) {
+        errors.push(`skills/${id}/SKILL.md: missing`);
+      }
+    }
+    for (const id of actualSkillIds) {
+      if (!expectedIds.includes(id)) {
+        errors.push(`skills/${id}/SKILL.md: unexpected skill not registered in contract check`);
+      }
+    }
+
+    const hygieneChecked = new Set();
+    for (const id of EXPECTED_SKILLS) {
+      const skillPath = path.join(skillsDir, id, 'SKILL.md');
+      if (!fs.existsSync(skillPath)) continue;
+      const relPath = `skills/${id}/SKILL.md`;
+      const raw = fs.readFileSync(skillPath, 'utf8');
+      checkTextHygiene(errors, relPath, raw);
+      hygieneChecked.add(path.resolve(skillPath));
+
+      try {
+        parseSkillMarkdown(raw, id);
+      } catch (err) {
+        errors.push(`${relPath}: ${err.message}`);
+      }
+
+      for (const token of SKILL_REQUIRED_TOKENS) {
+        if (!raw.includes(token)) {
+          errors.push(`${relPath}: missing required token "${token}"`);
+        }
+      }
+
+      for (const ref of SKILL_REFERENCE_FILES) {
+        const refPath = path.join(skillsDir, id, ...ref.split('/'));
+        let stat = null;
+        try {
+          stat = fs.statSync(refPath);
+        } catch {
+          stat = null;
+        }
+        if (!stat || !stat.isFile()) {
+          errors.push(`skills/${id}/${ref}: missing`);
+        }
+      }
+    }
+
+    const skillFiles = listFilesRecursive(skillsDir).sort((left, right) =>
+      path
+        .relative(rootDir, left)
+        .split(path.sep)
+        .join('/')
+        .localeCompare(path.relative(rootDir, right).split(path.sep).join('/')),
+    );
+    for (const filePath of skillFiles) {
+      const relPath = path.relative(rootDir, filePath).split(path.sep).join('/');
+      const isMarkdown = filePath.toLowerCase().endsWith('.md');
+      const relFromSkills = path
+        .relative(skillsDir, filePath)
+        .split(path.sep)
+        .join('/');
+      const inReferences = relFromSkills.split('/').slice(0, -1).includes('references');
+      if (!isMarkdown && !inReferences) continue;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      if (isMarkdown && !hygieneChecked.has(path.resolve(filePath))) {
+        checkTextHygiene(errors, relPath, raw);
+      }
+      if (inReferences && raw.includes('{{SOWA_CLI}}')) {
+        errors.push(`${relPath}: forbidden {{SOWA_CLI}} placeholder in references`);
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -184,8 +308,10 @@ export function main({ root = ROOT, stdout = process.stdout, stderr = process.st
     for (const err of errors) stderr.write(`  - ${err}\n`);
     return 1;
   }
+  const skillCount = EXPECTED_SKILLS.length;
+  const skillLabel = `${skillCount} ${skillCount === 1 ? 'skill' : 'skills'}`;
   stdout.write(
-    `sowa check-contracts: ok (${Object.keys(EXPECTED_AGENTS).length} agents, workflow.md)\n`,
+    `sowa check-contracts: ok (${Object.keys(EXPECTED_AGENTS).length} agents, ${skillLabel}, workflow.md)\n`,
   );
   return 0;
 }

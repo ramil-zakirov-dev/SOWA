@@ -608,3 +608,42 @@ test('setup cleanup handles rejected async skill disposal without unhandled reje
   assert.ok(errors.some((line) => line.includes('async dispose failed')));
   assert.equal(unhandled.length, 0);
 });
+
+test('loadSkills with defaults loads the repository sowa-config skill', () => {
+  const skills = loadSkills();
+  assert.equal(skills.length, 1);
+  const [skill] = skills;
+  assert.equal(skill.id, 'sowa-config');
+  assert.ok(skill.name.trim().length > 0);
+  assert.ok(skill.description.trim().length > 0);
+  assert.ok(path.isAbsolute(skill.path));
+  assert.equal(fs.existsSync(skill.path), true);
+  assert.ok(skill.path.endsWith(path.join('skills', 'sowa-config', 'SKILL.md')));
+  assert.match(skill.content, /node ".+scripts[\\/]slice\.mjs" config validate/);
+  assert.equal(skill.content.includes('{{SOWA_CLI}}'), false);
+  for (const ref of ['references/schema.md', 'references/assessment.md']) {
+    const refPath = path.resolve(path.dirname(skill.path), ...ref.split('/'));
+    assert.equal(fs.existsSync(refPath), true, `${ref} must exist`);
+    assert.equal(fs.statSync(refPath).isFile(), true, `${ref} must be a file`);
+  }
+});
+
+test('setup registers the repository sowa-config skill by default', async (t) => {
+  const { ctx, agents, tools, skills } = createSetupContext();
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, { logger, useChildCache: false });
+  t.after(() => cleanup());
+
+  assert.equal(agents.length, 6);
+  assert.ok(tools.includes('sowa_slice_start'));
+  assert.ok(tools.includes('sowa_compact'));
+  assert.equal(skills.length, 1);
+  assert.equal(skills[0].id, 'sowa-config');
+  assert.ok(skills[0].name.trim().length > 0);
+  assert.ok(skills[0].description.trim().length > 0);
+  assert.ok(path.isAbsolute(skills[0].path));
+  assert.equal(fs.existsSync(skills[0].path), true);
+  assert.match(skills[0].content, /node ".+scripts[\\/]slice\.mjs" config validate/);
+  assert.equal(skills[0].content.includes('{{SOWA_CLI}}'), false);
+  assert.equal(errors.length, 0);
+});
