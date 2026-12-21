@@ -1662,6 +1662,75 @@ test('sowa_slice_resume regenerates derived compose through real lifecycle and c
   assert.equal(fixture.readSandboxRecord().derivedComposeFile, fixture.derivedRel);
 });
 
+test('sowa_slice_close runs real lifecycle with derived compose and confirms session return', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, {
+    onVerifiedClosed: 'volumes',
+    withSession: true,
+  });
+  const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+  fs.rmSync(fixture.derivedPath, { force: true });
+  let stopSawContent = null;
+  const deps = {
+    ...fixture.deps,
+    sandbox: {
+      ...fixture.deps.sandbox,
+      stopSandbox: (args) => {
+        stopSawContent = fs.existsSync(fixture.derivedPath)
+          ? fs.readFileSync(fixture.derivedPath, 'utf8')
+          : null;
+        return fixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  const definitions = new Map();
+  const ctx = {
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (definition) => definitions.set(definition.name, definition) });
+      },
+    },
+  };
+  await registerSliceTools(ctx, {
+    logger: silentLogger,
+    deps: {
+      mainRoot: fixture.repo,
+      env: fixture.env,
+      stateHome: fixture.stateHome,
+      lifecycleDeps: deps,
+      sessionController: fixture.session,
+    },
+  });
+
+  const content = readToolContent(
+    await definitions
+      .get('sowa_slice_close')
+      .execute({ sliceId: fixture.sliceId }, { sessionID: 'session-1' }),
+  );
+
+  assert.match(content, /closed|removed/);
+  assert.equal(stopSawContent, expectedContent);
+  assert.equal(getHead(fixture.repo), fixture.sliceTip);
+  assert.equal(fixture.readSliceRecord(), null);
+  assert.equal(fixture.readSandboxRecord(), null);
+  assert.equal(fixture.exists(fixture.worktreePath), false);
+  assert.equal(fixture.exists(fixture.derivedPath), false);
+  assert.deepEqual(getDirty(fixture.repo), []);
+  const excludeText = fixture.readExcludeText();
+  assert.equal(excludeText.includes(fixture.derivedRel), false);
+  assert.equal(excludeText.includes('# >>> sowa derived compose >>>'), false);
+  assert.equal(fixture.session.state.directory, path.resolve(fixture.repo));
+  assert.equal(
+    fixture.session.calls.some(
+      (call) =>
+        call.op === 'move' &&
+        call.sessionId === 'session-1' &&
+        call.directory === path.resolve(fixture.repo),
+    ),
+    true,
+  );
+});
+
 test('setup still works when ctx.tool.transform is unavailable and warns', async () => {
   const { ctx, agents, hooks } = createSetupContext({ toolTransform: null });
   const { logger, warns } = errorLogger();

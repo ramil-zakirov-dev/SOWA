@@ -6,13 +6,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { SliceError } from '../../scripts/slice/errors.mjs';
-import { getDirty, getGitCommonDir, removeLocalExclude } from '../../scripts/slice/git.mjs';
+import { getDirty, getGitCommonDir, getHead, removeLocalExclude } from '../../scripts/slice/git.mjs';
 import {
   resolveStatePaths,
   writeSandbox,
   writeSlice,
 } from '../../scripts/slice/state.mjs';
-import { abortSlice, resumeSlice } from '../../scripts/slice/lifecycle.mjs';
+import { abortSlice, closeSlice, resumeSlice } from '../../scripts/slice/lifecycle.mjs';
 import { main, runCli } from '../../scripts/slice.mjs';
 import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
@@ -975,6 +975,50 @@ test('CLI slice resume regenerates a missing derived compose file through real l
   assert.equal(starts.length, 1);
   assert.equal(starts[0].args.sandboxRecord.derivedComposeFile, fixture.derivedRel);
   assert.equal(fixture.readSandboxRecord().derivedComposeFile, fixture.derivedRel);
+});
+
+test('CLI slice close runs real lifecycle with derived compose and removes derived/exclude state', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, { onVerifiedClosed: 'volumes' });
+  const expectedContent = fs.readFileSync(fixture.derivedPath, 'utf8');
+  fs.rmSync(fixture.derivedPath, { force: true });
+  let stopSawContent = null;
+  const deps = {
+    ...fixture.deps,
+    sandbox: {
+      ...fixture.deps.sandbox,
+      stopSandbox: (args) => {
+        stopSawContent = fs.existsSync(fixture.derivedPath)
+          ? fs.readFileSync(fixture.derivedPath, 'utf8')
+          : null;
+        return fixture.deps.sandbox.stopSandbox(args);
+      },
+    },
+  };
+
+  const result = await captureCli(['slice', 'close', '--slice', fixture.sliceId], {
+    cwd: fixture.repo,
+    env: fixture.env,
+    stateHome: fixture.stateHome,
+    closeSlice: (request) =>
+      closeSlice({
+        ...request,
+        deps,
+      }),
+  });
+
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /closed|removed/);
+  assert.equal(stopSawContent, expectedContent);
+  assert.equal(getHead(fixture.repo), fixture.sliceTip);
+  assert.equal(fixture.exists(fixture.worktreePath), false);
+  assert.equal(fixture.exists(fixture.derivedPath), false);
+  assert.equal(fixture.readSliceRecord(), null);
+  assert.equal(fixture.readSandboxRecord(), null);
+  const excludeText = fixture.readExcludeText();
+  assert.equal(excludeText.includes(fixture.derivedRel), false);
+  assert.equal(excludeText.includes('# >>> sowa derived compose >>>'), false);
+  assert.deepEqual(getDirty(fixture.repo), []);
 });
 
 test('CLI module exports runCli and main', () => {

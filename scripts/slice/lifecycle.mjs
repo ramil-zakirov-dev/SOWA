@@ -761,8 +761,11 @@ const cleanupDerivedComposeExclude = async (
     if (typeof value !== 'string' || value.trim().length === 0) return null;
     return normalizeRepoRelPath(value);
   };
-  let derivedRel = normalizeCandidate(record?.derivedComposeFile);
-  if (!derivedRel) derivedRel = normalizeCandidate(sandboxRecord?.derivedComposeFile);
+  const sliceDerivedRel = normalizeCandidate(record?.derivedComposeFile);
+  const sandboxDerivedRel = normalizeCandidate(sandboxRecord?.derivedComposeFile);
+  let derivedRel = sliceDerivedRel;
+  let fromConfigFallback = false;
+  if (!derivedRel) derivedRel = sandboxDerivedRel;
   if (!derivedRel) {
     if (record?.sandboxEnabled !== true) return;
     try {
@@ -770,6 +773,7 @@ const cleanupDerivedComposeExclude = async (
         record?.config?.sandbox?.composeFile ?? record?.config?.sandbox?.compose_file;
       if (typeof composeFile === 'string' && composeFile.trim().length > 0) {
         derivedRel = normalizeCandidate(ctx.compose.deriveComposePath(composeFile));
+        fromConfigFallback = derivedRel !== null;
       }
     } catch {
       derivedRel = null;
@@ -779,14 +783,19 @@ const cleanupDerivedComposeExclude = async (
 
   if (typeof worktreePath === 'string' && worktreePath.trim().length > 0) {
     const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
-    // Only remove a file SOWA recorded as generated; a failed exclusive open
-    // can leave an unrelated file at this path.
+    const sandboxOwnsFile =
+      isPlainObject(sandboxRecord) &&
+      sandboxDerivedRel !== null &&
+      sameNormalizedRepoRel(sandboxDerivedRel, derivedRel);
     const shouldRemoveFile =
-      record?.cleanup?.start?.derivedComposeWritten === true || isPlainObject(sandboxRecord);
+      !fromConfigFallback &&
+      (record?.cleanup?.start?.derivedComposeWritten === true ||
+        record?.cleanup?.resume?.derivedComposeWritten === true ||
+        sandboxOwnsFile);
     if (shouldRemoveFile) {
       try {
         const stat = fs.lstatSync(derivedAbs);
-        if (stat.isFile() || stat.isSymbolicLink()) {
+        if (stat.isFile()) {
           fs.unlinkSync(derivedAbs);
         }
       } catch (err) {
@@ -1361,6 +1370,72 @@ const updateSliceUnderLock = (ctx, paths, sliceId, mutate) => {
   const updated = { ...next, updatedAt: ctx.nowIso() };
   ctx.state.writeSlice(paths, sliceId, updated);
   return updated;
+};
+
+const persistSliceDerivedComposeFileLocked = async (ctx, paths, sliceId, derivedRel) => {
+  const current = ctx.state.readSlice(paths, sliceId, null);
+  if (!isPlainObject(current)) return current;
+  if (normalizeRepoRelPath(current.derivedComposeFile) !== null) return current;
+  return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+    ...record,
+    derivedComposeFile: derivedRel,
+  }));
+};
+
+const ensureDerivedComposeWithOwnershipLocked = async (
+  ctx,
+  {
+    mainRoot,
+    paths,
+    sliceId,
+    record,
+    sandboxRecord,
+    worktreePath,
+    operation,
+    projectName,
+    onPrepared,
+    onWritten,
+  },
+) => {
+  let latestRecord = record;
+  const result = await ensureDerivedComposeOrThrow(ctx, {
+    mainRoot,
+    paths,
+    sliceId,
+    record,
+    sandboxRecord,
+    worktreePath,
+    operation,
+    projectName,
+    onPrepared: async ({ derivedRel }) => {
+      const persisted = await persistSliceDerivedComposeFileLocked(
+        ctx,
+        paths,
+        sliceId,
+        derivedRel,
+      );
+      if (isPlainObject(persisted)) latestRecord = persisted;
+      if (typeof onPrepared === 'function') {
+        await Promise.resolve(onPrepared({ derivedRel, record: latestRecord }));
+      }
+    },
+    onWritten,
+  });
+  let latestSandboxRecord = sandboxRecord;
+  if (isPlainObject(result.sandboxRecord)) {
+    if (
+      isPlainObject(sandboxRecord) &&
+      result.sandboxRecord.derivedComposeFile !== sandboxRecord.derivedComposeFile
+    ) {
+      ctx.state.writeSandbox(paths, sliceId, result.sandboxRecord);
+    }
+    latestSandboxRecord = result.sandboxRecord;
+  }
+  return {
+    result,
+    record: latestRecord,
+    sandboxRecord: latestSandboxRecord,
+  };
 };
 
 const checkpointStart = (ctx, paths, sliceId, patch) =>
@@ -3116,7 +3191,8 @@ const verifyClosingConsistency = async (ctx, { mainRoot, record }) => {
   }
 };
 
-const prepareActiveCloseLocked = async (ctx, { mainRoot, paths, sliceId, record }) => {
+const prepareActiveCloseLocked = async (ctx, { mainRoot, paths, sliceId, record: initialRecord }) => {
+  let record = initialRecord;
   const worktreePath = recordWorktreePath(record, mainRoot, sliceId);
   for (const [field, label] of [
     ['integrationBaseSha', 'integration_base_sha'],
@@ -3130,6 +3206,19 @@ const prepareActiveCloseLocked = async (ctx, { mainRoot, paths, sliceId, record 
         details: { sliceId, field },
       });
     }
+  }
+
+  if (record.sandboxEnabled === true && fs.existsSync(worktreePath)) {
+    const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+      mainRoot,
+      paths,
+      sliceId,
+      record,
+      sandboxRecord: ctx.state.readSandbox(paths, sliceId, null),
+      worktreePath,
+      operation: 'close',
+    });
+    record = ensured.record;
   }
 
   let worktreeDirty;
@@ -3300,7 +3389,7 @@ const prepareActiveCloseLocked = async (ctx, { mainRoot, paths, sliceId, record 
   await assertDerivedComposeNotTrackedOnBranch(ctx, { mainRoot, record, sliceId });
 
   if (record.sandboxEnabled === true) {
-    const sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
+    let sandboxRecord = ctx.state.readSandbox(paths, sliceId, null);
     if (!isPlainObject(sandboxRecord)) {
       throw new SliceError(
         `Cannot close slice "${sliceId}": sandbox record is missing; the sandbox is not healthy`,
@@ -3319,6 +3408,17 @@ const prepareActiveCloseLocked = async (ctx, { mainRoot, paths, sliceId, record 
         },
       );
     }
+    const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+      mainRoot,
+      paths,
+      sliceId,
+      record,
+      sandboxRecord,
+      worktreePath,
+      operation: 'close',
+    });
+    record = ensured.record;
+    sandboxRecord = ensured.sandboxRecord;
     if (shouldRunCloseHealthCheck(ctx)) {
       try {
         const health = await Promise.resolve(
@@ -3452,6 +3552,17 @@ const advanceCleanupLocked = async (ctx, { mainRoot, paths, sliceId }) => {
   if (current.sandboxEnabled === true) {
     if (mode === 'volumes') {
       if (isPlainObject(sandboxRecord) && sandboxRecord.stackStatus !== 'destroyed') {
+        const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+          mainRoot,
+          paths,
+          sliceId,
+          record: current,
+          sandboxRecord,
+          worktreePath,
+          operation: 'close',
+        });
+        current = ensured.record;
+        sandboxRecord = ensured.sandboxRecord;
         await update({ step: 'stop_sandbox', stopMode: 'volumes' });
         let stopped;
         try {
@@ -3526,6 +3637,17 @@ const advanceCleanupLocked = async (ctx, { mainRoot, paths, sliceId }) => {
         );
       }
       if (sandboxRecord.stackStatus !== 'stopped') {
+        const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+          mainRoot,
+          paths,
+          sliceId,
+          record: current,
+          sandboxRecord,
+          worktreePath,
+          operation: 'close',
+        });
+        current = ensured.record;
+        sandboxRecord = ensured.sandboxRecord;
         await update({ step: 'stop_sandbox', stopMode: 'containers' });
         let stopped;
         try {
@@ -3733,14 +3855,19 @@ const finalizeCloseRemovalLocked = async (ctx, { mainRoot, paths, sliceId }) => 
     current = await setCloseCheckpointLocked(ctx, paths, sliceId, { worktreeRemoved: true });
   }
 
-  await cleanupDerivedComposeExclude(ctx, {
-    mainRoot,
-    paths,
-    sliceId,
-    record: current,
-    sandboxRecord: ctx.state.readSandbox(paths, sliceId, null),
-    worktreePath: recordWorktreePath(current, mainRoot, sliceId),
-  });
+  if (current.cleanup?.close?.derivedComposeCleaned !== true) {
+    await cleanupDerivedComposeExclude(ctx, {
+      mainRoot,
+      paths,
+      sliceId,
+      record: current,
+      sandboxRecord: ctx.state.readSandbox(paths, sliceId, null),
+      worktreePath: recordWorktreePath(current, mainRoot, sliceId),
+    });
+    current = await setCloseCheckpointLocked(ctx, paths, sliceId, {
+      derivedComposeCleaned: true,
+    });
+  }
 
   current = await setCloseCheckpointLocked(ctx, paths, sliceId, {
     step: 'delete_docs_backup',
@@ -4006,7 +4133,7 @@ export async function reconcileClosing(options = {}) {
 }
 
 const reconcileActiveCompletedMergeLocked = async (ctx, { mainRoot, paths, sliceId }) => {
-  const current = ctx.state.readSlice(paths, sliceId, null);
+  let current = ctx.state.readSlice(paths, sliceId, null);
   if (!current) {
     throw new SliceError(`Slice record "${sliceId}" does not exist`, {
       code: 'SLICE_NOT_FOUND',
@@ -4107,6 +4234,18 @@ const reconcileActiveCompletedMergeLocked = async (ctx, { mainRoot, paths, slice
     );
   }
   const worktreePath = recordWorktreePath(current, mainRoot, sliceId);
+  if (current.sandboxEnabled === true && fs.existsSync(worktreePath)) {
+    const ensured = await ensureDerivedComposeWithOwnershipLocked(ctx, {
+      mainRoot,
+      paths,
+      sliceId,
+      record: current,
+      sandboxRecord: ctx.state.readSandbox(paths, sliceId, null),
+      worktreePath,
+      operation: 'close',
+    });
+    current = ensured.record;
+  }
   let worktreeDirty;
   try {
     worktreeDirty = await Promise.resolve(ctx.git.getDirty(worktreePath));
