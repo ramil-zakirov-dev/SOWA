@@ -1013,8 +1013,8 @@ test('setup registers slice tools and guard hooks alongside agents and bootstrap
     deps: { mainRoot: path.resolve(os.tmpdir(), 'sowa-plugin-setup-main') },
   });
   assert.equal(agents.length, 6);
-  assert.deepEqual(tools, TOOL_NAMES);
-  assert.deepEqual([...hooks.keys()], SESSION_HOOK_NAMES);
+  assert.deepEqual(tools, [...TOOL_NAMES, 'sowa_compact']);
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
   for (const fns of hooks.values()) {
     assert.equal(fns.length, 1);
     assert.equal(typeof fns[0], 'function');
@@ -1031,7 +1031,7 @@ test('setup isolates tool registration failures but still registers agents and h
   const { logger, errors } = errorLogger();
   await setup(ctx, { logger, useChildCache: false });
   assert.equal(agents.length, 6);
-  assert.deepEqual([...hooks.keys()], SESSION_HOOK_NAMES);
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
   assert.ok(
     errors.some((args) => String(args[0]).includes('slice tool registration failed')),
   );
@@ -1042,7 +1042,7 @@ test('setup still works when ctx.tool.transform is unavailable and warns', async
   const { logger, warns } = errorLogger();
   await setup(ctx, { logger, useChildCache: false });
   assert.equal(agents.length, 6);
-  assert.deepEqual([...hooks.keys()], SESSION_HOOK_NAMES);
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
   assert.ok(warns.some((args) => String(args[0]).includes('tool.transform')));
 });
 

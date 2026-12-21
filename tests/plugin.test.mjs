@@ -104,7 +104,7 @@ test('registerAgents isolates rejected agent additions', async () => {
   assert.equal(errors.length, 1);
 });
 
-test('setup registers agents and all three V2 session hooks', async () => {
+test('setup registers agents, all bootstrap session hooks, and the prompt hook', async () => {
   const registeredAgents = [];
   const hooks = new Map();
   const ctx = {
@@ -122,7 +122,7 @@ test('setup registers agents and all three V2 session hooks', async () => {
   await setup(ctx, { logger: { error: () => {}, warn: () => {} }, useChildCache: false });
 
   assert.equal(registeredAgents.length, 6);
-  assert.deepEqual([...hooks.keys()], SESSION_HOOK_NAMES);
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
 });
 
 test('bootstrap hook injects once per top-level session and is idempotent', async () => {
@@ -246,7 +246,7 @@ test('setup without ctx.tool.transform warns and still registers agents and hook
   });
 
   assert.equal(registeredAgents.length, 6);
-  assert.deepEqual(hooks, SESSION_HOOK_NAMES);
+  assert.deepEqual(hooks, [...SESSION_HOOK_NAMES, 'prompt']);
   assert.ok(warnings.some((args) => String(args[0]).includes('tool.transform')));
 });
 
@@ -285,8 +285,9 @@ test('setup registers slice tools alongside agents and hooks', async () => {
     'sowa_slice_discard',
     'sowa_slice_recover',
     'sowa_slice_status',
+    'sowa_compact',
   ]);
-  assert.deepEqual([...hooks.keys()], SESSION_HOOK_NAMES);
+  assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
 });
 
 test('setup isolates slice tool registration failures', async () => {
@@ -318,7 +319,7 @@ test('setup isolates slice tool registration failures', async () => {
   );
 
   assert.equal(registeredAgents.length, 6);
-  assert.deepEqual(hooks, SESSION_HOOK_NAMES);
+  assert.deepEqual(hooks, [...SESSION_HOOK_NAMES, 'prompt']);
   assert.ok(errors.some((args) => String(args[0]).includes('slice tool registration failed')));
 });
 

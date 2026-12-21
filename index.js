@@ -3,14 +3,23 @@
  *
  * Pure ESM JavaScript with zero runtime dependencies.
  * Registers six workflow subagents via `ctx.agent.transform`, seven slice
- * lifecycle tools via `ctx.tool.transform`, and session hooks on `context`,
- * `compaction`, and `generate` that guard bound slice sessions and inject the
- * workflow bootstrap while keeping prefix caching aligned.
+ * lifecycle tools and the direct `sowa_compact` tool via `ctx.tool.transform`,
+ * session hooks on `context`, `compaction`, and `generate` that guard bound
+ * slice sessions and inject the workflow bootstrap while keeping prefix caching
+ * aligned, and a separate `prompt` hook plus filtered event subscription for
+ * compaction automation.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  COMPACTION_EVENT_TYPES,
+  createCompactionController,
+} from './scripts/compaction/controller.mjs';
+import { normalizePlanPath } from './scripts/compaction/plan-path.mjs';
+import { resolvePolicyForDirectory } from './scripts/compaction/policy.mjs';
+import { resolveSessionDirectory } from './scripts/compaction/root.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
 import * as gitModule from './scripts/slice/git.mjs';
 import * as lifecycleModule from './scripts/slice/lifecycle.mjs';
@@ -22,6 +31,7 @@ const DEFAULT_WORKFLOW_PATH = path.join(__dirname, 'rules', 'workflow.md');
 
 export const BOOTSTRAP_MARKER = '<!-- sowa:workflow-bootstrap -->';
 export const SESSION_HOOK_NAMES = ['context', 'compaction', 'generate'];
+export const COMPACTION_TOOL_NAME = 'sowa_compact';
 
 const CHILD_SESSION_CACHE_MAX = 512;
 const _childSessionCache = new Map();
@@ -818,6 +828,416 @@ export async function registerSliceTools(ctx, options = {}) {
   return result;
 }
 
+const warnCompaction = (logger, message, err) => {
+  const detail = err instanceof Error ? err.message : err === undefined ? '' : String(err);
+  const line = detail ? `${message}: ${detail}` : message;
+  try {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(line);
+    } else {
+      console.warn(line);
+    }
+  } catch {
+    // Logging must never break tool execution or event handling.
+  }
+};
+
+export function buildCompactionDirective({ mode, gate, autoStart } = {}) {
+  if (mode !== 'manual' && mode !== 'auto' && mode !== 'off') {
+    throw new Error(
+      `buildCompactionDirective requires mode manual, auto, or off; received "${mode}"`,
+    );
+  }
+  if (gate !== 'plan_ready' && gate !== 'slice_pass') {
+    throw new Error(
+      `buildCompactionDirective requires gate plan_ready or slice_pass; received "${gate}"`,
+    );
+  }
+
+  if (mode === 'manual') {
+    return "Compaction mode is manual: stop the current turn now and tell the owner to compact context manually, then wait for the owner's next message.";
+  }
+  if (mode === 'off') {
+    return "Compaction mode is off: proceed without mentioning compaction; finish the gate report, end the turn, and wait for the owner's next message.";
+  }
+  if (gate === 'slice_pass') {
+    return "Compaction mode is auto: SOWA will compact context automatically after this turn. Stop now and wait for the owner's next message; no next slice and no automatic execution will start.";
+  }
+  if (autoStart === true) {
+    return 'Compaction mode is auto with automatic execution enabled: SOWA will compact context and then start execution automatically after this turn completes. In this turn only produce the stop-gate report and do not start execution now.';
+  }
+  return "Compaction mode is auto: SOWA will compact context automatically after this turn and before the next model call or waiting prompts. Stop now and wait for the owner's next instruction; no execution will start automatically.";
+}
+
+const CHILD_SESSION_DIRECTIVE =
+  'SOWA sowa_compact is only for top-level workflow orchestration; child or subagent sessions cannot schedule compaction.';
+
+const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache }) => ({
+  name: COMPACTION_TOOL_NAME,
+  description:
+    'Evaluate the configured compaction policy at a SOWA workflow gate and return the mode-specific directive for the model.',
+  options: { codemode: false },
+  inputSchema: {
+    type: 'object',
+    properties: {
+      gate: {
+        type: 'string',
+        enum: ['plan_ready', 'slice_pass'],
+        description:
+          'Workflow gate: plan_ready after saving a plan, or slice_pass after slice verification passes',
+      },
+      plan_path: {
+        type: 'string',
+        minLength: 1,
+        description: 'Repository-relative plan path required for gate plan_ready',
+      },
+    },
+    required: ['gate'],
+    additionalProperties: false,
+  },
+  async execute(input, context) {
+    assertToolInputObject(input, COMPACTION_TOOL_NAME);
+    const gate = input.gate;
+    if (gate !== 'plan_ready' && gate !== 'slice_pass') {
+      throw new Error(
+        `${COMPACTION_TOOL_NAME} requires "gate" to be "plan_ready" or "slice_pass"`,
+      );
+    }
+    const planPathInput =
+      gate === 'plan_ready'
+        ? requireToolString(input, 'plan_path', COMPACTION_TOOL_NAME)
+        : undefined;
+    const sessionID = requireToolSessionId(context, COMPACTION_TOOL_NAME);
+
+    const hasSessionGet = typeof ctx?.session?.get === 'function';
+    const child = hasSessionGet
+      ? await isChildSession(
+          (id) => ctx.session.get({ sessionID: id }),
+          sessionID,
+          { useCache: useChildCache },
+        )
+      : false;
+    if (child) {
+      return CHILD_SESSION_DIRECTIVE;
+    }
+
+    let directory;
+    try {
+      directory = await resolveSessionDirectory(ctx, sessionID);
+    } catch (err) {
+      warnCompaction(
+        logger,
+        `[sowa] failed to resolve session directory for ${COMPACTION_TOOL_NAME}; falling back to manual compaction`,
+        err,
+      );
+      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+    }
+
+    let resolved;
+    try {
+      resolved = resolvePolicyForDirectory(directory, { logger });
+    } catch (err) {
+      warnCompaction(
+        logger,
+        `[sowa] failed to resolve compaction policy for ${COMPACTION_TOOL_NAME}; falling back to manual compaction`,
+        err,
+      );
+      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+    }
+    if (
+      !resolved ||
+      typeof resolved !== 'object' ||
+      resolved.fallback === true ||
+      !resolved.policy ||
+      typeof resolved.policy !== 'object'
+    ) {
+      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+    }
+
+    const policy = resolved.policy;
+    const mode = policy.mode === 'auto' || policy.mode === 'off' ? policy.mode : 'manual';
+    const autoStart = policy.autoStart === true;
+
+    if (mode === 'manual' || mode === 'off') {
+      return buildCompactionDirective({ mode, gate, autoStart });
+    }
+
+    if (!controller || typeof controller.canAutomate !== 'function' || !controller.canAutomate()) {
+      warnCompaction(
+        logger,
+        `[sowa] automatic compaction capabilities are unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
+      );
+      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+    }
+
+    let normalizedPlanPath;
+    if (gate === 'plan_ready') {
+      try {
+        normalizedPlanPath = normalizePlanPath(resolved.root, planPathInput);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`${COMPACTION_TOOL_NAME} rejected plan_path: ${detail}`);
+      }
+    }
+
+    try {
+      controller.registerGate({
+        sessionID,
+        gate,
+        ...(gate === 'plan_ready' ? { planPath: normalizedPlanPath } : {}),
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`${COMPACTION_TOOL_NAME} failed to record pending gate: ${detail}`);
+    }
+
+    return buildCompactionDirective({ mode: 'auto', gate, autoStart });
+  },
+});
+
+/**
+ * Register the direct `sowa_compact` tool through the OpenCode V2 tool
+ * transform API. Registration failures are isolated and never break setup.
+ */
+export async function registerCompactionTool(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const logger = opts.logger ?? console;
+  const useChildCache = opts.useChildCache ?? true;
+  const controller =
+    opts.controller ??
+    createCompactionController({
+      ctx,
+      logger,
+      ...(typeof opts.resolvePolicy === 'function' ? { resolvePolicy: opts.resolvePolicy } : {}),
+      ...(typeof opts.now === 'function' ? { now: opts.now } : {}),
+      ...(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
+      ...(opts.maxEntries !== undefined ? { maxEntries: opts.maxEntries } : {}),
+    });
+
+  if (!ctx?.tool || typeof ctx.tool.transform !== 'function') {
+    logger.warn?.('[sowa] ctx.tool.transform is unavailable; skipping compaction tool registration');
+    return { registered: false };
+  }
+
+  const definition = createCompactionToolDefinition({
+    ctx,
+    controller,
+    logger,
+    useChildCache,
+  });
+
+  let registered = false;
+  let transformResult;
+  try {
+    transformResult = await ctx.tool.transform((draft) => {
+      if (!draft || typeof draft.add !== 'function') {
+        logger.warn?.('[sowa] tool draft API unsupported; skipped compaction tool registration');
+        return;
+      }
+      try {
+        draft.add(definition);
+        registered = true;
+      } catch (err) {
+        logger.error?.(
+          `[sowa] compaction tool "${COMPACTION_TOOL_NAME}" rejected by host, skipping:`,
+          err,
+        );
+      }
+    });
+  } catch (err) {
+    logger.error?.('[sowa] compaction tool registration failed:', err);
+    return { registered: false };
+  }
+
+  const result = { registered };
+  if (typeof transformResult === 'function') {
+    result.dispose = transformResult;
+  } else if (isPlainObject(transformResult) && typeof transformResult.dispose === 'function') {
+    result.dispose = () => transformResult.dispose();
+  }
+  return result;
+}
+
+const getEventStreamIterator = (stream) => {
+  if (!stream || (typeof stream !== 'object' && typeof stream !== 'function')) return null;
+  if (typeof stream[Symbol.asyncIterator] === 'function') return stream[Symbol.asyncIterator]();
+  if (typeof stream[Symbol.iterator] === 'function') return stream[Symbol.iterator]();
+  if (typeof stream.next === 'function') return stream;
+  return null;
+};
+
+/**
+ * Start consuming filtered compaction events from `ctx.event.subscribe`.
+ * Returns a handle that aborts the subscription and stops the loop.
+ */
+export function startCompactionEvents(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const controller = opts.controller;
+  const logger = opts.logger ?? console;
+  const abortController = new AbortController();
+  let stopped = false;
+  let active = false;
+  let iterator = null;
+
+  const setControllerActive = (value) => {
+    try {
+      if (controller && typeof controller.setSubscriptionActive === 'function') {
+        controller.setSubscriptionActive(value);
+      }
+    } catch (err) {
+      logger.error?.('[sowa] failed to update compaction subscription state:', err);
+    }
+  };
+
+  const abortSignal = () => {
+    try {
+      abortController.abort();
+    } catch {
+      // Aborting must not throw into cleanup paths.
+    }
+  };
+
+  const stop = () => {
+    const alreadyStopped = stopped;
+    stopped = true;
+    active = false;
+    abortSignal();
+    if (!alreadyStopped && iterator && typeof iterator.return === 'function') {
+      try {
+        Promise.resolve(iterator.return()).catch(() => {});
+      } catch {
+        // Iterator cleanup failures are isolated.
+      }
+    }
+    setControllerActive(false);
+  };
+
+  const subscribe = ctx?.event?.subscribe;
+  if (typeof subscribe !== 'function') {
+    warnCompaction(
+      logger,
+      '[sowa] ctx.event.subscribe is unavailable; automatic compaction disabled',
+    );
+    setControllerActive(false);
+    return { stop: abortSignal, active: () => false };
+  }
+
+  let stream;
+  try {
+    stream = subscribe.call(ctx.event, {
+      types: [...COMPACTION_EVENT_TYPES],
+      signal: abortController.signal,
+    });
+  } catch (err) {
+    warnCompaction(
+      logger,
+      '[sowa] compaction event subscription failed; automatic compaction disabled',
+      err,
+    );
+    setControllerActive(false);
+    return { stop: abortSignal, active: () => false };
+  }
+
+  const isThenable = Boolean(stream && typeof stream.then === 'function');
+  if (!isThenable && !getEventStreamIterator(stream)) {
+    warnCompaction(
+      logger,
+      '[sowa] compaction event subscription returned no event stream; automatic compaction disabled',
+    );
+    setControllerActive(false);
+    return { stop: abortSignal, active: () => false };
+  }
+
+  active = true;
+  setControllerActive(true);
+
+  const deactivate = (message, err) => {
+    if (stopped) return;
+    stopped = true;
+    active = false;
+    if (message) warnCompaction(logger, message, err);
+    setControllerActive(false);
+  };
+
+  const consume = async (resolvedStream) => {
+    if (stopped) return;
+    const nextIterator = getEventStreamIterator(resolvedStream);
+    if (!nextIterator) {
+      deactivate(
+        '[sowa] compaction event subscription returned no event stream; automatic compaction disabled',
+      );
+      return;
+    }
+    iterator = nextIterator;
+
+    while (!stopped) {
+      let step;
+      try {
+        step = await iterator.next();
+      } catch (err) {
+        if (stopped || abortController.signal.aborted) break;
+        deactivate(
+          '[sowa] compaction event subscription failed; automatic compaction disabled',
+          err,
+        );
+        return;
+      }
+      if (stopped) break;
+      if (!step || step.done) break;
+      try {
+        if (controller && typeof controller.handleEvent === 'function') {
+          controller.handleEvent(step.value);
+        }
+      } catch (err) {
+        warnCompaction(logger, '[sowa] compaction event handling failed', err);
+      }
+    }
+
+    if (!stopped) {
+      stopped = true;
+      active = false;
+      setControllerActive(false);
+    }
+  };
+
+  Promise.resolve(stream).then(consume, (err) => {
+    deactivate(
+      '[sowa] compaction event subscription failed; automatic compaction disabled',
+      err,
+    );
+  });
+
+  return {
+    stop,
+    active: () => active,
+  };
+}
+
+const readPromptHookSessionId = (event) => {
+  for (const candidate of [
+    event?.sessionID,
+    event?.sessionId,
+    event?.session?.id,
+    event?.data?.sessionID,
+    event?.data?.session?.id,
+  ]) {
+    if (isNonEmptyString(candidate)) return candidate;
+  }
+  return null;
+};
+
+const createPromptCancellationHook = ({ controller, logger = console }) => async (event) => {
+  try {
+    const sessionId = readPromptHookSessionId(event);
+    if (!sessionId) return;
+    if (controller && typeof controller.cancelPending === 'function') {
+      controller.cancelPending(sessionId, 'owner prompt admitted');
+    }
+  } catch (err) {
+    logger.error?.('[sowa] prompt hook failed:', err);
+  }
+};
+
 const readGuardSessionId = (event) => {
   for (const candidate of [event?.sessionID, event?.session?.id]) {
     if (isNonEmptyString(candidate)) return candidate;
@@ -1016,6 +1436,20 @@ export async function setup(ctx, options = {}) {
     logger.error('[sowa] slice tool registration failed:', err);
   }
 
+  const controller = createCompactionController({ ctx, logger });
+  let compactionTool = { registered: false };
+  try {
+    compactionTool = await registerCompactionTool(ctx, {
+      logger,
+      controller,
+      useChildCache: options.useChildCache ?? true,
+    });
+  } catch (err) {
+    logger.error('[sowa] compaction tool registration failed:', err);
+  }
+
+  const subscription = startCompactionEvents(ctx, { controller, logger });
+
   const bootstrapHook = createBootstrapHook({
     ctx,
     getBootstrap: () => loadWorkflowBootstrap(workflowPath, { sowaRoot }),
@@ -1042,6 +1476,33 @@ export async function setup(ctx, options = {}) {
       logger.error(`[sowa] session hook registration failed (${hookName}):`, err);
     }
   }
+
+  const promptHook = createPromptCancellationHook({ controller, logger });
+  try {
+    await ctx.session.hook('prompt', promptHook);
+  } catch (err) {
+    logger.error('[sowa] session hook registration failed (prompt):', err);
+  }
+
+  return () => {
+    try {
+      subscription.stop();
+    } catch (err) {
+      logger.error('[sowa] compaction event subscription cleanup failed:', err);
+    }
+    try {
+      controller.dispose();
+    } catch (err) {
+      logger.error('[sowa] compaction controller cleanup failed:', err);
+    }
+    try {
+      if (compactionTool && typeof compactionTool.dispose === 'function') {
+        compactionTool.dispose();
+      }
+    } catch (err) {
+      logger.error('[sowa] compaction tool cleanup failed:', err);
+    }
+  };
 }
 
 export default {
