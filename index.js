@@ -877,7 +877,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
   description:
     'Evaluate the configured compaction policy at a SOWA workflow gate and return the mode-specific directive for the model.',
   options: { codemode: false },
-  inputSchema: {
+  input: {
     type: 'object',
     properties: {
       gate: {
@@ -918,7 +918,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         )
       : false;
     if (child) {
-      return CHILD_SESSION_DIRECTIVE;
+      return { content: CHILD_SESSION_DIRECTIVE };
     }
 
     let directory;
@@ -930,7 +930,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         `[sowa] failed to resolve session directory for ${COMPACTION_TOOL_NAME}; falling back to manual compaction`,
         err,
       );
-      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
     }
 
     let resolved;
@@ -942,7 +942,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         `[sowa] failed to resolve compaction policy for ${COMPACTION_TOOL_NAME}; falling back to manual compaction`,
         err,
       );
-      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
     }
     if (
       !resolved ||
@@ -951,7 +951,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
       !resolved.policy ||
       typeof resolved.policy !== 'object'
     ) {
-      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
     }
 
     const policy = resolved.policy;
@@ -965,7 +965,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
           logger,
           `[sowa] repository root is unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
         );
-        return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+        return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
       }
       try {
         normalizedPlanPath = normalizePlanPath(resolved.root, planPathInput);
@@ -976,7 +976,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
     }
 
     if (mode === 'manual' || mode === 'off') {
-      return buildCompactionDirective({ mode, gate, autoStart });
+      return { content: buildCompactionDirective({ mode, gate, autoStart }) };
     }
 
     if (!controller || typeof controller.canAutomate !== 'function' || !controller.canAutomate()) {
@@ -984,7 +984,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
         logger,
         `[sowa] automatic compaction capabilities are unavailable; ${COMPACTION_TOOL_NAME} falls back to manual behavior`,
       );
-      return buildCompactionDirective({ mode: 'manual', gate, autoStart: false });
+      return { content: buildCompactionDirective({ mode: 'manual', gate, autoStart: false }) };
     }
 
     try {
@@ -998,7 +998,7 @@ const createCompactionToolDefinition = ({ ctx, controller, logger, useChildCache
       throw new Error(`${COMPACTION_TOOL_NAME} failed to record pending gate: ${detail}`);
     }
 
-    return buildCompactionDirective({ mode: 'auto', gate, autoStart });
+    return { content: buildCompactionDirective({ mode: 'auto', gate, autoStart }) };
   },
 });
 

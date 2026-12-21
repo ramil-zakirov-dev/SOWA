@@ -219,7 +219,12 @@ const createHarness = async (t, options = {}) => {
   const execute = async (input, context = { sessionID }) => {
     const tool = tools.get(COMPACTION_TOOL_NAME);
     assert.ok(tool, 'sowa_compact tool should be registered');
-    return tool.execute(input, context);
+    const result = await tool.execute(input, context);
+    assert.equal(typeof result, 'object');
+    assert.notEqual(result, null);
+    assert.equal(Array.isArray(result), false);
+    assert.equal(typeof result.content, 'string');
+    return result.content;
   };
 
   return {
@@ -268,12 +273,28 @@ test('registerCompactionTool registers sowa_compact as a direct tool with strict
   assert.equal(definition.name, COMPACTION_TOOL_NAME);
   assert.equal(definition.name, 'sowa_compact');
   assert.deepEqual(definition.options, { codemode: false });
-  assert.equal(definition.inputSchema.type, 'object');
-  assert.deepEqual(definition.inputSchema.required, ['gate']);
-  assert.deepEqual(definition.inputSchema.properties.gate.enum, ['plan_ready', 'slice_pass']);
-  assert.equal(definition.inputSchema.properties.plan_path.type, 'string');
-  assert.equal(definition.inputSchema.additionalProperties, false);
+  assert.equal(definition.input.type, 'object');
+  assert.deepEqual(definition.input.required, ['gate']);
+  assert.deepEqual(definition.input.properties.gate.enum, ['plan_ready', 'slice_pass']);
+  assert.equal(definition.input.properties.plan_path.type, 'string');
+  assert.equal(definition.input.additionalProperties, false);
+  assert.equal('inputSchema' in definition, false);
   assert.equal(warnings.length, 0);
+});
+
+test('sowa_compact returns structured Tool.Result content', async (t) => {
+  const h = await createHarness(t, { planPath: PLAN_PATH });
+  const tool = h.tools.get(COMPACTION_TOOL_NAME);
+  const result = await tool.execute(
+    { gate: 'plan_ready', plan_path: PLAN_PATH },
+    { sessionID: 'session-1' },
+  );
+  assert.equal(typeof result, 'object');
+  assert.notEqual(result, null);
+  assert.equal(Array.isArray(result), false);
+  assert.equal(typeof result.content, 'string');
+  assert.match(result.content, /manual/i);
+  assert.equal('output' in result, false);
 });
 
 test('registerCompactionTool warns and returns unregistered without ctx.tool.transform', async () => {
@@ -737,7 +758,8 @@ test('startCompactionEvents stop aborts signal, stops loop, and clears pending s
     { gate: 'plan_ready', plan_path: PLAN_PATH },
     { sessionID: 'session-1' },
   );
-  assert.match(directive, /auto/i);
+  assert.equal(typeof directive.content, 'string');
+  assert.match(directive.content, /auto/i);
   assert.notEqual(controller.inspect('session-1'), null);
 
   handle.stop();
@@ -813,7 +835,8 @@ test('event subscription failure clears pending state on the controller', async 
     { gate: 'plan_ready', plan_path: PLAN_PATH },
     { sessionID: 'session-1' },
   );
-  assert.match(directive, /auto/i);
+  assert.equal(typeof directive.content, 'string');
+  assert.match(directive.content, /auto/i);
   assert.notEqual(controller.inspect('session-1'), null);
 
   stream.fail(new Error('stream exploded'));
