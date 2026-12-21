@@ -11,15 +11,19 @@ import {
   createWorktree,
   deleteDocsBackup,
   detectCompletedMerge,
+  ensureLocalExclude,
   getBranchTip,
   getCurrentBranch,
   getDirty,
   getGitCommonDir,
   getHead,
+  getInfoExcludePath,
   isAncestor,
   isIgnored,
   isTrackedAtHead,
+  isTrackedAtRef,
   mergeFastForward,
+  removeLocalExclude,
   removeWorktree,
   resolveMainRoot,
   restoreDocs,
@@ -86,6 +90,15 @@ const assertSliceError = (fn, pattern) => {
     assert.equal(err.name, 'SliceError');
     assert.equal(typeof err.code, 'string');
     if (pattern) assert.match(err.message, pattern);
+    return true;
+  });
+};
+
+const assertSliceErrorCode = (fn, code) => {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof SliceError);
+    assert.equal(err.name, 'SliceError');
+    assert.equal(err.code, code);
     return true;
   });
 };
@@ -669,4 +682,263 @@ test('mergeFastForward refuses wrong branch and diverged history', (t) => {
   );
   assert.equal(getHead(repo), mainHead);
   assert.equal(getBranchTip(repo, 'feat/slice-one'), tip);
+});
+
+test('getInfoExcludePath resolves the shared absolute exclude path for main and linked worktrees', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const { worktreePath } = createWorktree(repo, 'slice-one');
+
+  const mainExclude = getInfoExcludePath(repo);
+  const expected = path.join(path.resolve(repo), '.git', 'info', 'exclude');
+  assert.equal(path.isAbsolute(mainExclude), true);
+  assert.equal(mainExclude, expected);
+  assert.equal(fs.existsSync(mainExclude), true);
+  assert.equal(getInfoExcludePath(worktreePath), mainExclude);
+});
+
+test('getInfoExcludePath wraps git failures as GIT_LOCAL_EXCLUDE_FAILED', (t) => {
+  const notRepo = makeTempDir(t, 'sowa-git-not-repo-');
+  assertSliceErrorCode(() => getInfoExcludePath(notRepo), 'GIT_LOCAL_EXCLUDE_FAILED');
+  assertSliceErrorCode(() => getInfoExcludePath(''), 'GIT_INVALID_ARGS');
+});
+
+test('ensureLocalExclude creates missing info files and manages sorted unique entries idempotently', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const infoDir = path.join(repo, '.git', 'info');
+  const excludePath = path.join(infoDir, 'exclude');
+  fs.rmSync(infoDir, { recursive: true, force: true });
+  assert.equal(fs.existsSync(excludePath), false);
+
+  ensureLocalExclude(repo, '.sowa-compose.generated.yml');
+  assert.equal(fs.existsSync(excludePath), true);
+  const expectedOne =
+    '# >>> sowa derived compose >>>\n' +
+    '/.sowa-compose.generated.yml\n' +
+    '# <<< sowa derived compose <<<\n';
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), expectedOne);
+
+  ensureLocalExclude(repo, '.sowa-compose.generated.yml');
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), expectedOne);
+
+  ensureLocalExclude(repo, 'zeta/.sowa-compose.generated.yml');
+  ensureLocalExclude(repo, 'infra/.sowa-compose.generated.yml');
+  const expectedMulti =
+    '# >>> sowa derived compose >>>\n' +
+    '/.sowa-compose.generated.yml\n' +
+    '/infra/.sowa-compose.generated.yml\n' +
+    '/zeta/.sowa-compose.generated.yml\n' +
+    '# <<< sowa derived compose <<<\n';
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), expectedMulti);
+
+  ensureLocalExclude(repo, 'zeta/.sowa-compose.generated.yml');
+  ensureLocalExclude(repo, 'infra/.sowa-compose.generated.yml');
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), expectedMulti);
+});
+
+test('ensureLocalExclude preserves unrelated content, CRLF, and files without a final newline', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const excludePath = getInfoExcludePath(repo);
+  const original = '# user comment\r\nuser-rule\r\nlast-rule';
+  fs.writeFileSync(excludePath, original, 'utf8');
+
+  ensureLocalExclude(repo, '.sowa-compose.generated.yml');
+  const text = fs.readFileSync(excludePath, 'utf8');
+  assert.equal(
+    text,
+    `${original}\n# >>> sowa derived compose >>>\n/.sowa-compose.generated.yml\n# <<< sowa derived compose <<<\n`,
+  );
+  assert.equal(text.startsWith(original), true);
+  assert.equal(text.includes('user-rule\r\n'), true);
+
+  ensureLocalExclude(repo, 'infra/.sowa-compose.generated.yml');
+  assert.equal(
+    fs.readFileSync(excludePath, 'utf8'),
+    `${original}\n# >>> sowa derived compose >>>\n/.sowa-compose.generated.yml\n/infra/.sowa-compose.generated.yml\n# <<< sowa derived compose <<<\n`,
+  );
+
+  fs.writeFileSync(
+    excludePath,
+    'keep\r\n# >>> sowa derived compose >>>\n/old.yml\n# <<< sowa derived compose <<<\r\ntail\r\n',
+    'utf8',
+  );
+  ensureLocalExclude(repo, 'new.yml');
+  assert.equal(
+    fs.readFileSync(excludePath, 'utf8'),
+    'keep\r\n# >>> sowa derived compose >>>\n/new.yml\n/old.yml\n# <<< sowa derived compose <<<\ntail\r\n',
+  );
+});
+
+test('ensureLocalExclude escapes glob, comment, and trailing-space characters', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const excludePath = getInfoExcludePath(repo);
+
+  ensureLocalExclude(repo, '#hash/a*b?c[0]/file ');
+  ensureLocalExclude(repo, '!bang/file.yml');
+  ensureLocalExclude(repo, '#hash/a*b?c[0]/file ');
+  const text = fs.readFileSync(excludePath, 'utf8');
+  assert.equal(
+    text.split('/\\#hash/a\\*b\\?c\\[0\\]/file\\ \n').length - 1,
+    1,
+  );
+  assert.ok(text.includes('/\\!bang/file.yml\n'));
+  assert.ok(
+    text.includes(
+      '# >>> sowa derived compose >>>\n/\\!bang/file.yml\n/\\#hash/a\\*b\\?c\\[0\\]/file\\ \n# <<< sowa derived compose <<<\n',
+    ),
+  );
+});
+
+test('ensureLocalExclude keeps git status clean for escaped derived paths in a worktree', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const { worktreePath } = createWorktree(repo, 'slice-one');
+  const bracketRel = 'nested/[draft]/.sowa-compose.generated.yml';
+  const hashRel = '#hash/.sowa-compose.generated.yml';
+
+  ensureLocalExclude(worktreePath, bracketRel);
+  ensureLocalExclude(worktreePath, hashRel);
+  writeFile(worktreePath, bracketRel, 'derived\n');
+  writeFile(worktreePath, hashRel, 'derived\n');
+
+  assert.equal(
+    gitOut(worktreePath, ['status', '--porcelain=v1', '--untracked-files=all']),
+    '',
+  );
+  const text = fs.readFileSync(getInfoExcludePath(repo), 'utf8');
+  assert.ok(text.includes('/nested/\\[draft\\]/.sowa-compose.generated.yml\n'));
+  assert.ok(text.includes('/\\#hash/.sowa-compose.generated.yml\n'));
+});
+
+test('removeLocalExclude removes only the matching entry and drops an empty block idempotently', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const excludePath = getInfoExcludePath(repo);
+  const original = '# keep\r\ncustom-rule\r\n';
+  fs.writeFileSync(excludePath, original, 'utf8');
+
+  ensureLocalExclude(repo, 'a/.sowa-compose.generated.yml');
+  ensureLocalExclude(repo, 'b/.sowa-compose.generated.yml');
+  removeLocalExclude(repo, 'a/.sowa-compose.generated.yml');
+
+  const afterOne = fs.readFileSync(excludePath, 'utf8');
+  assert.equal(
+    afterOne,
+    `${original}# >>> sowa derived compose >>>\n/b/.sowa-compose.generated.yml\n# <<< sowa derived compose <<<\n`,
+  );
+
+  removeLocalExclude(repo, 'missing/.sowa-compose.generated.yml');
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), afterOne);
+
+  removeLocalExclude(repo, 'b/.sowa-compose.generated.yml');
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), original);
+
+  removeLocalExclude(repo, 'b/.sowa-compose.generated.yml');
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), original);
+});
+
+test('removeLocalExclude is idempotent when the exclude file or block is missing', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const excludePath = getInfoExcludePath(repo);
+  fs.rmSync(excludePath, { force: true });
+  assert.equal(fs.existsSync(excludePath), false);
+
+  removeLocalExclude(repo, '.sowa-compose.generated.yml');
+  assert.equal(fs.existsSync(excludePath), false);
+
+  const unrelated = 'only-user-rule\r\n';
+  fs.writeFileSync(excludePath, unrelated, 'utf8');
+  removeLocalExclude(repo, '.sowa-compose.generated.yml');
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), unrelated);
+});
+
+test('ensureLocalExclude and removeLocalExclude reject unsafe derived paths', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const excludePath = getInfoExcludePath(repo);
+  const before = fs.readFileSync(excludePath, 'utf8');
+  const invalidPaths = [
+    '',
+    'bad\0path',
+    'bad\npath',
+    'bad\rpath',
+    '/absolute',
+    '../escape',
+    'a/../b',
+    'a\\b',
+    'C:/drive',
+    'a//b',
+    './a',
+  ];
+  for (const invalidPath of invalidPaths) {
+    assertSliceErrorCode(
+      () => ensureLocalExclude(repo, invalidPath),
+      'GIT_LOCAL_EXCLUDE_FAILED',
+    );
+    assertSliceErrorCode(
+      () => removeLocalExclude(repo, invalidPath),
+      'GIT_LOCAL_EXCLUDE_FAILED',
+    );
+  }
+  assert.equal(fs.readFileSync(excludePath, 'utf8'), before);
+});
+
+test('isTrackedAtRef checks a specific revision and treats pathspecs literally', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const base = getHead(repo);
+  runGit(repo, ['branch', 'other', base]);
+  const { worktreePath } = createWorktree(repo, 'slice-one');
+
+  writeFile(worktreePath, 'tracked.txt', 'tracked\n');
+  writeFile(worktreePath, 'docs/[draft].md', 'draft\n');
+  writeFile(worktreePath, 'docs/plain.md', 'plain\n');
+  runGit(worktreePath, ['add', '-A']);
+  runGit(worktreePath, ['commit', '-m', 'slice feature']);
+  writeFile(worktreePath, 'untracked.txt', 'untracked\n');
+
+  assert.equal(isTrackedAtRef(repo, 'feat/slice-one', 'tracked.txt'), true);
+  assert.equal(isTrackedAtRef(repo, 'main', 'tracked.txt'), false);
+  assert.equal(isTrackedAtRef(repo, 'other', 'tracked.txt'), false);
+  assert.equal(isTrackedAtRef(repo, 'feat/slice-one', 'untracked.txt'), false);
+  assert.equal(isTrackedAtRef(repo, 'feat/slice-one', 'docs/[draft].md'), true);
+  assert.equal(isTrackedAtRef(repo, 'feat/slice-one', 'docs/[other].md'), false);
+  assert.equal(isTrackedAtRef(repo, 'feat/slice-one', 'docs/*.md'), false);
+
+  assertSliceErrorCode(
+    () => isTrackedAtRef(repo, '--all', 'tracked.txt'),
+    'GIT_INVALID_ARGS',
+  );
+  assertSliceErrorCode(
+    () => isTrackedAtRef(repo, 'bad ref', 'tracked.txt'),
+    'GIT_INVALID_ARGS',
+  );
+  assertSliceErrorCode(
+    () => isTrackedAtRef(repo, '', 'tracked.txt'),
+    'GIT_INVALID_ARGS',
+  );
+  assertSliceErrorCode(
+    () => isTrackedAtRef(repo, 'refs/heads/missing', 'tracked.txt'),
+    'GIT_COMMAND_FAILED',
+  );
+  assertSliceErrorCode(
+    () => isTrackedAtRef(repo, 'feat/slice-one', '../escape.txt'),
+    'GIT_PATH_ESCAPE',
+  );
 });

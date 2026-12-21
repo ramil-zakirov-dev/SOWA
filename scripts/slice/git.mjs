@@ -155,6 +155,181 @@ const normalizeRepoPath = (rootAbs, relPath, label) => {
   return { abs, rel: relative.split(path.sep).join('/') };
 };
 
+const LOCAL_EXCLUDE_BEGIN = '# >>> sowa derived compose >>>';
+const LOCAL_EXCLUDE_END = '# <<< sowa derived compose <<<';
+
+const localExcludeError = (message, details) =>
+  new SliceError(message, { code: 'GIT_LOCAL_EXCLUDE_FAILED', details });
+
+const wrapLocalExcludeError = (message, err, details = {}) => {
+  if (
+    err instanceof SliceError &&
+    (err.code === 'GIT_LOCAL_EXCLUDE_FAILED' || err.code === 'LOCK_TIMEOUT')
+  ) {
+    return err;
+  }
+  const reason = err instanceof Error ? err.message : String(err);
+  return new SliceError(`${message}: ${reason}`, {
+    code: 'GIT_LOCAL_EXCLUDE_FAILED',
+    details: {
+      ...details,
+      ...(err instanceof SliceError ? { causeCode: err.code } : {}),
+    },
+  });
+};
+
+const assertDerivedExcludePath = (value, fnName) => {
+  const fail = (reason) => {
+    throw localExcludeError(`${fnName} requires a canonical repository-relative POSIX path: ${reason}`, {
+      path: value,
+    });
+  };
+  if (typeof value !== 'string' || value.length === 0) {
+    fail('path must be a non-empty string');
+  }
+  if (/[\0\r\n]/.test(value)) {
+    fail('path must not contain NUL, CR, or LF');
+  }
+  if (value.includes('\\')) {
+    fail('path must not contain backslashes');
+  }
+  if (
+    value.startsWith('/') ||
+    path.posix.isAbsolute(value) ||
+    path.win32.isAbsolute(value) ||
+    /^[A-Za-z]:/.test(value)
+  ) {
+    fail('path must be repository-relative');
+  }
+  const segments = value.split('/');
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    fail('path must not contain empty, "." or ".." segments');
+  }
+  return value;
+};
+
+const escapeGitignorePath = (relPath) => {
+  const trailingSpaceStart = relPath.replace(/ +$/, '').length;
+  let escaped = '';
+  for (let i = 0; i < relPath.length; i += 1) {
+    const ch = relPath[i];
+    if (ch === '\\' || ch === '*' || ch === '?' || ch === '[' || ch === ']') {
+      escaped += `\\${ch}`;
+    } else if ((ch === '#' || ch === '!') && i === 0) {
+      escaped += `\\${ch}`;
+    } else if (ch === ' ' && i >= trailingSpaceStart) {
+      escaped += '\\ ';
+    } else {
+      escaped += ch;
+    }
+  }
+  return escaped;
+};
+
+const formatExcludeEntry = (relPath) => `/${escapeGitignorePath(relPath)}`;
+
+const parseLineRecords = (text) => {
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== '\n') continue;
+    const hasCr = i > start && text[i - 1] === '\r';
+    lines.push({
+      content: text.slice(start, hasCr ? i - 1 : i),
+      ending: hasCr ? '\r\n' : '\n',
+    });
+    start = i + 1;
+  }
+  if (start < text.length) {
+    lines.push({ content: text.slice(start), ending: '' });
+  }
+  return lines;
+};
+
+const renderLineRecords = (lines) =>
+  lines.map((line) => `${line.content}${line.ending}`).join('');
+
+const findManagedExcludeBlock = (lines) => {
+  let start = -1;
+  let end = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const { content } = lines[i];
+    if (content === LOCAL_EXCLUDE_BEGIN) {
+      if (start !== -1) {
+        throw localExcludeError('Git exclude contains duplicate managed block start markers');
+      }
+      start = i;
+    } else if (content === LOCAL_EXCLUDE_END) {
+      if (start === -1 || end !== -1) {
+        throw localExcludeError('Git exclude contains an unmatched managed block end marker');
+      }
+      end = i;
+    }
+  }
+  if (start === -1) return null;
+  if (end === -1) {
+    throw localExcludeError('Git exclude contains an incomplete managed block');
+  }
+  return { start, end };
+};
+
+const buildManagedBlockLines = (entries) =>
+  [LOCAL_EXCLUDE_BEGIN, ...[...new Set(entries)].sort(), LOCAL_EXCLUDE_END].map(
+    (content) => ({ content, ending: '\n' }),
+  );
+
+const readExcludeFile = (excludePath) => {
+  try {
+    return fs.readFileSync(excludePath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return null;
+    throw wrapLocalExcludeError(
+      `Failed to read git exclude file "${excludePath}"`,
+      err,
+      { excludePath },
+    );
+  }
+};
+
+const writeExcludeFileAtomic = (excludePath, content) => {
+  const dir = path.dirname(excludePath);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (err) {
+    throw wrapLocalExcludeError(
+      `Failed to create git exclude directory "${dir}"`,
+      err,
+      { excludePath, dir },
+    );
+  }
+  const tempPath = path.join(
+    dir,
+    `.${path.basename(excludePath)}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(16)
+      .slice(2)}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tempPath, content, { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(tempPath, excludePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tempPath);
+    } catch {
+    }
+    throw wrapLocalExcludeError(
+      `Failed to write git exclude file "${excludePath}"`,
+      err,
+      { excludePath },
+    );
+  }
+};
+
+const blockEntries = (lines, block) =>
+  lines
+    .slice(block.start + 1, block.end)
+    .map((line) => line.content)
+    .filter((content) => content.length > 0);
+
 const normalizeRepoPathList = (
   paths,
   rootAbs,
@@ -492,6 +667,102 @@ export function isTrackedAtHead(root, relPath) {
   );
   const entries = result.stdout.split('\0').filter((entry) => entry !== '');
   return entries.includes(item.rel);
+}
+
+export function isTrackedAtRef(root, ref, relPath) {
+  const rootAbs = assertRoot(root, 'isTrackedAtRef');
+  const revision = assertRevision(ref, 'isTrackedAtRef');
+  const item = normalizeRepoPath(rootAbs, relPath, 'isTrackedAtRef path');
+  const result = runGit(
+    rootAbs,
+    ['ls-tree', '-r', '-z', '--name-only', revision, '--', item.rel],
+    { GIT_LITERAL_PATHSPECS: '1' },
+  );
+  const entries = result.stdout.split('\0').filter((entry) => entry !== '');
+  return entries.includes(item.rel);
+}
+
+export function getInfoExcludePath(root) {
+  const rootAbs = assertRoot(root, 'getInfoExcludePath');
+  let result;
+  try {
+    result = runGit(rootAbs, [
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-path',
+      'info/exclude',
+    ]);
+  } catch (err) {
+    throw wrapLocalExcludeError(
+      `Failed to resolve git info/exclude path for "${rootAbs}"`,
+      err,
+      { root: rootAbs },
+    );
+  }
+  const raw = stripTrailingNewline(result.stdout);
+  if (raw.length === 0 || !path.isAbsolute(raw)) {
+    throw localExcludeError(
+      `git rev-parse returned an invalid info/exclude path for "${rootAbs}"`,
+      { root: rootAbs, path: raw },
+    );
+  }
+  return path.resolve(raw);
+}
+
+export function ensureLocalExclude(root, derivedRel) {
+  const rootAbs = assertRoot(root, 'ensureLocalExclude');
+  const rel = assertDerivedExcludePath(derivedRel, 'ensureLocalExclude');
+  const excludePath = getInfoExcludePath(rootAbs);
+  const existing = readExcludeFile(excludePath);
+  const text = existing ?? '';
+  const lines = parseLineRecords(text);
+  const block = findManagedExcludeBlock(lines);
+  const entry = formatExcludeEntry(rel);
+  if (block) {
+    const entries = blockEntries(lines, block);
+    const merged = [...new Set([...entries, entry])].sort();
+    const nextLines = [
+      ...lines.slice(0, block.start),
+      ...buildManagedBlockLines(merged),
+      ...lines.slice(block.end + 1),
+    ];
+    const nextText = renderLineRecords(nextLines);
+    if (nextText !== text) {
+      writeExcludeFileAtomic(excludePath, nextText);
+    }
+    return;
+  }
+  const blockLines = buildManagedBlockLines([entry]);
+  const separator = text.length > 0 && !text.endsWith('\n') ? '\n' : '';
+  const nextText = `${text}${separator}${renderLineRecords(blockLines)}`;
+  writeExcludeFileAtomic(excludePath, nextText);
+}
+
+export function removeLocalExclude(root, derivedRel) {
+  const rootAbs = assertRoot(root, 'removeLocalExclude');
+  const rel = assertDerivedExcludePath(derivedRel, 'removeLocalExclude');
+  const excludePath = getInfoExcludePath(rootAbs);
+  const existing = readExcludeFile(excludePath);
+  if (existing === null) return;
+  const lines = parseLineRecords(existing);
+  const block = findManagedExcludeBlock(lines);
+  if (!block) return;
+  const entry = formatExcludeEntry(rel);
+  const entries = blockEntries(lines, block);
+  if (!entries.includes(entry)) return;
+  const remaining = [...new Set(entries.filter((item) => item !== entry))].sort();
+  const nextLines =
+    remaining.length === 0
+      ? [...lines.slice(0, block.start), ...lines.slice(block.end + 1)]
+      : [
+          ...lines.slice(0, block.start),
+          ...buildManagedBlockLines(remaining),
+          ...lines.slice(block.end + 1),
+        ];
+  const nextText = renderLineRecords(nextLines);
+  if (nextText !== existing) {
+    writeExcludeFileAtomic(excludePath, nextText);
+  }
 }
 
 export function createWorktree(mainRoot, sliceId) {
