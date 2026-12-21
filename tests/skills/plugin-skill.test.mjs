@@ -111,6 +111,66 @@ const flush = async (ticks = 4) => {
   }
 };
 
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const createReplaySkillHost = () => {
+  const transforms = [];
+  let state = new Map();
+  let reloads = 0;
+  const replay = () => {
+    const next = new Map();
+    for (const transform of transforms) {
+      transform({
+        list: () => Array.from(next.values()),
+        get: (id) => next.get(id),
+        add: (skill) => next.set(skill.id, { ...skill }),
+        update: (id, updater) => {
+          const current = next.get(id);
+          if (current) updater(current);
+        },
+        remove: (id) => next.delete(id),
+      });
+    }
+    state = next;
+  };
+  const skill = {
+    transform: async (fn) => {
+      transforms.push(fn);
+      replay();
+      return { dispose: () => {} };
+    },
+    reload: async () => {
+      reloads += 1;
+      replay();
+    },
+  };
+  return {
+    skill,
+    current: () => Array.from(state.values()),
+    reloads: () => reloads,
+  };
+};
+
+const createFakeWatcher = () => {
+  const listeners = [];
+  let closed = false;
+  return {
+    watch: (_directory, _options, listener) => {
+      listeners.push(listener);
+      return {
+        on: () => {},
+        close: () => {
+          closed = true;
+        },
+      };
+    },
+    emit: (...args) => {
+      for (const listener of listeners) listener(...args);
+    },
+    isClosed: () => closed,
+  };
+};
+
 test('parseSkillMarkdown parses CRLF frontmatter with quotes and comments', () => {
   const raw = [
     '---',
@@ -645,5 +705,168 @@ test('setup registers the repository sowa-config skill by default', async (t) =>
   assert.equal(fs.existsSync(skills[0].path), true);
   assert.match(skills[0].content, /node ".+scripts[\\/]slice\.mjs" config validate/);
   assert.equal(skills[0].content.includes('{{SOWA_CLI}}'), false);
+  assert.equal(errors.length, 0);
+});
+
+test('registerSkills accepts a loader function and re-reads skills on each transform replay', async () => {
+  let provided = [makeSkill('first')];
+  const added = [];
+  let replay;
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        replay = () => fn({ add: (skill) => added.push(skill) });
+        replay();
+      },
+    },
+  };
+
+  const result = await registerSkills(ctx, () => provided, { logger: silentLogger });
+  assert.deepEqual(result.registered, ['first']);
+  assert.deepEqual(added.map((skill) => skill.id), ['first']);
+
+  provided = [makeSkill('second')];
+  added.length = 0;
+  replay();
+  assert.deepEqual(result.registered, ['second']);
+  assert.deepEqual(added.map((skill) => skill.id), ['second']);
+});
+
+test('registerSkills logs loader failures from a loader function and skips registration', async () => {
+  const added = [];
+  const ctx = {
+    skill: {
+      transform: async (fn) => {
+        fn({ add: (skill) => added.push(skill) });
+      },
+    },
+  };
+  const { logger, errors } = makeLogger();
+
+  const result = await registerSkills(
+    ctx,
+    () => {
+      throw new Error('disk unavailable');
+    },
+    { logger },
+  );
+  assert.deepEqual(result.registered, []);
+  assert.deepEqual(added, []);
+  assert.ok(
+    errors.some((line) =>
+      line.includes('[sowa] skill loading failed; skipping skill registration:'),
+    ),
+  );
+  assert.ok(errors.some((line) => line.includes('disk unavailable')));
+});
+
+test('setup reloads skills when the skills directory changes after activation', async (t) => {
+  const skillsDir = makeTempDir(t, 'sowa-skills-hot-');
+  const host = createReplaySkillHost();
+  const watcher = createFakeWatcher();
+  const { ctx } = createSetupContext({ skill: host.skill });
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, {
+    logger,
+    skillsDir,
+    useChildCache: false,
+    watchSkills: watcher.watch,
+    skillWatchDebounceMs: 5,
+  });
+  t.after(() => cleanup());
+
+  assert.deepEqual(host.current(), []);
+
+  writeFile(
+    skillsDir,
+    'demo/SKILL.md',
+    `${makeSkillMarkdown({ name: 'Demo Hot', description: 'Initial description' })}\n`,
+  );
+  watcher.emit('rename', 'demo/SKILL.md');
+  await wait(30);
+  assert.equal(host.current().length, 1);
+  assert.equal(host.current()[0].id, 'demo');
+  assert.equal(host.current()[0].name, 'Demo Hot');
+  assert.equal(host.current()[0].description, 'Initial description');
+  assert.ok(host.reloads() > 0);
+
+  writeFile(
+    skillsDir,
+    'demo/SKILL.md',
+    `${makeSkillMarkdown({ name: 'Demo Hot', description: 'Updated description' })}\n`,
+  );
+  watcher.emit('change', 'demo/SKILL.md');
+  await wait(30);
+  assert.equal(host.current()[0].description, 'Updated description');
+
+  fs.rmSync(path.join(skillsDir, 'demo'), { recursive: true, force: true });
+  watcher.emit('rename', 'demo');
+  await wait(30);
+  assert.deepEqual(host.current(), []);
+  assert.equal(errors.length, 0);
+
+  cleanup();
+  assert.equal(watcher.isClosed(), true);
+  const reloadsAfterCleanup = host.reloads();
+  watcher.emit('change', 'demo/SKILL.md');
+  await wait(30);
+  assert.equal(host.reloads(), reloadsAfterCleanup);
+});
+
+test('setup keeps previously loaded skills when a skill file becomes invalid', async (t) => {
+  const skillsDir = createSkillsFixture(t, {
+    demo: { name: 'Demo', description: 'Valid description' },
+  });
+  const host = createReplaySkillHost();
+  const watcher = createFakeWatcher();
+  const { ctx } = createSetupContext({ skill: host.skill });
+  const { logger, errors } = makeLogger();
+  const cleanup = await setup(ctx, {
+    logger,
+    skillsDir,
+    useChildCache: false,
+    watchSkills: watcher.watch,
+    skillWatchDebounceMs: 5,
+  });
+  t.after(() => cleanup());
+
+  assert.equal(host.current()[0].description, 'Valid description');
+
+  writeFile(skillsDir, 'demo/SKILL.md', 'broken frontmatter\n');
+  watcher.emit('change', 'demo/SKILL.md');
+  await wait(30);
+  assert.equal(host.current().length, 1);
+  assert.equal(host.current()[0].description, 'Valid description');
+  assert.ok(
+    errors.some((line) =>
+      line.includes('[sowa] skill loading failed; keeping previously loaded skills:'),
+    ),
+  );
+  assert.ok(errors.some((line) => line.includes('missing YAML frontmatter')));
+});
+
+test('setup warns and continues when the skills watcher cannot start', async (t) => {
+  const skillsDir = createSkillsFixture(t, { demo: {} });
+  const host = createReplaySkillHost();
+  const { ctx, agents } = createSetupContext({ skill: host.skill });
+  const { logger, warnings, errors } = makeLogger();
+  const cleanup = await setup(ctx, {
+    logger,
+    skillsDir,
+    useChildCache: false,
+    watchSkills: () => {
+      throw new Error('watch unsupported');
+    },
+  });
+  t.after(() => cleanup());
+
+  assert.equal(agents.length, 6);
+  assert.equal(host.current().length, 1);
+  assert.ok(
+    warnings.some((line) =>
+      line.includes('[sowa] skills watcher unavailable; skill updates require a plugin reload:'),
+    ),
+  );
+  assert.ok(warnings.some((line) => line.includes('watch unsupported')));
   assert.equal(errors.length, 0);
 });

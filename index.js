@@ -356,6 +356,8 @@ export async function registerAgents(ctx, agents, { logger = console } = {}) {
 /**
  * Register skills through the OpenCode V2 skill transform API with graceful
  * degradation when the host lacks the API and isolated per-skill failures.
+ * `skills` may be an array or a loader function re-read on every transform
+ * replay so skill file changes become visible after a host skill reload.
  */
 export async function registerSkills(ctx, skills, options = {}) {
   const opts = isPlainObject(options) ? options : {};
@@ -365,9 +367,21 @@ export async function registerSkills(ctx, skills, options = {}) {
     return { registered: [] };
   }
 
+  const loadCurrentSkills = () => {
+    if (typeof skills !== 'function') return Array.isArray(skills) ? skills : [];
+    try {
+      const loaded = skills();
+      return Array.isArray(loaded) ? loaded : [];
+    } catch (err) {
+      logger.error?.('[sowa] skill loading failed; skipping skill registration:', err);
+      return [];
+    }
+  };
+
   const registered = [];
   const transformResult = await ctx.skill.transform((draft) => {
-    for (const skill of skills) {
+    registered.length = 0;
+    for (const skill of loadCurrentSkills()) {
       try {
         const hasGet = typeof draft?.get === 'function';
         const hasUpdate = typeof draft?.update === 'function';
@@ -399,6 +413,84 @@ export async function registerSkills(ctx, skills, options = {}) {
     result.dispose = () => transformResult.dispose();
   }
   return result;
+}
+
+const SKILL_WATCH_DEBOUNCE_MS = 100;
+
+/**
+ * Watch the skills directory and reload the host skill registry so added,
+ * updated, or removed skill files become visible without a full plugin reload.
+ */
+export function watchSkills(ctx, options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  const logger = opts.logger ?? console;
+  const reload = ctx?.skill?.reload;
+  const skillsDir = opts.skillsDir;
+  if (typeof reload !== 'function' || !isNonEmptyString(skillsDir)) {
+    return { stop() {} };
+  }
+  const debounceMs =
+    typeof opts.debounceMs === 'number' && Number.isFinite(opts.debounceMs) && opts.debounceMs >= 0
+      ? opts.debounceMs
+      : SKILL_WATCH_DEBOUNCE_MS;
+  const watch = typeof opts.watch === 'function' ? opts.watch : fs.watch;
+  let watcher;
+  let timer = null;
+  let stopped = false;
+
+  const reloadNow = () => {
+    timer = null;
+    if (stopped) return;
+    try {
+      const result = reload.call(ctx.skill);
+      if (result && typeof result.then === 'function') {
+        result.then(undefined, (err) => {
+          logger.error?.('[sowa] skill reload failed:', err);
+        });
+      }
+    } catch (err) {
+      logger.error?.('[sowa] skill reload failed:', err);
+    }
+  };
+  const scheduleReload = () => {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(reloadNow, debounceMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  };
+
+  try {
+    watcher = watch(skillsDir, { recursive: true }, scheduleReload);
+  } catch (err) {
+    logger.warn?.(
+      '[sowa] skills watcher unavailable; skill updates require a plugin reload:',
+      err,
+    );
+    return { stop() {} };
+  }
+  try {
+    watcher?.on?.('error', (err) => {
+      logger.warn?.('[sowa] skills watcher failed:', err);
+    });
+  } catch {
+    // Optional error subscription; watchers without it remain usable.
+  }
+
+  return {
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      try {
+        watcher?.close?.();
+      } catch (err) {
+        logger.warn?.('[sowa] skills watcher close failed:', err);
+      }
+    },
+  };
 }
 
 /**
@@ -1804,9 +1896,27 @@ export async function setup(ctx, options = {}) {
   }
 
   let skillRegistration = { registered: [] };
+  let skillWatcher = { stop() {} };
   try {
-    const skills = loadSkills(skillsDir, { sowaRoot });
-    skillRegistration = await registerSkills(ctx, skills, { logger });
+    let loadedSkills = [];
+    const loadCurrentSkills = () => {
+      try {
+        loadedSkills = loadSkills(skillsDir, { sowaRoot });
+      } catch (err) {
+        logger.error?.(
+          '[sowa] skill loading failed; keeping previously loaded skills:',
+          err,
+        );
+      }
+      return loadedSkills;
+    };
+    skillRegistration = await registerSkills(ctx, loadCurrentSkills, { logger });
+    skillWatcher = watchSkills(ctx, {
+      skillsDir,
+      logger,
+      debounceMs: options.skillWatchDebounceMs,
+      watch: options.watchSkills,
+    });
   } catch (err) {
     logger.error('[sowa] skill registration failed:', err);
   }
@@ -1873,6 +1983,11 @@ export async function setup(ctx, options = {}) {
   }
 
   return () => {
+    try {
+      skillWatcher.stop();
+    } catch (err) {
+      logger.error('[sowa] skills watcher cleanup failed:', err);
+    }
     try {
       subscription.stop();
     } catch (err) {
