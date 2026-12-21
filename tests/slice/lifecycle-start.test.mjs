@@ -2158,7 +2158,11 @@ test('startSlice rollback keeps a shared exclude entry when another slice or san
     assert.match(excludeText, /# >>> sowa derived compose >>>/);
     assert.match(excludeText, /\/\.sowa-compose\.generated\.yml/);
     assert.equal(removeCalls.length, 0);
-    assert.equal(readSlice(statePaths, 'other-slice')?.derivedComposeFile !== undefined || otherRecordKind === 'sandbox', true);
+    if (otherRecordKind === 'slice') {
+      assert.equal(readSlice(statePaths, 'other-slice')?.derivedComposeFile, `./${DERIVED_BASENAME}`);
+    } else {
+      assert.equal(readSandbox(statePaths, 'other-slice')?.derivedComposeFile, `./${DERIVED_BASENAME}`);
+    }
   };
 
   await runFailure('slice');

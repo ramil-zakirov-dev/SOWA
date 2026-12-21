@@ -779,6 +779,8 @@ const cleanupDerivedComposeExclude = async (
 
   if (typeof worktreePath === 'string' && worktreePath.trim().length > 0) {
     const derivedAbs = path.resolve(worktreePath, ...derivedRel.split('/'));
+    // Only remove a file SOWA recorded as generated; a failed exclusive open
+    // can leave an unrelated file at this path.
     const shouldRemoveFile =
       record?.cleanup?.start?.derivedComposeWritten === true || isPlainObject(sandboxRecord);
     if (shouldRemoveFile) {
