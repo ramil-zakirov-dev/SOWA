@@ -1970,6 +1970,35 @@ const createUnavailableCompactionController = () => ({
   dispose() {},
 });
 
+const isSkillListed = (result, skillId) => {
+  const skills = Array.isArray(result)
+    ? result
+    : Array.isArray(result?.data)
+      ? result.data
+      : [];
+  return skills.some(
+    (skill) =>
+      skill !== null &&
+      typeof skill === 'object' &&
+      skill.id === skillId,
+  );
+};
+
+const hasRegisteredSkill = async (ctx, skillRegistration, skillId) => {
+  if (
+    Array.isArray(skillRegistration?.registered) &&
+    skillRegistration.registered.includes(skillId)
+  ) {
+    return true;
+  }
+  if (typeof ctx?.skill?.list !== 'function') return false;
+  try {
+    return isSkillListed(await ctx.skill.list(), skillId);
+  } catch {
+    return false;
+  }
+};
+
 const resolveSetupProjectRoot = (ctx, options) => {
   if (isPlainObject(options) && isNonEmptyString(options.projectRoot)) {
     return options.projectRoot;
@@ -2042,10 +2071,7 @@ export async function setup(ctx, options = {}) {
   }
 
   let initCommandRegistration = { registered: false };
-  if (
-    Array.isArray(skillRegistration.registered) &&
-    skillRegistration.registered.includes(SOWA_INIT_SKILL_ID)
-  ) {
+  if (await hasRegisteredSkill(ctx, skillRegistration, SOWA_INIT_SKILL_ID)) {
     try {
       initCommandRegistration = await registerInitCommand(ctx, { logger });
     } catch (err) {

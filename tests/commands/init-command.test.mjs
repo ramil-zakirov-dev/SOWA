@@ -479,6 +479,9 @@ const createSetupContext = (options = {}) => {
     ctx.skill = {
       transform: async (fn) => skillTransform(fn),
     };
+    if (options.skillList) {
+      ctx.skill.list = options.skillList;
+    }
   }
 
   if (!options.noCommand) {
@@ -548,6 +551,40 @@ test('setup registers sowa-init and execute submits the fixed prompt with sowa-c
     skills: [{ id: SOWA_INIT_SKILL_ID }],
   });
   assert.equal(h.promptCalls[0].text.includes('enable sandbox'), false);
+});
+
+test('setup registers sowa-init when the host defers skill transform callbacks', async (t) => {
+  const transforms = [];
+  const state = [];
+  const replay = () => {
+    state.length = 0;
+    for (const fn of transforms) {
+      fn({ add: (skill) => state.push(skill) });
+    }
+  };
+  const h = await runSetup(t, {
+    context: {
+      skillTransform: async (fn) => {
+        transforms.push(fn);
+        setImmediate(replay);
+        return { dispose: () => {} };
+      },
+      skillList: async () => {
+        replay();
+        return { data: state.slice() };
+      },
+    },
+  });
+
+  assert.equal(h.commandTransformCalls(), 1);
+  assert.equal(h.commands.length, 1);
+  assert.equal(h.commands[0].name, SOWA_INIT_COMMAND_NAME);
+  assert.equal(
+    h.warnings.includes(
+      '[sowa] sowa-config skill is unavailable; skipping sowa-init command registration',
+    ),
+    false,
+  );
 });
 
 test('setup skips sowa-init with warning when ctx.skill API is unavailable', async (t) => {
