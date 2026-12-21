@@ -71,7 +71,7 @@ const AGENT_ISOLATION_TOKENS = {
 
 const EXPECTED_SKILLS = ['sowa-config'];
 
-const SKILL_REQUIRED_TOKENS = [
+export const SKILL_REQUIRED_TOKENS = [
   '{{SOWA_CLI}}',
   'config validate',
   '.sowa/config.json',
@@ -80,6 +80,8 @@ const SKILL_REQUIRED_TOKENS = [
   'explicit confirmation',
   'references missing environment variable',
   'subagents.shell_timeout',
+  'full-enablement target',
+  'enablement spec',
 ];
 
 const SKILL_REFERENCE_FILES = ['references/schema.md', 'references/assessment.md'];
@@ -103,8 +105,27 @@ export const SKILL_REFERENCE_REQUIRED_TOKENS = {
     'max_timeout_ms',
     'default_timeout_ms',
     'background: true',
+    'worktree.enabled: true',
+    'sandbox.enabled: true',
+    'compaction.mode: "auto"',
+    'execution.auto_start: true',
+    'full-enablement target',
   ],
 };
+
+export const SKILL_FORBIDDEN_PHRASES = {
+  'SKILL.md': [
+    'write only `.sowa/config.json`',
+    'do not edit `.gitignore`',
+    'whether to enable worktree isolation and sandbox',
+  ],
+  'references/assessment.md': [
+    'Start from safe defaults',
+    'keep sandbox disabled and explain the prerequisites',
+  ],
+};
+
+const normalizeWhitespace = (text) => text.replace(/\s+/g, ' ').trim();
 
 const checkTextHygiene = (errors, relPath, text) => {
   for (const rule of FORBIDDEN_PATTERNS) {
@@ -278,6 +299,17 @@ export function checkContracts({ root = ROOT } = {}) {
       for (const token of SKILL_REQUIRED_TOKENS) {
         if (!raw.includes(token)) {
           errors.push(`${relPath}: missing required token "${token}"`);
+        }
+      }
+
+      for (const [relFile, phrases] of Object.entries(SKILL_FORBIDDEN_PHRASES)) {
+        const filePath = path.join(skillsDir, id, ...relFile.split('/'));
+        if (!fs.existsSync(filePath)) continue;
+        const content = normalizeWhitespace(fs.readFileSync(filePath, 'utf8'));
+        for (const phrase of phrases) {
+          if (content.includes(normalizeWhitespace(phrase))) {
+            errors.push(`skills/${id}/${relFile}: forbidden phrase "${phrase}"`);
+          }
         }
       }
 

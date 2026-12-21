@@ -6,7 +6,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  SKILL_FORBIDDEN_PHRASES,
   SKILL_REFERENCE_REQUIRED_TOKENS,
+  SKILL_REQUIRED_TOKENS,
   checkContracts,
 } from '../../scripts/check-contracts.mjs';
 
@@ -139,7 +141,7 @@ test('checkContracts reports an empty skill body', (t) => {
 });
 
 test('checkContracts reports missing required skill tokens', (t) => {
-  for (const token of ['config validate', 'explicit confirmation', 'subagents.shell_timeout']) {
+  for (const token of SKILL_REQUIRED_TOKENS) {
     const fixture = makeFixtureRoot(t);
     replaceSkillToken(fixture, 'skills/sowa-config/SKILL.md', token);
 
@@ -206,6 +208,48 @@ test('checkContracts reports forbidden patterns in skill markdown', (t) => {
   }
 });
 
+test('checkContracts reports forbidden conservative phrases in skill markdown', (t) => {
+  for (const [relFile, phrases] of Object.entries(SKILL_FORBIDDEN_PHRASES)) {
+    for (const phrase of phrases) {
+      const fixture = makeFixtureRoot(t);
+      const relPath = `skills/sowa-config/${relFile}`;
+      const target = path.join(fixture, ...relPath.split('/'));
+      fs.appendFileSync(target, `\n${phrase}\n`, 'utf8');
+
+      const errors = checkContracts({ root: fixture });
+      assert.ok(
+        errors.some(
+          (error) =>
+            error.includes(relPath) &&
+            error.includes('forbidden phrase') &&
+            error.includes(phrase),
+        ),
+        `expected forbidden phrase error for ${phrase} in ${relPath}, got: ${JSON.stringify(errors)}`,
+      );
+    }
+  }
+});
+
+test('checkContracts normalizes whitespace when matching forbidden phrases', (t) => {
+  for (const [relFile, wrappedPhrase] of [
+    ['references/assessment.md', 'keep sandbox\n  disabled and explain the prerequisites'],
+    ['SKILL.md', 'whether to enable worktree\n  isolation and sandbox'],
+  ]) {
+    const fixture = makeFixtureRoot(t);
+    const relPath = `skills/sowa-config/${relFile}`;
+    const target = path.join(fixture, ...relPath.split('/'));
+    fs.appendFileSync(target, `\n${wrappedPhrase}\n`, 'utf8');
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some(
+        (error) => error.includes(relPath) && error.includes('forbidden phrase'),
+      ),
+      `expected whitespace-normalized forbidden phrase error in ${relPath}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
 test('checkContracts rejects the CLI placeholder in skill references', (t) => {
   const fixture = makeFixtureRoot(t);
   const target = path.join(fixture, 'skills', 'sowa-config', 'references', 'schema.md');
@@ -235,6 +279,8 @@ test('README documents the sowa-config skill and validation command', () => {
     'background: true',
     'Code Mode',
     'first matching rule',
+    'full-enablement target',
+    'enablement spec',
   ]) {
     assert.ok(readme.includes(token), `README.md is missing token: ${token}`);
   }
