@@ -4,11 +4,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SliceError } from './slice/errors.mjs';
+import { loadConfig } from './slice/config.mjs';
 import * as gitModule from './slice/git.mjs';
 import * as stateModule from './slice/state.mjs';
 import * as execModule from './slice/exec.mjs';
 import * as lifecycleModule from './slice/lifecycle.mjs';
 import * as portproxyModule from './slice/portproxy.mjs';
+import { resolveRepositoryRoot } from './root.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -22,6 +24,7 @@ const USAGE = `Usage:
   node scripts/slice.mjs slice discard --slice <id> [--force]
   node scripts/slice.mjs slice recover --slice <id>
   node scripts/slice.mjs slice teardown --slice <id> [--volumes]
+  node scripts/slice.mjs config validate
   node scripts/slice.mjs portproxy install|uninstall|status`;
 
 class UsageError extends Error {
@@ -706,6 +709,23 @@ const runPortproxyAction = async (action, rest, context) => {
   throw new UsageError(`Unknown portproxy action "${action}".`);
 };
 
+const runConfigAction = async (action, rest, context) => {
+  if (action === 'validate') {
+    parseOptions(rest, {}, 'config validate');
+    const root = resolveRepositoryRoot(context.cwd);
+    const configPath = path.join(root, '.sowa', 'config.json');
+    const config = loadConfig(root, { env: context.env });
+    if (!config || config.filePresent !== true) {
+      throw new SliceError(`No SOWA configuration file found at ${configPath}`, {
+        code: 'CONFIG_NOT_FOUND',
+      });
+    }
+    context.writeOut(`SOWA configuration is valid: ${configPath}\n`);
+    return 0;
+  }
+  throw new UsageError(`Unknown config action "${action}".`);
+};
+
 const dispatch = async (argv, context) => {
   if (argv.length === 0) throw new UsageError('Missing command.');
   const group = argv[0];
@@ -716,6 +736,10 @@ const dispatch = async (argv, context) => {
   if (group === 'portproxy') {
     if (argv.length < 2) throw new UsageError('Missing portproxy action.');
     return await runPortproxyAction(argv[1], argv.slice(2), context);
+  }
+  if (group === 'config') {
+    if (argv.length < 2) throw new UsageError('Missing config action.');
+    return await runConfigAction(argv[1], argv.slice(2), context);
   }
   throw new UsageError(`Unknown command "${group}".`);
 };

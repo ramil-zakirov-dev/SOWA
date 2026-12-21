@@ -109,9 +109,16 @@ When enabled:
   seven slice tools are direct tools (`options: { codemode: false }`) that
   return text/JSON content in `Tool.Result`. The CLI exposes `slice start`,
   `status`, `resume`, `exec`, `close`, `abort`, `discard`, `recover`, and
-  `teardown`, plus `portproxy install|status|uninstall`. Commands that need
-  sandbox environment variables run in the worktree through
+  `teardown`, `config validate`, plus `portproxy install|status|uninstall`.
+  Commands that need sandbox environment variables run in the worktree through
   `slice exec --slice <id> -- <command...>`.
+
+`node scripts/slice.mjs config validate` is read-only: it resolves the project
+root from the current directory (the nearest git root or nearest
+`.sowa/config.json` ancestor), validates the configuration file schema and
+cross-field rules, and checks sandbox `${VAR}` availability when sandbox is
+enabled. It does not check slice-start prerequisites such as committed config or
+compose files, `.gitignore`, a clean tree, or compose port tokens.
 
 Live OpenCode host tool registration and session moves, live WSL Podman stacks
 and portproxy end-to-end traffic, and the elevated helper installation are
