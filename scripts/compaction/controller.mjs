@@ -37,11 +37,14 @@ const describeError = (value) => {
   return String(value);
 };
 
-export function buildAutoExecutePrompt(planPath) {
+export function buildAutoExecutePrompt(planPath, { compactionSkipped = false } = {}) {
   if (!isNonEmptyString(planPath)) {
     throw new Error('buildAutoExecutePrompt requires a non-empty repository-relative plan path');
   }
-  return `SOWA: context compaction completed. Execute the saved plan at ${planPath} now, following the SOWA workflow rules.`;
+  const reason = compactionSkipped
+    ? 'context compaction was skipped for this small plan'
+    : 'context compaction completed';
+  return `SOWA: ${reason}. Execute the saved plan at ${planPath} now, following the SOWA workflow rules.`;
 }
 
 export function buildNextSlicePrompt({ stageId, sliceId, nextSliceId } = {}) {
@@ -128,6 +131,7 @@ export function createCompactionController(options = {}) {
     sliceId: record.sliceId ?? null,
     nextSliceId: record.nextSliceId ?? null,
     requestId: record.requestId ?? null,
+    skipCompaction: record.skipCompaction === true,
     correlated: record.phase === 'correlated' || record.phase === 'finalizing',
   });
 
@@ -165,13 +169,27 @@ export function createCompactionController(options = {}) {
     }
   };
 
-  const registerGate = ({ sessionID, gate, planPath, stageId, sliceId, nextSliceId } = {}) => {
+  const registerGate = ({
+    sessionID,
+    gate,
+    planPath,
+    stageId,
+    sliceId,
+    nextSliceId,
+    skipCompaction,
+  } = {}) => {
     if (disposed) return null;
     if (!isNonEmptyString(sessionID)) {
       throw new Error('registerGate requires a non-empty sessionID');
     }
     if (gate !== 'plan_ready' && gate !== 'slice_pass') {
       throw new Error('registerGate gate must be "plan_ready" or "slice_pass"');
+    }
+    if (skipCompaction !== undefined && typeof skipCompaction !== 'boolean') {
+      throw new Error('registerGate skipCompaction must be a boolean when provided');
+    }
+    if (skipCompaction === true && gate === 'slice_pass') {
+      throw new Error('registerGate skipCompaction cannot be true for gate "slice_pass"');
     }
     if (gate === 'plan_ready' && !isNonEmptyString(planPath)) {
       throw new Error('registerGate requires a non-empty planPath for gate "plan_ready"');
@@ -204,6 +222,7 @@ export function createCompactionController(options = {}) {
       stageId: gate === 'slice_pass' ? stageId : null,
       sliceId: gate === 'slice_pass' ? sliceId : null,
       nextSliceId: gate === 'slice_pass' ? nextSliceId : null,
+      skipCompaction: gate === 'plan_ready' && skipCompaction === true,
       phase: 'awaiting_turn_end',
       generation: nextGeneration(),
       createdAt: currentTime(),
@@ -402,6 +421,43 @@ export function createCompactionController(options = {}) {
       if (!isCurrent(sessionID, record, token) || record.phase !== 'awaiting_turn_end') return;
       if (!policy || policy.mode !== 'auto') {
         clearRecord(sessionID, record, null);
+        return;
+      }
+
+      if (record.skipCompaction === true) {
+        if (policy.autoStart !== true) {
+          clearRecord(sessionID, record, null);
+          return;
+        }
+        if (!canAutomate()) {
+          clearRecord(
+            sessionID,
+            record,
+            `automatic execution capabilities are unavailable for session "${sessionID}"; pending gate cleared`,
+          );
+          return;
+        }
+        if (!isNonEmptyString(record.planPath)) {
+          clearRecord(
+            sessionID,
+            record,
+            `automatic execution prompt is unavailable for session "${sessionID}"; pending gate cleared`,
+          );
+          return;
+        }
+        const payload = {
+          sessionID,
+          text: buildAutoExecutePrompt(record.planPath, { compactionSkipped: true }),
+          metadata: {
+            source: AUTO_EXECUTE_METADATA_SOURCE,
+            gate: 'plan_ready',
+            plan_path: record.planPath,
+          },
+          delivery: 'steer',
+          resume: true,
+        };
+        clearRecord(sessionID, record, null);
+        submitPrompt(sessionID, payload, 'failed to inject automatic execution prompt');
         return;
       }
 

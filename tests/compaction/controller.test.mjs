@@ -258,6 +258,7 @@ test('registerGate stores awaiting_turn_end entries and overwrites with a warnin
     sliceId: null,
     nextSliceId: null,
     requestId: null,
+    skipCompaction: false,
     correlated: false,
   });
   assert.equal(h.controller.size(), 1);
@@ -278,6 +279,7 @@ test('registerGate stores awaiting_turn_end entries and overwrites with a warnin
     sliceId: 'S1',
     nextSliceId: 'S2',
     requestId: null,
+    skipCompaction: false,
     correlated: false,
   });
   assert.throws(
@@ -317,6 +319,7 @@ test('registerGate stores awaiting_turn_end entries and overwrites with a warnin
     sliceId: null,
     nextSliceId: null,
     requestId: null,
+    skipCompaction: false,
     correlated: false,
   });
   assert.equal(h.warnings.length, 1);
@@ -406,6 +409,7 @@ test('execution.succeeded re-reads policy from event location and requests compa
     sliceId: null,
     nextSliceId: null,
     requestId: 'req-1',
+    skipCompaction: false,
     correlated: false,
   });
   assert.deepEqual(h.warnings, []);
@@ -473,6 +477,7 @@ test('compaction.started correlates only an exact inputID match', async () => {
     sliceId: null,
     nextSliceId: null,
     requestId: 'req-1',
+    skipCompaction: false,
     correlated: false,
   });
 
@@ -486,6 +491,7 @@ test('compaction.started correlates only an exact inputID match', async () => {
     sliceId: null,
     nextSliceId: null,
     requestId: 'req-1',
+    skipCompaction: false,
     correlated: true,
   });
   assert.deepEqual(matched.warnings, []);
@@ -523,6 +529,7 @@ test('early started events are buffered while compact is unresolved and reconcil
     sliceId: null,
     nextSliceId: null,
     requestId: null,
+    skipCompaction: false,
     correlated: false,
   });
 
@@ -537,6 +544,7 @@ test('early started events are buffered while compact is unresolved and reconcil
     sliceId: null,
     nextSliceId: null,
     requestId: 'req-early',
+    skipCompaction: false,
     correlated: true,
   });
   assert.deepEqual(matched.warnings, []);
@@ -711,6 +719,7 @@ test('owner cancel during finalizing async policy read prevents injection', asyn
     sliceId: 'S1',
     nextSliceId: 'S2',
     requestId: 'req-1',
+    skipCompaction: false,
     correlated: true,
   });
 
@@ -1101,6 +1110,7 @@ test('execution.started from the compaction wake does not cancel awaiting_compac
     sliceId: null,
     nextSliceId: null,
     requestId: 'req-1',
+    skipCompaction: false,
     correlated: false,
   });
   assert.deepEqual(h.warnings, []);
@@ -1163,6 +1173,7 @@ test('host auto-compaction while awaiting_turn_end and events for other sessions
     sliceId: null,
     nextSliceId: null,
     requestId: null,
+    skipCompaction: false,
     correlated: false,
   });
   assert.deepEqual(h.warnings, []);
@@ -1180,6 +1191,7 @@ test('host auto-compaction while awaiting_turn_end and events for other sessions
     sliceId: null,
     nextSliceId: null,
     requestId: null,
+    skipCompaction: false,
     correlated: false,
   });
   assert.equal(h.warnings.length, 0);
@@ -1398,6 +1410,7 @@ test('execution.succeeded without event location resolves session directory and 
     sliceId: null,
     nextSliceId: null,
     requestId: 'req-1',
+    skipCompaction: false,
     correlated: false,
   });
   assert.deepEqual(h.warnings, []);
@@ -1514,4 +1527,368 @@ test('malformed event location fails closed without falling back to session look
       (warning) => /^\[sowa\]/.test(warning) && /location\.directory/i.test(warning),
     ),
   );
+});
+
+const registerSkipPending = (h, sessionID = 'session-1') => {
+  h.controller.registerGate({
+    sessionID,
+    gate: 'plan_ready',
+    planPath: PLAN_PATH,
+    skipCompaction: true,
+  });
+};
+
+test('buildAutoExecutePrompt distinguishes skipped compaction and validates planPath', () => {
+  assert.equal(
+    buildAutoExecutePrompt(PLAN_PATH),
+    `SOWA: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+  );
+  assert.equal(
+    buildAutoExecutePrompt(PLAN_PATH, {}),
+    `SOWA: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+  );
+  assert.equal(
+    buildAutoExecutePrompt(PLAN_PATH, { compactionSkipped: true }),
+    `SOWA: context compaction was skipped for this small plan. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+  );
+  for (const bad of ['', '   ', null, undefined, 42]) {
+    assert.throws(() => buildAutoExecutePrompt(bad), /plan path/);
+    assert.throws(
+      () => buildAutoExecutePrompt(bad, { compactionSkipped: true }),
+      /plan path/,
+    );
+  }
+});
+
+test('registerGate stores skipCompaction only as a boolean plan-gate flag', () => {
+  const h = makeHarness();
+  h.controller.setSubscriptionActive(true);
+
+  assert.deepEqual(
+    h.controller.registerGate({
+      sessionID: 'session-skip',
+      gate: 'plan_ready',
+      planPath: PLAN_PATH,
+      skipCompaction: true,
+    }),
+    {
+      phase: 'awaiting_turn_end',
+      gate: 'plan_ready',
+      planPath: PLAN_PATH,
+      stageId: null,
+      sliceId: null,
+      nextSliceId: null,
+      requestId: null,
+      skipCompaction: true,
+      correlated: false,
+    },
+  );
+  assert.deepEqual(h.controller.inspect('session-skip'), {
+    phase: 'awaiting_turn_end',
+    gate: 'plan_ready',
+    planPath: PLAN_PATH,
+    stageId: null,
+    sliceId: null,
+    nextSliceId: null,
+    requestId: null,
+    skipCompaction: true,
+    correlated: false,
+  });
+  assert.deepEqual(
+    h.controller.registerGate({
+      sessionID: 'session-slice',
+      gate: 'slice_pass',
+      ...SLICE_CONTEXT,
+      skipCompaction: false,
+    }),
+    {
+      phase: 'awaiting_turn_end',
+      gate: 'slice_pass',
+      planPath: null,
+      stageId: 'stage-1',
+      sliceId: 'S1',
+      nextSliceId: 'S2',
+      requestId: null,
+      skipCompaction: false,
+      correlated: false,
+    },
+  );
+
+  for (const value of [null, 1, 0, 'true', {}, []]) {
+    assert.throws(
+      () =>
+        h.controller.registerGate({
+          sessionID: 'session-invalid',
+          gate: 'plan_ready',
+          planPath: PLAN_PATH,
+          skipCompaction: value,
+        }),
+      /skipCompaction.*boolean/,
+    );
+  }
+  assert.throws(
+    () =>
+      h.controller.registerGate({
+        sessionID: 'session-invalid-slice',
+        gate: 'slice_pass',
+        ...SLICE_CONTEXT,
+        skipCompaction: true,
+      }),
+    /skipCompaction.*slice_pass/,
+  );
+  assert.equal(h.controller.inspect('session-invalid'), null);
+  assert.equal(h.controller.inspect('session-invalid-slice'), null);
+  assert.deepEqual(h.warnings, []);
+});
+
+test('skipCompaction gate injects the skipped prompt on execution.succeeded without compacting', async () => {
+  const h = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+  });
+  h.controller.setSubscriptionActive(true);
+  registerSkipPending(h);
+
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.promptCalls.length, 1);
+  assert.deepEqual(h.promptCalls, [
+    {
+      sessionID: 'session-1',
+      text: buildAutoExecutePrompt(PLAN_PATH, { compactionSkipped: true }),
+      metadata: {
+        source: AUTO_EXECUTE_METADATA_SOURCE,
+        gate: 'plan_ready',
+        plan_path: PLAN_PATH,
+      },
+      delivery: 'steer',
+      resume: true,
+    },
+  ]);
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.deepEqual(h.snapshotsAtPrompt, [null]);
+  assert.deepEqual(h.warnings, []);
+});
+
+test('skipCompaction clears without compacting or prompting when autoStart is false or mode is not auto', async () => {
+  for (const policy of [
+    { mode: 'auto', method: 'host', autoStart: false },
+    { mode: 'manual', method: 'host', autoStart: false },
+    { mode: 'off', method: 'host', autoStart: false },
+  ]) {
+    const h = makeHarness({ policy });
+    h.controller.setSubscriptionActive(true);
+    registerSkipPending(h);
+
+    h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+    await flush();
+
+    const label = JSON.stringify(policy);
+    assert.equal(h.controller.inspect('session-1'), null, label);
+    assert.equal(h.compactCalls.length, 0, label);
+    assert.equal(h.promptCalls.length, 0, label);
+    assert.deepEqual(h.warnings, [], label);
+  }
+});
+
+test('skipCompaction re-reads policy at turn end and honors policy changes', async () => {
+  const enableBeforeEnd = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: false },
+  });
+  enableBeforeEnd.controller.setSubscriptionActive(true);
+  registerSkipPending(enableBeforeEnd);
+  enableBeforeEnd.policyState.value = { mode: 'auto', method: 'host', autoStart: true };
+  enableBeforeEnd.controller.handleEvent(
+    executionEvent('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+
+  assert.equal(enableBeforeEnd.compactCalls.length, 0);
+  assert.equal(enableBeforeEnd.promptCalls.length, 1);
+  assert.equal(
+    enableBeforeEnd.promptCalls[0].text,
+    buildAutoExecutePrompt(PLAN_PATH, { compactionSkipped: true }),
+  );
+  assert.equal(enableBeforeEnd.controller.inspect('session-1'), null);
+  assert.deepEqual(enableBeforeEnd.warnings, []);
+
+  const disableBeforeEnd = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+  });
+  disableBeforeEnd.controller.setSubscriptionActive(true);
+  registerSkipPending(disableBeforeEnd);
+  disableBeforeEnd.policyState.value = { mode: 'auto', method: 'host', autoStart: false };
+  disableBeforeEnd.controller.handleEvent(
+    executionEvent('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+
+  assert.equal(disableBeforeEnd.compactCalls.length, 0);
+  assert.equal(disableBeforeEnd.promptCalls.length, 0);
+  assert.equal(disableBeforeEnd.controller.inspect('session-1'), null);
+  assert.deepEqual(disableBeforeEnd.warnings, []);
+
+  const modeChanged = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+  });
+  modeChanged.controller.setSubscriptionActive(true);
+  registerSkipPending(modeChanged);
+  modeChanged.policyState.value = { mode: 'manual', method: 'host', autoStart: false };
+  modeChanged.controller.handleEvent(
+    executionEvent('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+
+  assert.equal(modeChanged.compactCalls.length, 0);
+  assert.equal(modeChanged.promptCalls.length, 0);
+  assert.equal(modeChanged.controller.inspect('session-1'), null);
+  assert.deepEqual(modeChanged.warnings, []);
+});
+
+test('skipCompaction clears pending with a warning when capabilities or policy resolution fail', async () => {
+  const scenarios = [
+    {
+      label: 'inactive subscription',
+      setup: (h) => {
+        registerSkipPending(h);
+      },
+    },
+    {
+      label: 'missing compact',
+      setup: (h) => {
+        h.controller.setSubscriptionActive(true);
+        registerSkipPending(h);
+        h.ctx.session.compact = undefined;
+      },
+    },
+    {
+      label: 'missing prompt',
+      setup: (h) => {
+        h.controller.setSubscriptionActive(true);
+        registerSkipPending(h);
+        h.ctx.session.prompt = undefined;
+      },
+    },
+  ];
+
+  for (const { label, setup } of scenarios) {
+    const h = makeHarness({
+      policy: { mode: 'auto', method: 'host', autoStart: true },
+    });
+    setup(h);
+    h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+    await flush();
+
+    assert.equal(h.controller.inspect('session-1'), null, label);
+    assert.equal(h.compactCalls.length, 0, label);
+    assert.equal(h.promptCalls.length, 0, label);
+    assert.ok(
+      h.warnings.some((w) => /^\[sowa\]/.test(w) && /capabilit/i.test(w)),
+      label,
+    );
+  }
+
+  const resolverThrows = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+    resolvePolicy: () => {
+      throw new Error('skip policy exploded');
+    },
+  });
+  resolverThrows.controller.setSubscriptionActive(true);
+  registerSkipPending(resolverThrows);
+  resolverThrows.controller.handleEvent(
+    executionEvent('session.execution.succeeded', 'session-1'),
+  );
+  await flush();
+
+  assert.equal(resolverThrows.controller.inspect('session-1'), null);
+  assert.equal(resolverThrows.compactCalls.length, 0);
+  assert.equal(resolverThrows.promptCalls.length, 0);
+  assert.ok(resolverThrows.warnings.some((w) => /skip policy exploded/.test(w)));
+});
+
+test('skipCompaction prompt rejection warns once, clears pending, and does not retry', async () => {
+  const h = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+    prompt: () => Promise.reject(new Error('skip prompt exploded')),
+  });
+  h.controller.setSubscriptionActive(true);
+  registerSkipPending(h);
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.compactCalls.length, 0);
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.warnings.filter((w) => /skip prompt exploded/.test(w)).length, 1);
+
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.warnings.filter((w) => /skip prompt exploded/.test(w)).length, 1);
+});
+
+test('skipCompaction is single-shot across duplicate succeeded events and owner cancellation', async () => {
+  const h = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+  });
+  h.controller.setSubscriptionActive(true);
+  registerSkipPending(h);
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+
+  assert.equal(h.promptCalls.length, 1);
+  assert.equal(h.compactCalls.length, 0);
+
+  const cancelled = makeHarness({
+    policy: { mode: 'auto', method: 'host', autoStart: true },
+  });
+  cancelled.controller.setSubscriptionActive(true);
+  registerSkipPending(cancelled);
+  assert.equal(cancelled.controller.cancelPending('session-1', 'owner prompt admitted'), true);
+  cancelled.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+
+  assert.equal(cancelled.controller.inspect('session-1'), null);
+  assert.equal(cancelled.promptCalls.length, 0);
+  assert.equal(cancelled.compactCalls.length, 0);
+  assert.ok(cancelled.warnings.some((w) => /owner prompt admitted/.test(w)));
+});
+
+test('skipCompaction is cancelled by execution failure or interruption before succeeded', async () => {
+  for (const type of ['session.execution.failed', 'session.execution.interrupted']) {
+    const h = makeHarness({
+      policy: { mode: 'auto', method: 'host', autoStart: true },
+    });
+    h.controller.setSubscriptionActive(true);
+    registerSkipPending(h);
+    h.controller.handleEvent(executionEvent(type, 'session-1'));
+    h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+    await flush();
+
+    assert.equal(h.controller.inspect('session-1'), null, type);
+    assert.equal(h.promptCalls.length, 0, type);
+    assert.equal(h.compactCalls.length, 0, type);
+    assert.ok(h.warnings.some((w) => /^\[sowa\]/.test(w)), type);
+  }
+});
+
+test('execution.succeeded in a non-awaiting phase still cancels fail-closed', async () => {
+  const h = makeHarness();
+  registerPending(h, 'session-1');
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+  assert.equal(h.controller.inspect('session-1').phase, 'awaiting_compaction');
+
+  h.controller.handleEvent(executionEvent('session.execution.succeeded', 'session-1'));
+  await flush();
+
+  assert.equal(h.controller.inspect('session-1'), null);
+  assert.equal(h.compactCalls.length, 1);
+  assert.equal(h.promptCalls.length, 0);
+  assert.ok(h.warnings.some((w) => /phase "awaiting_compaction"/.test(w)));
 });
