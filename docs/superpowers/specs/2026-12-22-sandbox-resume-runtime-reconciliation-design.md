@@ -91,8 +91,10 @@ missing or exited stack is started idempotently before resume reports `active`.
 - Fake sandbox runtime objects exist in
   `tests/slice/derived-lifecycle-harness.mjs`, `tests/slice/lifecycle-ops.test.mjs`,
   `tests/slice/lifecycle-close.test.mjs`, and
-  `tests/slice/lifecycle-start.test.mjs`; new `ctx.sandbox.probeSandboxStack`
-  must not fall through to the real module in unit tests.
+  `tests/slice/lifecycle-start.test.mjs`, including partial/inline override
+  objects and `forbiddenSandbox()` in `lifecycle-start.test.mjs`; new
+  `ctx.sandbox.probeSandboxStack` must not fall through to the real module in
+  unit tests.
 - `slice.mjs` and `listStatus` read `sandbox.ip`, `sandbox.portMap`, and
   `sandbox.stackStatus` from persisted state; tests assert that exact status
   shape.
@@ -140,13 +142,20 @@ missing or exited stack is started idempotently before resume reports `active`.
     `buildComposeCommand` / `buildManagedComposeEnv` path;
   - `deps` uses `normalizeDeps(deps)` with `spawn` defaulting to
     `defaultSpawn`;
-  - every spawn throw, `result.error`, non-zero exit, or missing/empty
-    expected-service output throws `SliceError` with code
+  - validation errors from those helpers propagate unchanged with their
+    existing codes (`SANDBOX_INVALID_ARGS`, `SANDBOX_INVALID_DEPS`,
+    `SANDBOX_INVALID_CONFIG`, `SANDBOX_INVALID_RECORD`,
+    `SANDBOX_INVALID_PROJECT_NAME`, `SANDBOX_INVALID_PORT_MAP`);
+  - runtime probe failures — spawn throw, `result.error`, non-zero exit, or
+    missing/empty expected-service output — are remapped (not passed through
+    from `invokeSpawn`'s `SANDBOX_SPAWN_FAILED`) to `SliceError` with code
     `SANDBOX_STACK_PROBE_FAILED`. Message begins with
     `Sandbox stack probe for slice "<sliceId>" failed`; details include
     `{ sliceId, projectName, stage, command, args }` plus `status`, `stdout`,
     `stderr` for non-zero exits or `error` for spawn errors, where `stage` is
-    `'expected_services'` or `'running_services'`.
+    `'expected_services'` or `'running_services'`;
+  - the probe uses the existing synchronous spawn contract with no new
+    timeout; `deps.timeoutMs` is neither applied nor required.
 - Expected services query:
   - build with `buildComposeCommand({ sandboxRecord, config, worktreePath,
     projectName: sandboxRecord.projectName, portMap: sandboxRecord.portMap,
@@ -161,11 +170,20 @@ missing or exited stack is started idempotently before resume reports `active`.
     `status=running`, `--format`,
     `{{ index .Labels "com.docker.compose.service"}}`;
   - run through the injected spawn; parse stdout lines the same way (an empty
-    list is valid and means no running containers).
+    list is valid and means no running containers);
+  - this direct `podman ps` call intentionally does not pass `-p`, a compose
+    file, or managed env because `podman ps` has no compose project/file flags;
+    the expected-services compose query above uses the full
+    `buildComposeCommand` contract and the project label scopes the runtime
+    query to the slice project.
 - `running` is true only when `expectedServices` is non-empty and every
   expected service is present in the running-service set. Both returned arrays
   are deduplicated and sorted strings. The probe never calls `waitForHealth`,
-  never reads `healthService`, and never parses `compose ps` output.
+  never reads `healthService`, and never parses `compose ps` output. Liveness is
+  presence-based per service and assumes long-lived sandbox services: at least
+  one running container per expected service satisfies the check; replica
+  counts above one are not verified, extra project containers are ignored, and
+  a normally exited one-off service counts as not running.
 
 ### 2. Resume reconciliation in `scripts/slice/lifecycle.mjs`
 
@@ -180,19 +198,27 @@ missing or exited stack is started idempotently before resume reports `active`.
      `ctx.sandbox.probeSandboxStack({ sandboxRecord, config: current.config,
      worktreePath, deps: ctx.sandboxDeps })` through
      `await Promise.resolve(...)`.
-  2. If the probe throws, rethrow `SliceError` unchanged or wrap other errors
+  2. If the probe throws, rethrow `SliceError` unchanged (including probe
+     validation errors such as `SANDBOX_INVALID_PORT_MAP`) or wrap other errors
      with code `SANDBOX_STACK_PROBE_FAILED` and context containing
      `Sandbox stack probe failed for slice "<sliceId>" during resume`.
   3. Require a plain-object result with boolean `running`; otherwise throw
-     `SANDBOX_STACK_PROBE_FAILED` with an invalid-result message. No stack
-     mutation or state write occurs before this validation.
+     `SANDBOX_STACK_PROBE_FAILED` with an invalid-result message. Probe
+     invocation and validation perform no stack mutation and no state write;
+     the existing resume preflight and derived-compose reconciliation already
+     ran before the probe, so tests assert invariant outcomes (phase and
+     `sandbox.stackStatus` unchanged by the probe failure, no `startSandbox`,
+     no portproxy sync) rather than a completely untouched state directory.
   4. When `running === true`, keep the existing conditional `waitForHealth`
      call and persisted-record update; do not call `startSandbox`.
   5. When `running === false`, call the existing `startAndWait(sandboxRecord)`.
 - In `startAndWait`, if `ctx.sandbox.startSandbox` throws or rejects, persist
   `{ ...recordToStart, stackStatus: 'stopped' }` via `ctx.state.writeSandbox`
-  before rethrowing the existing wrapped error; a successful start still
-  persists `running` exactly as today.
+  before rethrowing in both error cases: a `SliceError` is rethrown unchanged,
+  and a non-`SliceError` is wrapped as `SANDBOX_START_FAILED` exactly as today.
+  A successful start still persists `running` exactly as today. This applies to
+  every resume path that uses `startAndWait`, including persisted `stopped`/
+  `starting`, missing/destroyed/reallocated records.
 - Resume still syncs portproxy and updates the slice phase to `active` only
   after the stack step succeeds; probe/start failures leave the slice not
   `active` and do not sync portproxy.
@@ -202,35 +228,43 @@ missing or exited stack is started idempotently before resume reports `active`.
 ### 3. Tests and test fakes
 
 - `tests/slice/sandbox.test.mjs` add unit coverage for `probeSandboxStack`:
-  all expected services running -> `running: true` with sorted unique arrays;
-  empty running output and partial running subset -> `running: false`;
-  extra/duplicate/blank lines are normalized; `healthService: null` does not
-  change the result or the commands; exact `config --services` compose argv and
-  exact `podman ps` argv with and without `wslDistro`; derived compose path and
-  managed env propagate through the expected-services command; non-zero exit
-  and spawn error for either stage throw `SANDBOX_STACK_PROBE_FAILED` with
-  stage/details; empty expected-service output throws
-  `SANDBOX_STACK_PROBE_FAILED`; invalid `sandboxRecord` throws
-  `SANDBOX_INVALID_ARGS`.
+  single-service and multi-service expected output (e.g. `postgres` + `redis`)
+  with all services running -> `running: true` with sorted unique arrays;
+  exited/stopped containers are absent from the `status=running` output, so
+  empty running output and partial multi-service running subset ->
+  `running: false`; extra/duplicate/blank lines are normalized;
+  `healthService: null` does not change the result or the commands; exact
+  `config --services` compose argv and exact `podman ps` argv with and without
+  `wslDistro`; derived compose path and managed env propagate through the
+  expected-services command; non-zero exit and spawn error for either stage
+  remap to `SANDBOX_STACK_PROBE_FAILED` with stage/details; empty
+  expected-service output throws `SANDBOX_STACK_PROBE_FAILED`; invalid
+  `sandboxRecord` throws `SANDBOX_INVALID_ARGS`; validation errors (for example
+  invalid `portMap`) propagate their existing code unchanged.
 - `tests/slice/lifecycle-ops.test.mjs` add resume coverage:
   persisted `running` + live probe preserves the stack (no `startSandbox`;
   submits `probeSandboxStack` with the stored record, recorded config,
   worktree path, and sandbox deps) and still returns `active`;
-  persisted `running` + `health_service: null` + dead probe restarts the stack
-  once through `startSandbox`, persists `running`, syncs portproxy, and returns
-  `active`; persisted `running` + probe error rejects with
-  `SANDBOX_STACK_PROBE_FAILED`, leaves phase/state unchanged, and does not
-  start or sync portproxy; invalid probe result rejects the same way; dead
-  probe + `startSandbox` rejection rejects with the existing start error and
-  persists `stackStatus: 'stopped'`; persisted non-running status keeps calling
-  `startSandbox` without a probe call.
-- Update every fake sandbox runtime listed in Constraints to implement
-  `probeSandboxStack` with a default live result
+  persisted `running` + `health_service: null` + dead/missing probe restarts
+  the stack once through `startSandbox`, persists `running`, syncs portproxy,
+  and returns `active`; persisted `running` + probe error rejects with
+  `SANDBOX_STACK_PROBE_FAILED`, leaves phase and `sandbox.stackStatus`
+  unchanged (existing derived preflight bookkeeping may already have run),
+  and does not start or sync portproxy; invalid probe result rejects the same
+  way; dead probe + `startSandbox` rejection (`SliceError` and non-`SliceError`
+  cases) rejects with the existing start error code and persists
+  `stackStatus: 'stopped'`; persisted non-running status keeps calling
+  `startSandbox` without a probe call; `listStatus` stays record-based and
+  never calls `probeSandboxStack`.
+- Update every fake sandbox runtime listed in Constraints — factory
+  functions, inline/partial override objects, and `forbiddenSandbox()` — to
+  implement `probeSandboxStack` with a default live result
   (e.g. `{ running: true, expectedServices: ['postgres'], runningServices:
-  ['postgres'] }`), recording the call and allowing per-test override (e.g.
-  `onProbe` in `lifecycle-ops` and the derived lifecycle harness) so existing
-  live-resume tests keep their no-start expectations and no test spawns real
-  WSL.
+  ['postgres'] }`) or `forbiddenDep('probeSandboxStack')` in preflight-only
+  objects, recording the call where applicable and allowing per-test override
+  (e.g. `onProbe` in `lifecycle-ops` and the derived lifecycle harness) so
+  existing live-resume tests keep their no-start expectations and no test
+  spawns real WSL.
 
 ## Acceptance Criteria
 
@@ -239,36 +273,57 @@ missing or exited stack is started idempotently before resume reports `active`.
    --services` has a running container label for project
    `io.podman.compose.project=<project>`; empty or partial running sets return
    `running: false`; results are sorted and unique.
-2. Every probe spawn error, non-zero exit, or empty expected-service output
-   fails closed with `SANDBOX_STACK_PROBE_FAILED` and stage/command details;
-   the probe never depends on `health_service` or `compose ps` formatting.
+2. Every probe runtime failure (spawn error, non-zero exit, empty
+   expected-service output) remaps to `SANDBOX_STACK_PROBE_FAILED` with
+   stage/command details; validation errors keep their existing codes; the
+   probe has no new timeout and never depends on `health_service` or `compose
+   ps` formatting.
 3. `slice resume` with persisted `stackStatus: 'running'` calls the probe:
    live stack does not call `startSandbox`; dead/missing stack restarts once
    via `startAndWait`, persists `running`, syncs portproxy, and returns
    `active`; probe/start failure rejects, never returns `active`, and does not
-   sync portproxy; failed start persists `stackStatus: 'stopped'`.
+   sync portproxy; probe failure leaves phase and `sandbox.stackStatus`
+   unchanged apart from pre-existing preflight/derived-compose bookkeeping;
+   failed start persists `stackStatus: 'stopped'` for both `SliceError` and
+   non-`SliceError` rejections.
 4. Resume with a persisted non-running sandbox status and all existing
    destroyed/missing/reallocated resume paths, close/abort flows, record-based
-   `slice status`, and derived-compose lifecycle tests remain unchanged.
-5. All fake sandbox runtimes implement `probeSandboxStack`; `npm run check`,
-   `npm test`, and `git diff --check` pass.
+   `slice status`, and derived-compose lifecycle tests remain unchanged except
+   that a failed `startSandbox` now persists `stackStatus: 'stopped'` on every
+   resume start path.
+5. All fake sandbox runtime objects (factories and inline/partial overrides)
+   implement `probeSandboxStack`; `npm run check`, `npm test`, and
+   `git diff --check` pass.
 
 ## Decisions Made (Architect Calls)
 
 - Two-step probe is used: `buildComposeCommand` with `config --services` plus a
   direct WSL `podman ps` label/status query; `podman compose ps -q` is rejected
   for liveness because podman-compose 1.0.6 adds `-a`.
+- The direct `podman ps` running-services query is a documented exception to
+  the general compose argv contract: `podman ps` has no `-p`/compose-file
+  flags, so it scopes by the `io.podman.compose.project` label; the compose
+  `config --services` query still goes through `buildComposeCommand`.
 - Probe result shape is `{ running, expectedServices, runningServices }` and
-  the error code is `SANDBOX_STACK_PROBE_FAILED`.
+  the runtime-failure error code is `SANDBOX_STACK_PROBE_FAILED`; validation
+  errors propagate unchanged.
+- No new probe timeout: the probe uses the existing synchronous spawn contract
+  and ignores `deps.timeoutMs` (approved option A).
+- Liveness is presence-based per expected service and assumes long-lived
+  sandbox services; replica counts above one are not verified, extra project
+  containers are ignored, and normally exited one-off services count as not
+  running.
 - Probe runs only when the persisted sandbox status is `running`; other
   persisted statuses keep the existing start path.
-- A failed `startSandbox` during resume persists `stackStatus: 'stopped'`.
+- A failed `startSandbox` during resume persists `stackStatus: 'stopped'` on
+  every resume start path and rethrows/ wraps the existing error contract.
 - `slice status` remains record-based; `closeSlice` reconciliation is a
   follow-up outside this stage.
 
 ## Expected Not Verified
 
-- Live WSL/Podman container state queries, real `podman compose up -d`
+- Live WSL/Podman container state queries (including the behavior of a hanging
+  WSL invocation, since the probe has no timeout), real `podman compose up -d`
   restarts, portproxy sync, and live OpenCode V2 host session behavior are not
   available in automated tests and must be reported as `Not verified`, never
   `PASS`.
