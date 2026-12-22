@@ -97,6 +97,36 @@ export const SKILL_REFERENCE_REQUIRED_TOKENS = {
     'first matching rule',
     'background: true',
     'setup',
+    'automatic compose derivation',
+    'supported compose subset',
+    '.sowa-compose.generated.yml',
+    'info/exclude',
+    'container_name',
+    'original compose',
+    'never committed',
+    'SOWA_HOST_PORT_*',
+    'COMPOSE_PROJECT_NAME',
+    'LOOPBACK_IP',
+    'COMPOSE_PATH_INVALID',
+    'COMPOSE_FILE_MISSING',
+    'COMPOSE_READ_FAILED',
+    'COMPOSE_NOT_TRACKED',
+    'COMPOSE_UNSUPPORTED_KEY',
+    'COMPOSE_LOOPBACK_IP',
+    'COMPOSE_UNSUPPORTED_SYNTAX',
+    'COMPOSE_UNSUPPORTED_PORT',
+    'COMPOSE_UDP_UNSUPPORTED',
+    'COMPOSE_INVALID_TOKEN',
+    'COMPOSE_PORT_RANGE',
+    'COMPOSE_INVALID_CONTAINER_NAME',
+    'COMPOSE_DOTENV_MANAGED_KEY',
+    'COMPOSE_DOTENV_READ_FAILED',
+    'COMPOSE_PORTS_MISMATCH',
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+    'COMPOSE_DERIVED_REGENERATION_FAILED',
+    'COMPOSE_DERIVED_WRITE_FAILED',
+    'COMPOSE_DERIVED_NOT_IGNORED',
+    'GIT_LOCAL_EXCLUDE_FAILED',
   ],
   'references/assessment.md': [
     '1-2 task plan',
@@ -113,12 +143,35 @@ export const SKILL_REFERENCE_REQUIRED_TOKENS = {
   ],
 };
 
+export const COMPOSE_DOC_FORBIDDEN_PHRASES = [
+  'reserved .env',
+  'reserved `.env`',
+  'remove reserved',
+  'removal of reserved',
+  'host ports must be published as exact TCP tokens',
+  'TCP host ports use exact',
+  'UDP port lines using SOWA host-port tokens',
+  'no UDP host-port tokens',
+  'UDP lines with SOWA host-port tokens',
+  'publishes host ports as',
+  'preconditions such as tracked files, compose tokens',
+  'compose port tokens',
+  'compose files and tokens',
+  'migrate compose tokens',
+  'migrate host ports',
+  'rewrite host ports as SOWA tokens',
+  'rewrite host ports into SOWA tokens',
+  'no reserved keys in an adjacent',
+  'must not declare `LOOPBACK_IP`',
+];
+
 export const SKILL_FORBIDDEN_PHRASES = {
   'SKILL.md': [
     'write only `.sowa/config.json`',
     'do not edit `.gitignore`',
     'whether to enable worktree isolation and sandbox',
   ],
+  'references/schema.md': [...COMPOSE_DOC_FORBIDDEN_PHRASES],
   'references/assessment.md': [
     'Start from safe defaults',
     'keep sandbox disabled and explain the prerequisites',
@@ -305,9 +358,11 @@ export function checkContracts({ root = ROOT } = {}) {
       for (const [relFile, phrases] of Object.entries(SKILL_FORBIDDEN_PHRASES)) {
         const filePath = path.join(skillsDir, id, ...relFile.split('/'));
         if (!fs.existsSync(filePath)) continue;
-        const content = normalizeWhitespace(fs.readFileSync(filePath, 'utf8'));
+        const content = normalizeWhitespace(
+          fs.readFileSync(filePath, 'utf8'),
+        ).toLowerCase();
         for (const phrase of phrases) {
-          if (content.includes(normalizeWhitespace(phrase))) {
+          if (content.includes(normalizeWhitespace(phrase).toLowerCase())) {
             errors.push(`skills/${id}/${relFile}: forbidden phrase "${phrase}"`);
           }
         }

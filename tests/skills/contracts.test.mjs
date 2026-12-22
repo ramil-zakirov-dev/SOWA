@@ -250,6 +250,24 @@ test('checkContracts normalizes whitespace when matching forbidden phrases', (t)
   }
 });
 
+test('checkContracts matches forbidden phrases case-insensitively', (t) => {
+  const fixture = makeFixtureRoot(t);
+  fs.appendFileSync(
+    path.join(fixture, 'skills', 'sowa-config', 'references', 'assessment.md'),
+    '\nKEEP SANDBOX DISABLED AND EXPLAIN THE PREREQUISITES\n',
+    'utf8',
+  );
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) =>
+        error.includes('skills/sowa-config/references/assessment.md') &&
+        error.includes('forbidden phrase'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
 test('checkContracts rejects the CLI placeholder in skill references', (t) => {
   const fixture = makeFixtureRoot(t);
   const target = path.join(fixture, 'skills', 'sowa-config', 'references', 'schema.md');
