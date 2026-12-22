@@ -424,6 +424,24 @@ test('slice resume prints lifecycle warnings to stderr while keeping stdout unch
   assert.equal(result.stderr, 'Warning: resume warning\n');
 });
 
+test('slice close and recover print lifecycle warnings for deleted results to stderr', async () => {
+  const cases = [
+    { action: 'close', fn: 'closeSlice', warning: 'close warning', label: 'closed' },
+    { action: 'recover', fn: 'recoverSlice', warning: 'recover warning', label: 'recovered' },
+  ];
+  for (const { action, fn, warning, label } of cases) {
+    const harness = makeDispatchHarness();
+    harness.options[fn] = async (options) => {
+      harness.calls.lifecycle[fn] = options;
+      return { deleted: true, warnings: [warning] };
+    };
+    const result = await captureCli(['slice', action, '--slice', 'alpha'], harness.options);
+    assert.equal(result.code, 0, `${action}: ${result.stderr}`);
+    assert.equal(result.stdout, `Slice alpha: ${label}; record removed\n`);
+    assert.equal(result.stderr, `Warning: ${warning}\n`);
+  }
+});
+
 test('slice lifecycle commands pass mainRoot, sliceId, and flags to lifecycle functions', async () => {
   const cases = [
     {

@@ -758,7 +758,13 @@ const resolveToolMainRoot = async (ctx, context, deps, toolName, projectRoot) =>
 
 const formatSliceRecordResult = (actionLabel, requestedSliceId, result) => {
   if (isPlainObject(result) && result.deleted === true) {
-    return `Slice ${requestedSliceId}: ${actionLabel}; record removed`;
+    const lines = [`Slice ${requestedSliceId}: ${actionLabel}; record removed`];
+    if (Array.isArray(result.warnings)) {
+      for (const warning of result.warnings) {
+        lines.push(`Warning: ${String(warning)}`);
+      }
+    }
+    return lines.join('\n');
   }
   if (!isPlainObject(result)) {
     return `Slice ${requestedSliceId}: ${actionLabel} completed`;

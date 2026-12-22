@@ -740,6 +740,46 @@ test('slice start and resume tool content appends warning lines', async (t) => {
   assert.equal(resumeText.endsWith('\nWarning: warning two'), true);
 });
 
+test('slice close and recover tool content appends warning lines for deleted results', async (t) => {
+  const definitions = new Map();
+  const repoRoot = makeTempDir(t, 'sowa-plugin-deleted-warning-repo-');
+  const ctx = {
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (def) => definitions.set(def.name, def) });
+      },
+    },
+    session: {
+      get: async ({ sessionID }) => ({
+        data: { id: sessionID, location: { directory: repoRoot } },
+      }),
+      move: async () => {},
+    },
+  };
+  const lifecycle = {
+    closeSlice: async () => ({ deleted: true, warnings: ['warning close'] }),
+    recoverSlice: async () => ({ deleted: true, warnings: ['warning recover'] }),
+  };
+  await registerSliceTools(ctx, {
+    logger: silentLogger,
+    deps: { mainRoot: repoRoot, lifecycle },
+  });
+  const toolContext = { sessionID: 'session-42' };
+
+  const closeText = readToolContent(
+    await definitions.get('sowa_slice_close').execute({ sliceId: 'demo-slice' }, toolContext),
+  );
+  assert.equal(closeText, 'Slice demo-slice: closed; record removed\nWarning: warning close');
+
+  const recoverText = readToolContent(
+    await definitions.get('sowa_slice_recover').execute({ sliceId: 'demo-slice' }, toolContext),
+  );
+  assert.equal(
+    recoverText,
+    'Slice demo-slice: recovered; record removed\nWarning: warning recover',
+  );
+});
+
 test('slice tools resolve mainRoot from V2 session location and injected roots', async (t) => {
   const makeStatusDefinitions = async ({
     ctx = {},
