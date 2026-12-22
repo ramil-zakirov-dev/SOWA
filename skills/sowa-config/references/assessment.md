@@ -55,7 +55,19 @@ Do not create, edit, or delete files during assessment.
   rejected (`COMPOSE_DOTENV_MANAGED_KEY`), `COMPOSE_PROJECT_NAME` is rejected
   only when the original compose interpolates it outside comments, and
   `LOOPBACK_IP` is always allowed. Violations are repository-change gaps with
-  concrete proposed file changes.
+  concrete proposed file changes. Inspect service `image:` and `build:`
+  metadata for the image policy. Without a `sandbox.pre_start` hook or a valid
+  anchored digest pin, fail-closed image expressions (`:latest`, untagged,
+  `dynamic`/`unsupported` metadata, malformed digest, empty tag, multiple
+  colon) are repository-change gaps resolved by configuring `sandbox.pre_start`
+  or pinning the image to a digest; they fail slice start or resume-restart
+  with `SANDBOX_IMAGE_POLICY_VIOLATION`. Other mutable tags (for example
+  `postgres:16`) are warning-level recommendations, not full-enablement gaps. A
+  bare `build:` key is informational and not an executed build step. A failing
+  pre-start hook fails slice start or resume-restart with
+  `SANDBOX_PRE_START_FAILED`. `sandbox.allow_mutable_images: true` is an
+  explicit owner deviation that downgrades fail-closed image expressions to
+  warnings; it is never the full-enablement target.
 - **Compose seeds:** Inspect existing compose files, Dockerfiles, devcontainer
   or service configuration, env templates or DSNs pointing to local services,
   and dev scripts invoking docker or podman. Derive compose remediation for a
@@ -148,7 +160,11 @@ disabled merely because a prerequisite is missing.
   follows D1: remove `SOWA_HOST_PORT_*` keys always
   (`COMPOSE_DOTENV_MANAGED_KEY`), remove `COMPOSE_PROJECT_NAME` only when the
   original compose interpolates it, and never require removing `LOOPBACK_IP` or
-  an unused `COMPOSE_PROJECT_NAME`. If the project has no compose file and no
+  an unused `COMPOSE_PROJECT_NAME`. The target keeps
+  `sandbox.allow_mutable_images: false` and resolves image policy gaps with a
+  `sandbox.pre_start` hook or digest-pinned images; an owner-approved
+  `sandbox.allow_mutable_images: true` is an explicit owner deviation, never
+  the full-enablement target. If the project has no compose file and no
   such seed, ask the owner once whether containerized services are needed: if
   the owner confirms none are needed, keep `sandbox.enabled: false` with the
   recorded owner decision (`no containerized services`); if services are
@@ -199,8 +215,9 @@ Present gaps in three groups:
 
 - **Repository-change gaps:** exact file changes the enablement path can apply
   after confirmation (for example `.gitignore` rules, a supported compose file,
-  removal of rejected compose-directory `.env` keys under D1, or a non-git
-  baseline initial commit).
+  removal of rejected compose-directory `.env` keys under D1, image policy
+  remediation via `sandbox.pre_start` or digest pinning, or a non-git baseline
+  initial commit).
 - **External/machine prerequisites:** exact commands or environment variable
   names the owner must provide on the machine (for example WSL Podman, the
   portproxy helper command, or exported `${VAR}` names).
@@ -249,10 +266,11 @@ Treat failures by category:
   explicit owner decision and a re-confirmed configuration change.
 - **Validation cannot check slice-start preconditions:** Tracked status,
   `.gitignore`, clean tree, compose file existence and the supported compose
-  subset, derived-path conflicts, compose-directory `.env` policy, and
-  portproxy helper status remain assessment findings; repository-level ones are
-  resolved by the enablement path before validation, and machine-level ones
-  remain follow-up steps.
+  subset, compose image policy and `sandbox.pre_start` hook execution,
+  derived-path conflicts, compose-directory `.env` policy, and portproxy helper
+  status remain assessment findings; repository-level ones are resolved by the
+  enablement path before validation, and machine-level ones remain follow-up
+  steps.
 
 ## Write Protocol
 

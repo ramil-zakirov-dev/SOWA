@@ -43,6 +43,15 @@ execution policy are re-read at each decision point.
   files against the supported compose subset and legacy token acceptance in
   `references/schema.md`; unsupported constructs, derived-path conflicts, port
   drift, and derivation failures fail closed with actionable errors.
+- Compose image policy runs on the effective compose at slice start and
+  resume-restart. A configured `sandbox.pre_start` hook or a valid digest pin
+  exempts services; `:latest`, untagged, and unclassifiable image expressions
+  fail closed with `SANDBOX_IMAGE_POLICY_VIOLATION` unless the owner explicitly
+  opts in with `sandbox.allow_mutable_images: true` (downgrades them to
+  warnings); other mutable tags warn. A bare compose `build:` key is not an
+  executed build step. A non-zero `sandbox.pre_start` hook throws
+  `SANDBOX_PRE_START_FAILED` before compose mutation; `config validate` does
+  not check compose image policy or run hooks.
 - Never stage or commit `.env` or any other secret-bearing file (including
   files listed in `worktree.copy`); edits to the compose-directory `.env`
   remain uncommitted follow-ups. Edit that `.env` only to remove
@@ -55,7 +64,9 @@ execution policy are re-read at each decision point.
 - Preserve unrelated file content and existing valid configuration settings.
 - Never store secrets in `.sowa/config.json`; use `${VAR}` templates and
   report required environment variable names instead of values; never print
-  secret values.
+  secret values. Never write secrets into `sandbox.pre_start` or print them
+  from hook commands; hook output is included in failure details without
+  redaction.
 - Do not run installers, elevated `portproxy` commands, or slice lifecycle
   commands; report them as external prerequisites. Do not amend or rewrite
   existing commits.
@@ -104,7 +115,8 @@ execution policy are re-read at each decision point.
    report the written path, validation result, and remaining follow-up manual
    steps. `config validate` checks only the configuration file, not slice-start
    preconditions such as tracked files, `.gitignore`, a clean tree, compose file
-   existence and the supported compose subset, derived-path conflicts, the
+   existence and the supported compose subset, compose image policy or
+   `sandbox.pre_start` hook execution, derived-path conflicts, the
    compose-directory `.env` policy, or the portproxy helper; report those
    separately from the assessment.
    - If validation fails with `references missing environment variable <NAME>`

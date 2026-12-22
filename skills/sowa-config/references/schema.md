@@ -40,6 +40,8 @@ validation command itself is defined in `SKILL.md`.
 | `teardown` | object | `{}` | Contains `on_verified_closed` and `on_failed`. |
 | `teardown.on_verified_closed` | string | `"volumes"` | One of `"volumes"`, `"containers"`, `"none"`. |
 | `teardown.on_failed` | string | `"containers"` | One of `"volumes"`, `"containers"`, `"none"`. |
+| `pre_start` | string or null | `null` | Non-empty single-line string or `null`: no NUL, CR, LF, other C0 controls, DEL, `U+2028`, or `U+2029`. The original string including surrounding spaces is preserved. Optional WSL pre-start hook command run in the slice worktree before compose start or resume-restart. |
+| `allow_mutable_images` | boolean | `false` | Strict boolean. Explicit owner opt-in that downgrades fail-closed image policy violations to warnings. |
 
 `sandbox.env` rules:
 
@@ -56,6 +58,119 @@ validation command itself is defined in `SKILL.md`.
 The `LOOPBACK_IP` and `COMPOSE_PROJECT_NAME` reserved keys in `sandbox.env`
 belong to `.sowa/config.json` and are distinct from the compose-directory
 `.env` policy described under Sandbox and Compose File.
+
+Behavior of `sandbox.pre_start`:
+
+- The hook runs on `slice start` and on resume-restart (dead or missing stack)
+  using the `sandbox` configuration recorded in the slice/sandbox state. A
+  live-stack resume does not call `startSandbox`, so it runs no hook and emits
+  no image policy warnings.
+- The hook runs only after the effective compose image policy is accepted and
+  before any compose mutation. After a successful hook, SOWA runs
+  `podman compose down` without `-v` (named volumes are preserved) and then
+  `podman compose up -d`; a `down` failure prevents `up -d` and keeps
+  `SANDBOX_START_FAILED` behavior. Without `sandbox.pre_start`, only `up -d`
+  runs with the existing argv.
+- Hook command:
+  `wsl [-d <distro>] --cd <worktreePath> -- env -u LOOPBACK_IP <managed env> sh -lc <command>`.
+  The optional `-d <distro>` comes from `sandbox.wsl_distro`; managed env is
+  `COMPOSE_PROJECT_NAME=<project>` plus sorted
+  `SOWA_HOST_PORT_<logicalPort>=<port>` entries from the same managed compose
+  environment used by compose commands. The hook command is passed as one argv
+  element to `sh -lc`; there is no host shell interpolation, no host environment
+  forwarding, no rendered `sandbox.env` injection, and no timeout. Direct
+  low-level `startSandbox` calls validate the new fields with the same rules
+  and throw `SANDBOX_INVALID_CONFIG` for invalid shapes.
+- A non-zero exit, spawn throw, `result.error`, or invalid null/non-object spawn
+  result throws `SANDBOX_PRE_START_FAILED` and spawns no compose `down`/`up`.
+  Details include `sliceId`, `projectName`, `command`, `args`, and either
+  `status`/`output` for a non-zero exit or `error` for a spawn failure. For a
+  non-zero exit, `output` is trimmed `stderr` when `stderr` is non-empty,
+  otherwise trimmed `stdout` (empty when both are empty), capped to the last
+  2000 characters with a `...[truncated] ` prefix when truncated; the message
+  includes the same bounded output when non-empty.
+- Hook output is included in failure details and messages without secret
+  redaction. Never put secrets in `sandbox.pre_start` and never print secrets
+  from hook commands; hook and policy errors never include host environment
+  values or rendered `sandbox.env` values.
+
+#### Image policy
+
+- The compose analyzer reports per-service metadata in file order:
+  - `image` is `null` when the service has no `image:` key; otherwise
+    `{ kind, value }`:
+    - `literal`: a single plain, single-quoted, or double-quoted scalar that
+      parses and contains no `$` character (including `$$`); `value` is the
+      parsed string value with quotes removed;
+    - `dynamic`: a scalar that parses and contains `$` interpolation or `$$`
+      escaping; `value` is the parsed string value without resolving variables;
+    - `unsupported`: an empty, block-scalar, flow-style, nested, malformed, or
+      otherwise non-single-scalar `image:` value; `value` is the trimmed inline
+      text from the `image:` line (`''` when the value is on following lines or
+      absent).
+  - `hasBuild` is `true` when a service-level `build:` key is present (scalar,
+    nested mapping, or flow mapping). It is informational only: SOWA does not
+    run `podman compose --build`, so a bare `build:` key is not an executed
+    build step and never exempts the image policy.
+- The policy runs inside `startSandbox` on the effective compose before any
+  hook or compose spawn. The effective compose is
+  `sandboxRecord.derivedComposeFile` when present, otherwise
+  `sandboxRecord.composeFile`, otherwise `sandbox.compose_file`. Present but
+  invalid or null record paths throw `SANDBOX_INVALID_RECORD`; an invalid config
+  compose path throws `SANDBOX_INVALID_CONFIG`; compose path, file, read, and
+  structural parse errors keep their existing `COMPOSE_*` codes. Unsupported
+  `image:` metadata is a policy violation (`SANDBOX_IMAGE_POLICY_VIOLATION`),
+  not `COMPOSE_UNSUPPORTED_SYNTAX`; structural compose errors keep existing
+  codes.
+- Classification and exemptions:
+  - a configured `sandbox.pre_start` hook exempts all services (no warnings or
+    violations);
+  - a valid anchored digest pin
+    `^[^@\s]+@(?:sha256:[0-9a-fA-F]{64}|sha512:[0-9a-fA-F]{128})$` passes as
+    immutable; a valid digest wins over any tag, including
+    `app:latest@sha256:<64 hex>`;
+  - any other value containing `@` (malformed or truncated digest, extra suffix)
+    is `unclassifiable`;
+  - without `@`, the segment after the last `/` is inspected: no `:` is
+    `untagged`; one `:` with an empty tag or more than one `:` is
+    `unclassifiable`; tag `latest` is `latest`; any other tag is `mutable-tag`;
+  - `dynamic` and `unsupported` metadata, empty literal values, and literals
+    containing whitespace or control characters are `unclassifiable`;
+  - services with no `image:` key are skipped.
+- Policy matrix without `sandbox.pre_start`:
+  - valid digest pin: allowed with no warning or violation;
+  - `:latest`, untagged, and `unclassifiable` (malformed digest, empty tag,
+    multiple colon, `dynamic`/`unsupported` metadata): fail closed with
+    `SANDBOX_IMAGE_POLICY_VIOLATION` and no hook or compose spawn, unless
+    `sandbox.allow_mutable_images: true` downgrades them to warnings;
+  - other mutable tags (for example `postgres:16`): warnings only; the stack
+    still starts, including when `sandbox.allow_mutable_images: true`.
+  `sandbox.allow_mutable_images: true` is an explicit owner opt-in, never the
+  default remediation.
+- Policy entries are `{ service, image, kind, reason }`, where `image` is the
+  metadata `image.value`, `kind` is `latest`, `untagged`, `mutable-tag`, or
+  `unclassifiable`, and `reason` is exactly `latest tag`,
+  `untagged image (implicit latest)`, `mutable tag`, or
+  `unclassifiable image expression`. Entries preserve service file order and
+  contain no environment values.
+- A policy violation message includes the slice id, each violating service,
+  image, and reason, and remediation (configure `sandbox.pre_start`, pin each
+  image to a digest, or set `sandbox.allow_mutable_images: true`); details
+  include `sliceId`, `projectName`, `composeFile`, and `violations`. Dynamic
+  image expressions are reported as literal compose text without resolving
+  them; errors and warnings never include host environment values, rendered
+  `sandbox.env` values, or secrets.
+- Accepted warnings are plain strings, one per entry, containing the slice id,
+  service, image, reason, and remediation (`sandbox.pre_start` or a digest pin).
+  `startSandbox` emits them after policy evaluation and before hook or compose
+  commands through an optional `onWarning` callback, or through `console.warn`
+  with a `Warning: ` prefix when omitted; callback exceptions propagate.
+  Lifecycle results return warnings transiently only on successful
+  `slice start`/`slice resume`; failed operations do not return warnings and
+  persisted slice/sandbox records never contain warnings. The CLI prints each
+  warning to stderr as `Warning: <text>\n`, and plugin
+  `sowa_slice_start`/`sowa_slice_resume` tool content appends
+  `Warning: <text>` lines; stdout and exit codes are unchanged.
 
 ### `compaction`
 
@@ -151,13 +266,17 @@ Behavior of `subagents.shell_timeout`:
 ## Missing and Invalid Configuration Behavior
 
 - Missing `.sowa/config.json`: effective defaults apply (`worktree.enabled:
-  false`, `sandbox.enabled: false`, `compaction.mode: "manual"`,
+  false`, `sandbox.enabled: false`, `sandbox.pre_start: null`,
+  `sandbox.allow_mutable_images: false`, `compaction.mode: "manual"`,
   `compaction.method: "host"`, `execution.auto_start: false`,
   `subagents.shell_timeout.max_timeout_ms: 3600000`,
   `subagents.shell_timeout.default_timeout_ms: 3600000`,
   `subagents.shell_timeout.rules: []`). The config loader returns
   `filePresent: false`; the validation command reports the missing file as an
   error.
+- Existing slice/sandbox records without the new sandbox fields are not
+  rewritten and behave as `preStart: null` and `allowMutableImages: false`; new
+  records persist the normalized `preStart` and `allowMutableImages` fields.
 - Invalid configuration for plugin consumers: the shared strict schema
   validates the whole file, so an invalid section (including `subagents`)
   invalidates the shared config load. Plugin setup logs a `[sowa]` warning,
@@ -184,7 +303,8 @@ Behavior of `subagents.shell_timeout`:
 
 `config validate` validates only the configuration file: JSON parsing, schema
 and cross-field rules, and sandbox `${VAR}` availability when sandbox is
-enabled. It does not check slice-start preconditions such as git tracking,
+enabled. It does not check compose image policy or execute `sandbox.pre_start`
+hooks. It also does not check slice-start preconditions such as git tracking,
 `.gitignore`, a clean working tree, compose file existence or the supported
 compose subset, derived-path conflicts, compose-directory `.env` policy, or
 portproxy helper status. Report those separately from the project assessment.
@@ -227,6 +347,8 @@ portproxy helper status. Report those separately from the project assessment.
   Standard ports use `SOWA host port <logicalPort>` as the message; legacy
   tokens preserve their message.
 - A literal `container_name` becomes `<projectName>-<value>`.
+- `image:` and `build:` lines (including nested build mappings) are preserved
+  byte-for-byte and derivation remains deterministic.
 - The derived file is deterministic LF output with the
   `# Generated by SOWA; do not edit.` header.
 - Port reallocation changes managed environment values only; derived content
@@ -336,6 +458,14 @@ legacy token whose numeric value is outside `1..65535` reports
     exclusion.
   - `GIT_LOCAL_EXCLUDE_FAILED`: resolving or updating the shared
     `<git-common-dir>/info/exclude` entry fails.
+- Sandbox pre-start hook and image policy:
+  - `SANDBOX_PRE_START_FAILED`: the configured `sandbox.pre_start` hook could
+    not run, returned an invalid spawn result, or exited non-zero; no compose
+    `down`/`up` runs.
+  - `SANDBOX_IMAGE_POLICY_VIOLATION`: the effective compose uses a fail-closed
+    image expression (`:latest`, untagged, or unclassifiable) without
+    `sandbox.pre_start` or `sandbox.allow_mutable_images: true`; no hook or
+    compose command runs.
 
 #### Compose-directory `.env` policy
 
@@ -387,6 +517,8 @@ Full valid file:
     "compose_file": "docker-compose.yml",
     "health_service": "postgres",
     "health_timeout": 60,
+    "pre_start": "make build",
+    "allow_mutable_images": false,
     "env": {
       "DSN": "postgres://app:${DB_PASS}@{ip}:5432/{project}"
     },

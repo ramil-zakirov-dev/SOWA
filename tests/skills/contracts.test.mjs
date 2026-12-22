@@ -345,6 +345,10 @@ test('README documents the sowa-config skill and validation command', () => {
     'COMPOSE_DERIVED_WRITE_FAILED',
     'COMPOSE_DERIVED_NOT_IGNORED',
     'GIT_LOCAL_EXCLUDE_FAILED',
+    'sandbox.pre_start',
+    'sandbox.allow_mutable_images',
+    'SANDBOX_PRE_START_FAILED',
+    'SANDBOX_IMAGE_POLICY_VIOLATION',
   ]) {
     assert.ok(readme.includes(token), `README.md is missing token: ${token}`);
   }

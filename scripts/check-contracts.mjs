@@ -91,6 +91,8 @@ export const SKILL_REQUIRED_TOKENS = [
   'SOWA_HOST_PORT_*',
   'COMPOSE_PROJECT_NAME',
   'LOOPBACK_IP',
+  'sandbox.pre_start',
+  'sandbox.allow_mutable_images',
 ];
 
 const SKILL_REFERENCE_FILES = ['references/schema.md', 'references/assessment.md'];
@@ -136,6 +138,15 @@ export const SKILL_REFERENCE_REQUIRED_TOKENS = {
     'COMPOSE_DERIVED_WRITE_FAILED',
     'COMPOSE_DERIVED_NOT_IGNORED',
     'GIT_LOCAL_EXCLUDE_FAILED',
+    'sandbox.pre_start',
+    'sandbox.allow_mutable_images',
+    'SANDBOX_PRE_START_FAILED',
+    'SANDBOX_IMAGE_POLICY_VIOLATION',
+    'sh -lc',
+    'effective compose',
+    'literal',
+    'dynamic',
+    'unsupported',
   ],
   'references/assessment.md': [
     '1-2 task plan',
@@ -160,6 +171,9 @@ export const SKILL_REFERENCE_REQUIRED_TOKENS = {
     'LOOPBACK_IP',
     'COMPOSE_DOTENV_MANAGED_KEY',
     'COMPOSE_DERIVED_PATH_CONFLICT',
+    'sandbox.pre_start',
+    'sandbox.allow_mutable_images',
+    'SANDBOX_IMAGE_POLICY_VIOLATION',
   ],
 };
 

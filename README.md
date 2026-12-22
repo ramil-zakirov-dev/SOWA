@@ -237,7 +237,20 @@ When enabled:
   per slice and always runs `podman compose` with an explicit `-p <project>`
   project name against the derived file. The derived file and exclude entry
   are preserved while the worktree exists and removed when the worktree is
-  removed, with reference-counted cleanup of shared exclude entries.
+  removed, with reference-counted cleanup of shared exclude entries. At slice
+  start and resume-restart, SOWA evaluates the image policy on the
+  effective compose (the derived file when present, otherwise the recorded or
+  configured compose) before any hook or compose command. A configured `sandbox.pre_start`
+  hook runs through WSL `sh -lc` in the slice worktree with the managed compose
+  environment; after a successful hook SOWA runs compose `down` (without `-v`,
+  preserving volumes) then `up -d` to recreate containers, while without a hook
+  only `up -d` runs. `:latest`,
+  untagged, and unclassifiable image expressions fail closed with
+  `SANDBOX_IMAGE_POLICY_VIOLATION` unless `sandbox.pre_start` or a valid digest
+  pin applies, or the owner explicitly opts in with
+  `sandbox.allow_mutable_images: true`; other mutable tags emit warnings.
+  Derived output preserves `image:` and `build:` lines, and a bare `build:` key
+  is not an executed build step.
 - **Portproxy helper** — Windows reaches slice addresses through an elevated
   one-time helper install:
   `node scripts/slice.mjs portproxy install` (then `status` or `uninstall`).
@@ -258,7 +271,8 @@ root from the current directory (the nearest git root or nearest
 cross-field rules, and checks sandbox `${VAR}` availability when sandbox is
 enabled. It does not check slice-start prerequisites such as committed config or
 compose files, `.gitignore`, a clean tree, the supported compose subset,
-derived-path conflicts, or the compose-directory `.env` policy.
+compose image policy, `sandbox.pre_start` hook execution, derived-path
+conflicts, or the compose-directory `.env` policy.
 
 Live OpenCode host tool registration and session moves, live WSL Podman stacks
 and portproxy end-to-end traffic, and the elevated helper installation are
@@ -317,11 +331,34 @@ contract, error mapping, and examples.
   derived file and repair a lost exclude entry; logical-port drift fails
   closed with `COMPOSE_PORTS_MISMATCH`, and an invalid or missing original
   compose fails closed instead of using a stale derived file.
+- **Pre-start hook and image policy:** `sandbox.pre_start` is an optional
+  single-line WSL hook command executed in the slice worktree via `sh -lc`
+  after image policy acceptance and before compose mutation. After a successful
+  hook, SOWA runs compose `down` (without `-v`, preserving named volumes) then
+  `up -d`; hook failures throw `SANDBOX_PRE_START_FAILED` with bounded tail
+  output and spawn no compose `down`/`up`. Image policy analyzes the
+  effective compose before hook or compose commands and reports per-service
+  `image` metadata (`literal`, `dynamic`, or `unsupported`) plus informational
+  `hasBuild`.
+  Without a hook or valid digest pin, `:latest`, untagged, and unclassifiable
+  image expressions fail closed with `SANDBOX_IMAGE_POLICY_VIOLATION`, while
+  other mutable tags warn; explicit `sandbox.allow_mutable_images: true`
+  downgrades fail-closed cases to warnings. Warnings render as `Warning: ...`
+  lines on CLI stderr and in plugin `sowa_slice_start`/`sowa_slice_resume`
+  tool content, are returned transiently by successful lifecycle results, and
+  are never persisted in slice or sandbox records; failed operations do not
+  return warnings.
 - **Fail-closed errors:** examples include `COMPOSE_UNSUPPORTED_SYNTAX`,
   `COMPOSE_UNSUPPORTED_PORT`, `COMPOSE_DOTENV_MANAGED_KEY`,
   `COMPOSE_PORTS_MISMATCH`, `COMPOSE_DERIVED_PATH_CONFLICT`,
   `COMPOSE_DERIVED_REGENERATION_FAILED`, `COMPOSE_DERIVED_WRITE_FAILED`,
-  `COMPOSE_DERIVED_NOT_IGNORED`, and `GIT_LOCAL_EXCLUDE_FAILED`. See
+  `COMPOSE_DERIVED_NOT_IGNORED`, `GIT_LOCAL_EXCLUDE_FAILED`,
+  `SANDBOX_PRE_START_FAILED`, and `SANDBOX_IMAGE_POLICY_VIOLATION`.
+  `SANDBOX_PRE_START_FAILED` reports a hook non-zero exit or spawn failure
+  before any compose mutation; `SANDBOX_IMAGE_POLICY_VIOLATION` reports
+  fail-closed mutable or unclassifiable images before hook or compose spawn
+  unless `sandbox.pre_start`, a valid digest pin, or
+  `sandbox.allow_mutable_images: true` applies. See
   `skills/sowa-config/references/schema.md` for the complete contract and error
   mapping.
 - **Compose-directory `.env` policy:** `SOWA_HOST_PORT_*` is always rejected
