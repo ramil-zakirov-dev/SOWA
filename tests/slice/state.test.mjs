@@ -197,6 +197,14 @@ test('acquireLock creates metadata, rejects contention with lock path, and relea
     (err) => {
       assert.ok(err instanceof SliceError);
       assert.ok(err.message.includes(lockPath));
+      assert.equal(err.code, 'LOCK_TIMEOUT');
+      assert.equal(
+        err.message,
+        `Failed to acquire lock "${lockPath}" after 3 attempt(s); another operation holds it`,
+      );
+      assert.equal(err.details.attempts, 3);
+      assert.equal(err.details.delayMs, 5);
+      assert.equal(err.details.lockPath, lockPath);
       return true;
     },
   );
@@ -208,6 +216,96 @@ test('acquireLock creates metadata, rejects contention with lock path, and relea
   const releaseAgain = acquireLock(lockPath, { attempts: 1, delayMs: 0 });
   releaseAgain();
   assert.equal(fs.existsSync(lockPath), false);
+});
+
+test('acquireLock reclaims a stale lock left by a dead process', (t) => {
+  const root = makeTempRoot(t);
+  const lockPath = path.join(root, 'locks', 'stale.lock');
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 2147483647, createdAt: '2026-12-22T00:00:00.000Z' }),
+    'utf8',
+  );
+
+  const release = acquireLock(lockPath, { attempts: 1, delayMs: 0 });
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+  release();
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.equal(fs.existsSync(`${lockPath}.reclaim`), false);
+});
+
+test('withLock async path reclaims a stale lock left by a dead process', async (t) => {
+  const root = makeTempRoot(t);
+  const lockPath = path.join(root, 'locks', 'stale-async.lock');
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 2147483647, createdAt: '2026-12-22T00:00:00.000Z' }),
+    'utf8',
+  );
+
+  const result = await withLock(
+    lockPath,
+    async () => {
+      assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+      return 'ok';
+    },
+    { attempts: 1, delayMs: 0 },
+  );
+  assert.equal(result, 'ok');
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.equal(fs.existsSync(`${lockPath}.reclaim`), false);
+});
+
+test('acquireLock reclaims aged invalid lock metadata but not fresh invalid metadata', (t) => {
+  const root = makeTempRoot(t);
+  const lockPath = path.join(root, 'locks', 'invalid.lock');
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fs.writeFileSync(lockPath, '', 'utf8');
+
+  assert.throws(
+    () => acquireLock(lockPath, { attempts: 1, delayMs: 0 }),
+    (err) => err instanceof SliceError && err.code === 'LOCK_TIMEOUT',
+  );
+  assert.equal(fs.existsSync(lockPath), true);
+
+  fs.writeFileSync(lockPath, '{broken', 'utf8');
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(lockPath, old, old);
+
+  const release = acquireLock(lockPath, { attempts: 1, delayMs: 0 });
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+  release();
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test('reclaim directories block fresh reclaim and are cleared when aged', (t) => {
+  const root = makeTempRoot(t);
+  const lockPath = path.join(root, 'locks', 'claim.lock');
+  const claimDir = `${lockPath}.reclaim`;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  fs.writeFileSync(
+    lockPath,
+    JSON.stringify({ pid: 2147483647, createdAt: '2026-12-22T00:00:00.000Z' }),
+    'utf8',
+  );
+  fs.mkdirSync(claimDir);
+
+  assert.throws(
+    () => acquireLock(lockPath, { attempts: 1, delayMs: 0 }),
+    (err) => err instanceof SliceError && err.code === 'LOCK_TIMEOUT',
+  );
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, 2147483647);
+
+  const old = new Date(Date.now() - 60000);
+  fs.utimesSync(claimDir, old, old);
+
+  const release = acquireLock(lockPath, { attempts: 1, delayMs: 0 });
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid, process.pid);
+  release();
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.equal(fs.existsSync(claimDir), false);
 });
 
 test('withLock holds the lock during the call and releases on success or throw', async (t) => {

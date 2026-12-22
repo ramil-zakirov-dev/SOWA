@@ -8,6 +8,8 @@ const SLICE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const OWNER_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const DEFAULT_LOCK_ATTEMPTS = 20;
 const DEFAULT_LOCK_DELAY_MS = 50;
+const STALE_LOCK_GRACE_MS = 5000;
+const LOCK_RECLAIM_SUFFIX = '.reclaim';
 
 const isPlainObject = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -430,24 +432,127 @@ const sleepSync = (ms) => {
 
 const sleepAsync = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const isProcessAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'EPERM') return true;
+    if (
+      err &&
+      (err.code === 'ESRCH' ||
+        err.code === 'EINVAL' ||
+        err.code === 'ERR_INVALID_ARG_TYPE' ||
+        err.code === 'ERR_OUT_OF_RANGE')
+    ) {
+      return false;
+    }
+    return true;
+  }
+};
+
+const inspectLockState = (lockPath) => {
+  let stat;
+  let text;
+  try {
+    stat = fs.statSync(lockPath);
+    text = fs.readFileSync(lockPath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return 'missing';
+    return 'unknown';
+  }
+
+  let metadata = null;
+  try {
+    metadata = JSON.parse(text);
+  } catch {
+    metadata = null;
+  }
+  if (isPlainObject(metadata) && Number.isInteger(metadata.pid) && metadata.pid > 0) {
+    return isProcessAlive(metadata.pid) ? 'alive' : 'stale';
+  }
+  return Date.now() - stat.mtimeMs > STALE_LOCK_GRACE_MS ? 'stale' : 'malformed-fresh';
+};
+
+const tryClaimReclaimDirectory = (claimPath) => {
+  try {
+    fs.mkdirSync(claimPath);
+    return true;
+  } catch (err) {
+    if (!err || err.code !== 'EEXIST') return false;
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(claimPath);
+  } catch {
+    return false;
+  }
+  if (Date.now() - stat.mtimeMs <= STALE_LOCK_GRACE_MS) return false;
+
+  try {
+    fs.rmdirSync(claimPath);
+  } catch {
+    // An aged claim directory may already be removed by another reclaimer.
+  }
+  try {
+    fs.mkdirSync(claimPath);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const reclaimStaleLock = (lockPath) => {
+  const state = inspectLockState(lockPath);
+  if (state !== 'stale' && state !== 'missing') return false;
+
+  const claimPath = `${lockPath}${LOCK_RECLAIM_SUFFIX}`;
+  if (!tryClaimReclaimDirectory(claimPath)) return false;
+  try {
+    const recheck = inspectLockState(lockPath);
+    if (recheck !== 'stale' && recheck !== 'missing') return false;
+    try {
+      fs.unlinkSync(lockPath);
+      return true;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return true;
+      return false;
+    }
+  } finally {
+    try {
+      fs.rmdirSync(claimPath);
+    } catch {
+      // Best-effort claim cleanup.
+    }
+  }
+};
+
+const tryCreateLock = (lockPath) => {
+  try {
+    createLockFile(lockPath);
+    return makeRelease(lockPath);
+  } catch (err) {
+    if (err && err.code === 'EEXIST') return null;
+    throw lockFailure(err, lockPath);
+  }
+};
+
 export function acquireLock(lockPath, opts = {}) {
   const resolvedPath = assertLockPath(lockPath);
   const options = normalizeLockOptions(opts);
   ensureLockDirectory(resolvedPath);
 
   for (let attempt = 1; attempt <= options.attempts; attempt += 1) {
-    try {
-      createLockFile(resolvedPath);
-      return makeRelease(resolvedPath);
-    } catch (err) {
-      if (err && err.code === 'EEXIST') {
-        if (attempt < options.attempts) {
-          sleepSync(options.delayMs);
-          continue;
-        }
-        throw lockTimeoutError(resolvedPath, options);
-      }
-      throw lockFailure(err, resolvedPath);
+    const release = tryCreateLock(resolvedPath);
+    if (release) return release;
+    if (reclaimStaleLock(resolvedPath)) {
+      const reclaimedRelease = tryCreateLock(resolvedPath);
+      if (reclaimedRelease) return reclaimedRelease;
+    }
+    if (attempt < options.attempts) {
+      sleepSync(options.delayMs);
     }
   }
 
@@ -460,18 +565,14 @@ const acquireLockAsync = async (lockPath, opts = {}) => {
   ensureLockDirectory(resolvedPath);
 
   for (let attempt = 1; attempt <= options.attempts; attempt += 1) {
-    try {
-      createLockFile(resolvedPath);
-      return makeRelease(resolvedPath);
-    } catch (err) {
-      if (err && err.code === 'EEXIST') {
-        if (attempt < options.attempts) {
-          if (options.delayMs > 0) await sleepAsync(options.delayMs);
-          continue;
-        }
-        throw lockTimeoutError(resolvedPath, options);
-      }
-      throw lockFailure(err, resolvedPath);
+    const release = tryCreateLock(resolvedPath);
+    if (release) return release;
+    if (reclaimStaleLock(resolvedPath)) {
+      const reclaimedRelease = tryCreateLock(resolvedPath);
+      if (reclaimedRelease) return reclaimedRelease;
+    }
+    if (attempt < options.attempts) {
+      if (options.delayMs > 0) await sleepAsync(options.delayMs);
     }
   }
 
