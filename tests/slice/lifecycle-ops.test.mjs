@@ -2815,6 +2815,155 @@ test('resumeSlice starts a persisted stopped sandbox without probing runtime sta
   assert.equal(newCalls.filter((call) => call.name === 'startSandbox').length, 1);
 });
 
+test('resumeSlice persists stopped status when restarting a dead stack throws a SliceError', async (t) => {
+  const startError = new SliceError('stack unavailable', { code: 'SANDBOX_START_FAILED' });
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onProbe: () => ({
+      running: false,
+      expectedServices: ['postgres'],
+      runningServices: [],
+    }),
+  });
+  const { repo, statePaths, deps } = fixture;
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  const phaseBefore = readSlice(statePaths, SLICE_ID).phase;
+  const portproxySyncBefore = fixture.portproxy.calls.filter(
+    (call) => call.name === 'syncPortproxy',
+  ).length;
+  const failingDeps = {
+    ...deps,
+    sandbox: {
+      ...fixture.deps.sandbox,
+      startSandbox: (args) => {
+        fixture.sandboxCalls.push({ name: 'startSandbox', args });
+        throw startError;
+      },
+    },
+  };
+
+  await assert.rejects(
+    resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps: failingDeps }),
+    (err) => {
+      assert.equal(err, startError);
+      assert.equal(err.code, 'SANDBOX_START_FAILED');
+      assert.equal(err.message, 'stack unavailable');
+      return true;
+    },
+  );
+
+  const sandboxAfter = readSandbox(statePaths, SLICE_ID);
+  assert.ok(sandboxAfter);
+  assert.equal(sandboxAfter.stackStatus, 'stopped');
+  assert.equal(sandboxAfter.ip, sandboxBefore.ip);
+  assert.deepEqual(sandboxAfter.portMap, sandboxBefore.portMap);
+  assert.equal(sandboxAfter.projectName, sandboxBefore.projectName);
+  assert.equal(sandboxAfter.derivedComposeFile, DERIVED_BASENAME);
+  assert.equal(sandboxAfter.derivedComposeFile, sandboxBefore.derivedComposeFile);
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, phaseBefore);
+  assert.equal(
+    fixture.portproxy.calls.filter((call) => call.name === 'syncPortproxy').length,
+    portproxySyncBefore,
+  );
+});
+
+test('resumeSlice wraps a non-SliceError failed restart as SANDBOX_START_FAILED and persists stopped status', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onProbe: () => ({
+      running: false,
+      expectedServices: ['postgres'],
+      runningServices: [],
+    }),
+  });
+  const { repo, statePaths, deps } = fixture;
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  const phaseBefore = readSlice(statePaths, SLICE_ID).phase;
+  const portproxySyncBefore = fixture.portproxy.calls.filter(
+    (call) => call.name === 'syncPortproxy',
+  ).length;
+  const failingDeps = {
+    ...deps,
+    sandbox: {
+      ...fixture.deps.sandbox,
+      startSandbox: (args) => {
+        fixture.sandboxCalls.push({ name: 'startSandbox', args });
+        throw new Error('start exploded');
+      },
+    },
+  };
+
+  await assertSliceError(
+    resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps: failingDeps }),
+    (err) => {
+      assert.match(
+        err.message,
+        /Failed to start sandbox stack for slice "demo-slice" during resume: start exploded/,
+      );
+      assert.equal(err.details?.error, 'start exploded');
+      return true;
+    },
+    'SANDBOX_START_FAILED',
+  );
+
+  const sandboxAfter = readSandbox(statePaths, SLICE_ID);
+  assert.ok(sandboxAfter);
+  assert.equal(sandboxAfter.stackStatus, 'stopped');
+  assert.equal(sandboxAfter.ip, sandboxBefore.ip);
+  assert.deepEqual(sandboxAfter.portMap, sandboxBefore.portMap);
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, phaseBefore);
+  assert.equal(
+    fixture.portproxy.calls.filter((call) => call.name === 'syncPortproxy').length,
+    portproxySyncBefore,
+  );
+});
+
+test('resumeSlice persists stopped status for a newly allocated sandbox when start fails on the missing-record path', async (t) => {
+  const startError = new SliceError('fresh stack start failed', {
+    code: 'SANDBOX_START_FAILED',
+  });
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onFailed: 'volumes',
+  });
+  const { repo, statePaths, deps } = fixture;
+  await abortSlice({ mainRoot: repo, sliceId: SLICE_ID, deps });
+  assert.equal(readSandbox(statePaths, SLICE_ID), null);
+  const callsBefore = fixture.sandboxCalls.length;
+  const failingDeps = {
+    ...deps,
+    sandbox: {
+      ...fixture.deps.sandbox,
+      startSandbox: (args) => {
+        fixture.sandboxCalls.push({ name: 'startSandbox', args });
+        throw startError;
+      },
+    },
+  };
+
+  await assert.rejects(
+    resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps: failingDeps }),
+    (err) => {
+      assert.equal(err, startError);
+      assert.equal(err.code, 'SANDBOX_START_FAILED');
+      assert.equal(err.message, 'fresh stack start failed');
+      return true;
+    },
+  );
+
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  assert.equal(newCalls.filter((call) => call.name === 'allocateSandbox').length, 1);
+  const starts = newCalls.filter((call) => call.name === 'startSandbox');
+  assert.equal(starts.length, 1);
+  const persisted = readSandbox(statePaths, SLICE_ID);
+  assert.ok(persisted);
+  assert.equal(persisted.stackStatus, 'stopped');
+  assert.equal(persisted.ip, starts[0].args.sandboxRecord.ip);
+  assert.deepEqual(persisted.portMap, starts[0].args.sandboxRecord.portMap);
+  assert.equal(persisted.projectName, starts[0].args.sandboxRecord.projectName);
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, 'aborted');
+});
+
 test('handleSessionBoundary completes a pending resume from an aborted slice only after worktree confirmation', async (t) => {
   const fixture = await setupActiveSlice(t, {
     sandbox: true,

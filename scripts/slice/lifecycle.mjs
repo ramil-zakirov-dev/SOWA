@@ -5087,6 +5087,7 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
         }),
       );
     } catch (err) {
+      ctx.state.writeSandbox(paths, sliceId, { ...recordToStart, stackStatus: 'stopped' });
       if (err instanceof SliceError) throw err;
       throw toSliceError(
         err,
