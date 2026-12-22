@@ -454,6 +454,22 @@ const attachWarnings = (result, ctx) => {
   return { ...result, warnings: [...ctx.warnings] };
 };
 
+const getDeferredWorktreeDirectory = (removal) => {
+  if (!isPlainObject(removal)) return null;
+  const deferredDirectory = removal.deferredDirectory;
+  return typeof deferredDirectory === 'string' && deferredDirectory.trim().length > 0
+    ? deferredDirectory
+    : null;
+};
+
+const recordDeferredWorktreeWarning = (ctx, sliceId, removal) => {
+  const deferredDirectory = getDeferredWorktreeDirectory(removal);
+  if (deferredDirectory === null) return;
+  ctx.warnings.push(
+    `Worktree contents and branch "feat/${sliceId}" for slice "${sliceId}" were removed, but empty directory "${deferredDirectory}" could not be deleted (a process likely still uses it as its working directory). Stop processes such as MCP servers, terminals, language servers, or watchers using it, then delete the empty directory manually before reusing slice "${sliceId}".`,
+  );
+};
+
 const normalizePathForComparison = (value) => {
   if (typeof value !== 'string' || value.trim().length === 0) return null;
   let resolved = path.resolve(value);
@@ -3817,8 +3833,11 @@ const finalizeCloseRemovalLocked = async (ctx, { mainRoot, paths, sliceId }) => 
     current = await setCloseCheckpointLocked(ctx, paths, sliceId, { step: 'remove_worktree' });
   }
   if (current.cleanup?.close?.worktreeRemoved !== true) {
+    let removal;
     try {
-      await Promise.resolve(ctx.git.removeWorktree(mainRoot, sliceId, { force: true }));
+      removal = await Promise.resolve(
+        ctx.git.removeWorktree(mainRoot, sliceId, { force: true }),
+      );
     } catch (err) {
       throw toSliceError(
         err,
@@ -3826,7 +3845,10 @@ const finalizeCloseRemovalLocked = async (ctx, { mainRoot, paths, sliceId }) => 
         `Failed to remove worktree for slice "${sliceId}" during close`,
       );
     }
-    current = await setCloseCheckpointLocked(ctx, paths, sliceId, { worktreeRemoved: true });
+    recordDeferredWorktreeWarning(ctx, sliceId, removal);
+    if (getDeferredWorktreeDirectory(removal) === null) {
+      current = await setCloseCheckpointLocked(ctx, paths, sliceId, { worktreeRemoved: true });
+    }
   }
 
   if (current.cleanup?.close?.derivedComposeCleaned !== true) {
@@ -4051,8 +4073,8 @@ export async function closeSlice(options = {}) {
       );
     });
     const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
-    if (outcome.kind === 'deleted') return { deleted: true };
-    return outcome.record;
+    if (outcome.kind === 'deleted') return attachWarnings({ deleted: true }, ctx);
+    return attachWarnings(outcome.record, ctx);
   } catch (err) {
     if (err instanceof SliceError) throw err;
     const detail = err instanceof Error ? err.message : String(err);
@@ -4094,8 +4116,8 @@ export async function reconcileClosing(options = {}) {
       );
     });
     const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
-    if (outcome.kind === 'deleted') return { deleted: true };
-    return outcome.record;
+    if (outcome.kind === 'deleted') return attachWarnings({ deleted: true }, ctx);
+    return attachWarnings(outcome.record, ctx);
   } catch (err) {
     if (err instanceof SliceError) throw err;
     const detail = err instanceof Error ? err.message : String(err);
@@ -4534,40 +4556,48 @@ export async function teardownSlice(options = {}) {
           });
         });
         const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
-        if (outcome.kind === 'deleted') return { deleted: true };
-        return outcome.record;
+        return attachWarnings(
+          outcome.kind === 'deleted' ? { deleted: true } : outcome.record,
+          ctx,
+        );
       }
-      return await invokeWithLock(ctx, paths, sliceId, async () => {
-        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
-        if (current.phase !== 'closed_pending_teardown') {
-          throw new SliceError(
-            `Slice "${sliceId}" changed phase to "${current.phase}" during teardown`,
-            {
-              code: 'SLICE_STATE_CHANGED',
-              details: { sliceId, phase: current.phase },
-            },
-          );
-        }
-        await verifyClosingConsistency(ctx, { mainRoot, record: current });
-        return await teardownStackLocked(ctx, {
-          mainRoot,
-          paths,
-          sliceId,
-          volumes: false,
-          allowedPhases: ['closed_pending_teardown'],
-        });
-      });
+      return attachWarnings(
+        await invokeWithLock(ctx, paths, sliceId, async () => {
+          const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+          if (current.phase !== 'closed_pending_teardown') {
+            throw new SliceError(
+              `Slice "${sliceId}" changed phase to "${current.phase}" during teardown`,
+              {
+                code: 'SLICE_STATE_CHANGED',
+                details: { sliceId, phase: current.phase },
+              },
+            );
+          }
+          await verifyClosingConsistency(ctx, { mainRoot, record: current });
+          return await teardownStackLocked(ctx, {
+            mainRoot,
+            paths,
+            sliceId,
+            volumes: false,
+            allowedPhases: ['closed_pending_teardown'],
+          });
+        }),
+        ctx,
+      );
     }
 
     if (snapshot.phase === 'active' || snapshot.phase === 'aborted') {
-      return await invokeWithLock(ctx, paths, sliceId, async () =>
-        teardownStackLocked(ctx, {
-          mainRoot,
-          paths,
-          sliceId,
-          volumes,
-          allowedPhases: ['active', 'aborted'],
-        }),
+      return attachWarnings(
+        await invokeWithLock(ctx, paths, sliceId, async () =>
+          teardownStackLocked(ctx, {
+            mainRoot,
+            paths,
+            sliceId,
+            volumes,
+            allowedPhases: ['active', 'aborted'],
+          }),
+        ),
+        ctx,
       );
     }
 
@@ -4576,8 +4606,10 @@ export async function teardownSlice(options = {}) {
       snapshot.cleanup?.close?.teardown === true
     ) {
       const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
-      if (outcome.kind === 'deleted') return { deleted: true };
-      return outcome.record;
+      return attachWarnings(
+        outcome.kind === 'deleted' ? { deleted: true } : outcome.record,
+        ctx,
+      );
     }
 
     throw new SliceError(
@@ -5717,8 +5749,11 @@ const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
 
     if (checkpoint().worktreeRemoved !== true) {
       await update({ step: 'remove_worktree' });
+      let removal;
       try {
-        await Promise.resolve(ctx.git.removeWorktree(mainRoot, sliceId, { force: true }));
+        removal = await Promise.resolve(
+          ctx.git.removeWorktree(mainRoot, sliceId, { force: true }),
+        );
       } catch (err) {
         throw toSliceError(
           err,
@@ -5726,7 +5761,10 @@ const runDiscardFlow = async (ctx, { mainRoot, paths, sliceId }) => {
           `Failed to remove worktree and branch for slice "${sliceId}" during discard`,
         );
       }
-      await update({ worktreeRemoved: true, branchRemoved: true });
+      recordDeferredWorktreeWarning(ctx, sliceId, removal);
+      if (getDeferredWorktreeDirectory(removal) === null) {
+        await update({ worktreeRemoved: true, branchRemoved: true });
+      }
     }
 
     if (checkpoint().derivedComposeCleaned !== true) {
@@ -5794,7 +5832,10 @@ export async function discardSlice(options = {}) {
       );
     }
     if (snapshot.phase === 'discarding') {
-      return await runDiscardFlow(ctx, { mainRoot, paths, sliceId });
+      return attachWarnings(
+        await runDiscardFlow(ctx, { mainRoot, paths, sliceId }),
+        ctx,
+      );
     }
 
     assertOperationsSessionAdapter(ctx, sliceId, snapshot, 'discard');
@@ -5877,7 +5918,10 @@ export async function discardSlice(options = {}) {
           : null,
       }));
     });
-    return await runDiscardFlow(ctx, { mainRoot, paths, sliceId });
+    return attachWarnings(
+      await runDiscardFlow(ctx, { mainRoot, paths, sliceId }),
+      ctx,
+    );
   } catch (err) {
     if (err instanceof SliceError) throw err;
     const detail = err instanceof Error ? err.message : String(err);
@@ -5906,12 +5950,12 @@ export async function recoverSlice(options = {}) {
     );
 
     if (snapshot.phase === 'aborted' || snapshot.phase === 'closed_pending_teardown') {
-      return snapshot;
+      return attachWarnings(snapshot, ctx);
     }
 
     if (snapshot.phase === 'starting' || snapshot.phase === 'rolling_back') {
       const result = await rollbackStartTransaction(ctx, { mainRoot, paths, sliceId });
-      return result?.deleted ? { deleted: true } : result;
+      return attachWarnings(result?.deleted ? { deleted: true } : result, ctx);
     }
 
     if (snapshot.phase === 'awaiting_session_move') {
@@ -5933,7 +5977,7 @@ export async function recoverSlice(options = {}) {
           typeof observed.directory === 'string' &&
           sameDirectory(observed.directory, expectedWorktree);
         if (confirmed) {
-          return await invokeWithLock(ctx, paths, sliceId, async () => {
+          const confirmedRecord = await invokeWithLock(ctx, paths, sliceId, async () => {
             const current = getSliceRecordOrThrow(ctx, paths, sliceId);
             if (current.phase !== 'awaiting_session_move') {
               throw new SliceError(
@@ -5950,10 +5994,11 @@ export async function recoverSlice(options = {}) {
               pendingMove: null,
             }));
           });
+          return attachWarnings(confirmedRecord, ctx);
         }
       }
       const result = await rollbackStartTransaction(ctx, { mainRoot, paths, sliceId });
-      return result?.deleted ? { deleted: true } : result;
+      return attachWarnings(result?.deleted ? { deleted: true } : result, ctx);
     }
 
     if (snapshot.phase === 'active') {
@@ -5980,7 +6025,7 @@ export async function recoverSlice(options = {}) {
           code: 'GIT_INVALID_OUTPUT',
         });
       }
-      if (detected.state === 'none') return snapshot;
+      if (detected.state === 'none') return attachWarnings(snapshot, ctx);
       if (detected.state !== 'merged') {
         throw new SliceError(
           `Cannot recover slice "${sliceId}": main checkout diverged from integration_base_sha ${snapshot.integrationBaseSha} or a completed merge of "${snapshot.branch}"`,
@@ -6004,18 +6049,25 @@ export async function recoverSlice(options = {}) {
         return reconcileActiveCompletedMergeLocked(ctx, { mainRoot, paths, sliceId });
       });
       const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
-      if (outcome.kind === 'deleted') return { deleted: true };
-      return outcome.record;
+      return attachWarnings(
+        outcome.kind === 'deleted' ? { deleted: true } : outcome.record,
+        ctx,
+      );
     }
 
     if (CLOSING_PHASES.has(snapshot.phase)) {
       const outcome = await runClosingFlow(ctx, { mainRoot, paths, sliceId });
-      if (outcome.kind === 'deleted') return { deleted: true };
-      return outcome.record;
+      return attachWarnings(
+        outcome.kind === 'deleted' ? { deleted: true } : outcome.record,
+        ctx,
+      );
     }
 
     if (snapshot.phase === 'discarding') {
-      return await runDiscardFlow(ctx, { mainRoot, paths, sliceId });
+      return attachWarnings(
+        await runDiscardFlow(ctx, { mainRoot, paths, sliceId }),
+        ctx,
+      );
     }
 
     throw new SliceError(

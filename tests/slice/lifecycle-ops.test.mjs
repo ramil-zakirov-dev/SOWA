@@ -72,6 +72,9 @@ const LEGACY_CONTAINER_NAME_COMPOSE = [
 const DERIVED_BASENAME = '.sowa-compose.generated.yml';
 const SLICE_ID = 'demo-slice';
 
+const deferredWorktreeWarning = (sliceId, deferredDirectory) =>
+  `Worktree contents and branch "feat/${sliceId}" for slice "${sliceId}" were removed, but empty directory "${deferredDirectory}" could not be deleted (a process likely still uses it as its working directory). Stop processes such as MCP servers, terminals, language servers, or watchers using it, then delete the empty directory manually before reusing slice "${sliceId}".`;
+
 const runGit = (cwd, args, { allowFailure = false } = {}) => {
   const result = spawnSync('git', args, {
     cwd,
@@ -4195,4 +4198,123 @@ test('resumeSlice rejects invalid compose validation results with COMPOSE_INVALI
   assert.equal(fixture.sandboxCalls.length, callsBefore);
   assert.deepEqual(readSandbox(fixture.statePaths, SLICE_ID), sandboxBefore);
   assert.equal(readSlice(fixture.statePaths, SLICE_ID).phase, 'aborted');
+});
+
+test('discardSlice returns transient deferred warning and retries after cleanup failure', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onVerifiedClosed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  const { repo, statePaths, worktreePath, deps } = fixture;
+  const removeCalls = [];
+  let excludeAttempts = 0;
+  const discardDeps = {
+    ...deps,
+    git: {
+      removeWorktree: (mainRoot, sliceId, options) => {
+        removeCalls.push({ mainRoot, sliceId, options });
+        return {
+          removedWorktree: true,
+          removedBranch: true,
+          deferredDirectory: worktreePath,
+        };
+      },
+      removeLocalExclude: (root, derivedRel) => {
+        excludeAttempts += 1;
+        if (excludeAttempts === 1) throw new Error('exclude removal failed');
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  await assertSliceError(
+    discardSlice({
+      mainRoot: repo,
+      sliceId: SLICE_ID,
+      force: true,
+      deps: discardDeps,
+    }),
+    /exclude removal failed|discard/i,
+  );
+  const failed = readSlice(statePaths, SLICE_ID);
+  assert.ok(failed);
+  assert.equal(failed.phase, 'discarding');
+  assert.notEqual(failed.cleanup?.discard?.worktreeRemoved, true);
+  assert.equal(removeCalls.length, 1);
+
+  const retried = await discardSlice({
+    mainRoot: repo,
+    sliceId: SLICE_ID,
+    force: true,
+    deps: discardDeps,
+  });
+
+  assert.deepEqual(retried, {
+    deleted: true,
+    warnings: [deferredWorktreeWarning(SLICE_ID, worktreePath)],
+  });
+  assert.equal(removeCalls.length, 2);
+  assert.equal(path.resolve(removeCalls[0].mainRoot), path.resolve(repo));
+  assert.equal(removeCalls[0].sliceId, SLICE_ID);
+  assert.deepEqual(removeCalls[0].options, { force: true });
+  assert.equal(readSlice(statePaths, SLICE_ID), null);
+  for (const record of fixture.writeSnapshots) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, 'warnings'), false);
+  }
+});
+
+test('recoverSlice returns transient deferred warning for resumed discard', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onVerifiedClosed: 'volumes',
+    composeText: STANDARD_COMPOSE,
+  });
+  const { repo, statePaths, worktreePath, deps } = fixture;
+  writeSlice(statePaths, SLICE_ID, {
+    ...fixture.record,
+    phase: 'discarding',
+    pendingMove: null,
+    sessionId: null,
+    cleanup: {
+      ...(fixture.record.cleanup ?? {}),
+      discard: {
+        force: true,
+        step: 'cleanup',
+        sessionConfirmed: true,
+        sessionIds: [],
+      },
+    },
+  });
+  const removeCalls = [];
+  const recoverDeps = {
+    ...deps,
+    git: {
+      removeWorktree: (mainRoot, sliceId, options) => {
+        removeCalls.push({ mainRoot, sliceId, options });
+        return {
+          removedWorktree: true,
+          removedBranch: true,
+          deferredDirectory: worktreePath,
+        };
+      },
+    },
+  };
+
+  const recovered = await recoverSlice({
+    mainRoot: repo,
+    sliceId: SLICE_ID,
+    deps: recoverDeps,
+  });
+
+  assert.deepEqual(recovered, {
+    deleted: true,
+    warnings: [deferredWorktreeWarning(SLICE_ID, worktreePath)],
+  });
+  assert.equal(removeCalls.length, 1);
+  assert.deepEqual(removeCalls[0].options, { force: true });
+  assert.equal(readSlice(statePaths, SLICE_ID), null);
+  for (const record of fixture.writeSnapshots) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, 'warnings'), false);
+  }
 });
