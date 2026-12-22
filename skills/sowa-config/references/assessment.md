@@ -26,18 +26,42 @@ Do not create, edit, or delete files during assessment.
   any `worktree.copy` paths. Missing rules are repository-change gaps with a
   concrete `.gitignore` remediation; preserve existing rules.
 - **Compose files:** For the configured or candidate compose file, verify the
-  path resolves inside the repository root to an existing regular file. Inspect
-  for `extends:` or `include:` keys, `LOOPBACK_IP` outside comments, and UDP
-  port lines using SOWA host-port tokens. Check that TCP host ports use exact
-  `${SOWA_HOST_PORT_<numeric port 1..65535>:?<message>}` tokens without `$$`
-  escaping or unbraced forms. Check any `.env` next to the compose file for
-  reserved `LOOPBACK_IP`, `COMPOSE_PROJECT_NAME`, or `SOWA_HOST_PORT_*` keys.
-  Violations are repository-change gaps with concrete proposed file changes.
+  path resolves inside the repository root to an existing regular file and is
+  tracked at HEAD before slice start (`COMPOSE_NOT_TRACKED`). SOWA performs
+  automatic compose derivation from the original compose, so assess the file
+  against the supported compose subset: block-style compose with a top-level
+  `services:` mapping, short and long TCP port syntax with numeric host and
+  container ports `1..65535`, optional `127.0.0.1` or `0.0.0.0` host IP
+  normalized to `127.0.0.1`, optional `/tcp`, and literal unique
+  `container_name` matching `^[A-Za-z0-9][A-Za-z0-9_.-]*$` without
+  interpolation whose derived `<projectName>-<value>` name is `<= 255`
+  characters. Rejected constructs fail closed: anchors, aliases, and merge
+  keys; flow-style for services, ports, or `container_name`; tab indentation in
+  structural lines; multi-document markers; `extends:` and `include:`;
+  `LOOPBACK_IP` outside comments; UDP, SCTP, or other non-TCP protocols; port
+  ranges; ephemeral or container-only ports; dynamic port interpolation;
+  unsupported host IPs or IPv6; malformed or out-of-position `SOWA_HOST_PORT`
+  references; and invalid, duplicate, or too-long `container_name`. Verify the
+  deterministic sibling `.sowa-compose.generated.yml` path is not the compose
+  file itself, not in `worktree.copy`, not tracked, and not a pre-existing user
+  file (`COMPOSE_DERIVED_PATH_CONFLICT`). No manual `.gitignore` entry is
+  needed because SOWA manages local exclusion in the shared
+  `<git-common-dir>/info/exclude`; the derived file and exclude machinery are
+  never committed. Exact legacy `${SOWA_HOST_PORT_<port>:?<message>}` tokens
+  are accepted only in published host-port position and normalized, so existing
+  tokenized projects do not need migration; messages cannot contain quotes,
+  backslashes, braces, dollar signs, or control characters. Inspect the
+  compose-directory `.env` for the D1 policy only: `SOWA_HOST_PORT_*` is always
+  rejected (`COMPOSE_DOTENV_MANAGED_KEY`), `COMPOSE_PROJECT_NAME` is rejected
+  only when the original compose interpolates it outside comments, and
+  `LOOPBACK_IP` is always allowed. Violations are repository-change gaps with
+  concrete proposed file changes.
 - **Compose seeds:** Inspect existing compose files, Dockerfiles, devcontainer
   or service configuration, env templates or DSNs pointing to local services,
-  and dev scripts invoking docker or podman. Derive compose remediation only
-  from these project facts or from services supplied by the owner. Never invent
-  services, images, or ports, and never create a dummy compose file.
+  and dev scripts invoking docker or podman. Derive compose remediation for a
+  supported compose file only from these project facts or from services
+  supplied by the owner. Never invent services, images, or ports, and never
+  create a dummy compose file.
 - **Tracked status and target-path git status:** For worktree or sandbox
   enablement, check whether `.sowa/config.json` and the compose file are tracked
   at HEAD in the main working tree. An untracked or uncommitted file is a
@@ -112,22 +136,28 @@ disabled merely because a prerequisite is missing.
   Podman, the portproxy helper, or `${VAR}` environment values are not yet
   installed or exported; those are external prerequisites reported with exact
   commands and steps and do not disable the sandbox in the proposed
-  configuration. A non-compliant compose file (host-port tokens
-  `${SOWA_HOST_PORT_<numeric port>:?<message>}`, no `extends:` or `include:`,
-  no `LOOPBACK_IP` outside comments, no UDP host-port tokens, and no reserved
-  keys in an adjacent `.env`) is a repository-change gap with a concrete file
-  change derived from existing project facts: existing compose files,
+  configuration. SOWA performs automatic compose derivation from the original
+  compose, so assess the compose file against the supported compose subset. A
+  non-compliant compose file is a repository-change gap with a concrete
+  remediation derived from existing project facts: existing compose files,
   Dockerfiles, devcontainer or service configuration, env templates or DSNs
-  pointing to local services, and dev scripts invoking docker or podman. If
-  the project has no compose file and no such seed, ask the owner once whether
-  containerized services are needed: if the owner confirms none are needed,
-  keep `sandbox.enabled: false` with the recorded owner decision (`no
-  containerized services`); if services are needed, take the service list
-  (images, ports, health service) from the owner and create a compliant compose
-  file. Never invent services, images, or ports, and never create a dummy
-  compose file. On a non-Windows host the sandbox is objectively unavailable:
-  keep `sandbox.enabled: false` with the platform reason recorded, while
-  worktree, compaction, and execution still use the full-enablement target.
+  pointing to local services, and dev scripts invoking docker or podman. No
+  manual compose rewriting is required: SOWA generates the deterministic
+  sibling `.sowa-compose.generated.yml` automatically, and the derived file and
+  exclude machinery are never committed. Compose-directory `.env` remediation
+  follows D1: remove `SOWA_HOST_PORT_*` keys always
+  (`COMPOSE_DOTENV_MANAGED_KEY`), remove `COMPOSE_PROJECT_NAME` only when the
+  original compose interpolates it, and never require removing `LOOPBACK_IP` or
+  an unused `COMPOSE_PROJECT_NAME`. If the project has no compose file and no
+  such seed, ask the owner once whether containerized services are needed: if
+  the owner confirms none are needed, keep `sandbox.enabled: false` with the
+  recorded owner decision (`no containerized services`); if services are
+  needed, take the service list (images, ports, health service) from the owner
+  and create a supported compose file. Never invent services, images, or
+  ports, and never create a dummy compose file. On a non-Windows host the
+  sandbox is objectively unavailable: keep `sandbox.enabled: false` with the
+  platform reason recorded, while worktree, compaction, and execution still
+  use the full-enablement target.
 - **Compaction:** Target `compaction.mode: "auto"` with `compaction.method:
   "host"`. Explain the host-dependent behavior and the 1-2 task plan skip
   (plan-gate compaction is skipped for a 1-2 task plan in every mode).
@@ -168,8 +198,9 @@ disabled merely because a prerequisite is missing.
 Present gaps in three groups:
 
 - **Repository-change gaps:** exact file changes the enablement path can apply
-  after confirmation (for example `.gitignore` rules, a compliant compose file,
-  reserved `.env` key removal, or a non-git baseline initial commit).
+  after confirmation (for example `.gitignore` rules, a supported compose file,
+  removal of rejected compose-directory `.env` keys under D1, or a non-git
+  baseline initial commit).
 - **External/machine prerequisites:** exact commands or environment variable
   names the owner must provide on the machine (for example WSL Podman, the
   portproxy helper command, or exported `${VAR}` names).
@@ -217,7 +248,8 @@ Treat failures by category:
   and the missing variable reported. Disabling the sandbox requires a separate
   explicit owner decision and a re-confirmed configuration change.
 - **Validation cannot check slice-start preconditions:** Tracked status,
-  `.gitignore`, clean tree, compose files and tokens, `.env` reserved keys, and
+  `.gitignore`, clean tree, compose file existence and the supported compose
+  subset, derived-path conflicts, compose-directory `.env` policy, and
   portproxy helper status remain assessment findings; repository-level ones are
   resolved by the enablement path before validation, and machine-level ones
   remain follow-up steps.
@@ -244,16 +276,20 @@ Applies to both the ready path and the enablement path. After
    (preserving existing rules and adding `.worktrees/` and ignore rules for
    secret-bearing files), create `.sowa/` if needed, write `.sowa/config.json`,
    and apply only the agreed SOWA-related repository changes from the
-   enablement spec (for example a compliant compose file, removal of reserved
-   `.env` keys, and the enablement spec file). In the enablement path, persist
-   the spec at `docs/superpowers/specs/YYYY-MM-DD-sowa-enablement-design.md`
-   (using a non-colliding suffix when the file already exists). In the ready
-   path only `.sowa/config.json` is written. Preserve unrelated valid settings
-   from an existing config and apply the agreed changes; never overwrite
-   unrelated settings silently. Write pretty JSON with two-space indentation
-   and a trailing newline. Edit `.env` only to remove reserved `LOOPBACK_IP`,
-   `COMPOSE_PROJECT_NAME`, or `SOWA_HOST_PORT_*` keys when agreed; never print
-   secret values.
+   enablement spec (for example a supported compose file, removal of only
+   rejected compose-directory `.env` keys under D1, and the enablement spec
+   file). Never add `.sowa-compose.generated.yml` or local exclude machinery to
+   a commit plan. In the enablement path, persist the spec at
+   `docs/superpowers/specs/YYYY-MM-DD-sowa-enablement-design.md` (using a
+   non-colliding suffix when the file already exists). In the ready path only
+   `.sowa/config.json` is written. Preserve unrelated valid settings from an
+   existing config and apply the agreed changes; never overwrite unrelated
+   settings silently. Write pretty JSON with two-space indentation and a
+   trailing newline. Edit compose-directory `.env` only to remove
+   `SOWA_HOST_PORT_*` keys (always rejected) or `COMPOSE_PROJECT_NAME` when the
+   original compose interpolates it; never remove `LOOPBACK_IP` or an unused
+   `COMPOSE_PROJECT_NAME`; never print secret values; never stage or commit
+   `.env`.
 3. **Validate before any commit:** Run `config validate` from the project
    before any commit. On a schema, parse, or cross-field failure, do not
    commit; fix mechanical mistakes and re-validate, or re-propose semantic
@@ -265,22 +301,23 @@ Applies to both the ready path and the enablement path. After
    baseline initial commit of the existing project files plus the agreed SOWA
    files (`.sowa/config.json`, compose file, `.gitignore`, enablement spec),
    excluding git-ignored and secret-bearing files listed explicitly in the
-   spec. Excluded secret-bearing files (for example `.env`, `.env.local`, and
-   files listed in `worktree.copy`) are never staged or committed. If the
-   owner declined the baseline commit, do not run `git init` or commit, keep
-   worktree and sandbox disabled with the recorded owner decision, and report
-   the spec file as untracked; the owner may instead make the baseline commit
-   manually and then enable them.
+   spec. The generated `.sowa-compose.generated.yml` derived file and local
+   exclude machinery are never committed. Excluded secret-bearing files (for
+   example `.env`, `.env.local`, and files listed in `worktree.copy`) are never
+   staged or committed. If the owner declined the baseline commit, do not run
+   `git init` or commit, keep worktree and sandbox disabled with the recorded
+   owner decision, and report the spec file as untracked; the owner may instead
+   make the baseline commit manually and then enable them.
 5. **Path-scoped commits:** For a git repository, commit only the agreed paths
    path-scoped (`git add -- <paths>` and `git commit -m <message> -- <paths>`):
    `.sowa/config.json` in the ready path, or the agreed SOWA files in the
-   enablement path. Never `.env` or other secret-bearing files, and never
-   unrelated paths. Preserve unrelated content and settings; never print or
-   store secret values; report validation results and remaining external
-   prerequisites. If a commit fails (hook, identity, or conflict), report the
-   exact error and do not claim success, leave the agreed files modified, do
-   not amend or rewrite history, and report the failed commit as a follow-up
-   blocker.
+   enablement path. Never `.env`, other secret-bearing files, the generated
+   derived file, local exclude machinery, or unrelated paths. Preserve
+   unrelated content and settings; never print or store secret values; report
+   validation results and remaining external prerequisites. If a commit fails
+   (hook, identity, or conflict), report the exact error and do not claim
+   success, leave the agreed files modified, do not amend or rewrite history,
+   and report the failed commit as a follow-up blocker.
 6. **Decline or change request:** If the user declines or asks for changes, do
    not write; revise the proposal after further user input and request
    `explicit confirmation` again.

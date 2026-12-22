@@ -82,6 +82,15 @@ export const SKILL_REQUIRED_TOKENS = [
   'subagents.shell_timeout',
   'full-enablement target',
   'enablement spec',
+  'automatic compose derivation',
+  'supported compose subset',
+  '.sowa-compose.generated.yml',
+  'fail closed',
+  'original compose',
+  'never committed',
+  'SOWA_HOST_PORT_*',
+  'COMPOSE_PROJECT_NAME',
+  'LOOPBACK_IP',
 ];
 
 const SKILL_REFERENCE_FILES = ['references/schema.md', 'references/assessment.md'];
@@ -140,6 +149,17 @@ export const SKILL_REFERENCE_REQUIRED_TOKENS = {
     'compaction.mode: "auto"',
     'execution.auto_start: true',
     'full-enablement target',
+    'automatic compose derivation',
+    'supported compose subset',
+    '.sowa-compose.generated.yml',
+    'info/exclude',
+    'original compose',
+    'never committed',
+    'SOWA_HOST_PORT_*',
+    'COMPOSE_PROJECT_NAME',
+    'LOOPBACK_IP',
+    'COMPOSE_DOTENV_MANAGED_KEY',
+    'COMPOSE_DERIVED_PATH_CONFLICT',
   ],
 };
 
@@ -170,11 +190,13 @@ export const SKILL_FORBIDDEN_PHRASES = {
     'write only `.sowa/config.json`',
     'do not edit `.gitignore`',
     'whether to enable worktree isolation and sandbox',
+    ...COMPOSE_DOC_FORBIDDEN_PHRASES,
   ],
   'references/schema.md': [...COMPOSE_DOC_FORBIDDEN_PHRASES],
   'references/assessment.md': [
     'Start from safe defaults',
     'keep sandbox disabled and explain the prerequisites',
+    ...COMPOSE_DOC_FORBIDDEN_PHRASES,
   ],
 };
 

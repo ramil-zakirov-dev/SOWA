@@ -268,6 +268,31 @@ test('checkContracts matches forbidden phrases case-insensitively', (t) => {
   );
 });
 
+test('checkContracts rejects legacy reserved-env cleanup instructions in skill docs', (t) => {
+  for (const [relPath, legacyPhrase] of [
+    [
+      'skills/sowa-config/SKILL.md',
+      'edits to remove reserved `.env` keys remain uncommitted follow-ups',
+    ],
+    [
+      'skills/sowa-config/references/assessment.md',
+      'a compliant compose file, reserved `.env` key removal, or a non-git baseline initial commit',
+    ],
+  ]) {
+    const fixture = makeFixtureRoot(t);
+    const target = path.join(fixture, ...relPath.split('/'));
+    fs.appendFileSync(target, `\n${legacyPhrase}\n`, 'utf8');
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some(
+        (error) => error.includes(relPath) && error.includes('forbidden phrase'),
+      ),
+      `expected legacy forbidden phrase error in ${relPath}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
 test('checkContracts rejects the CLI placeholder in skill references', (t) => {
   const fixture = makeFixtureRoot(t);
   const target = path.join(fixture, 'skills', 'sowa-config', 'references', 'schema.md');

@@ -34,17 +34,28 @@ execution policy are re-read at each decision point.
   proposal may be updated and committed only after inspecting its content and
   preserving unrelated settings. A non-git project has no git preflight until
   after `git init`.
+- Compose files remain standard. SOWA performs automatic compose derivation: it
+  generates a deterministic sibling `.sowa-compose.generated.yml` in the slice
+  worktree, keeps it locally git-excluded, and uses it for the slice lifecycle.
+  The original compose is not modified, and the derived file and exclude
+  machinery are never committed.
+- Do not rewrite standard compose host ports into SOWA tokens. Assess compose
+  files against the supported compose subset and legacy token acceptance in
+  `references/schema.md`; unsupported constructs, derived-path conflicts, port
+  drift, and derivation failures fail closed with actionable errors.
 - Never stage or commit `.env` or any other secret-bearing file (including
-  files listed in `worktree.copy`); edits to remove reserved `.env` keys
-  remain uncommitted follow-ups.
+  files listed in `worktree.copy`); edits to the compose-directory `.env`
+  remain uncommitted follow-ups. Edit that `.env` only to remove
+  `SOWA_HOST_PORT_*` keys (always rejected) or `COMPOSE_PROJECT_NAME` when the
+  original compose actually interpolates it; never require removing
+  `LOOPBACK_IP` or an unused `COMPOSE_PROJECT_NAME`; never print secret values.
 - Validate `.sowa/config.json` before committing; never commit a config that
   fails schema validation (`CONFIG_MISSING_ENV` is schema-valid and does not
   block a commit).
 - Preserve unrelated file content and existing valid configuration settings.
 - Never store secrets in `.sowa/config.json`; use `${VAR}` templates and
   report required environment variable names instead of values; never print
-  secret values; edit `.env` only to remove reserved `LOOPBACK_IP`,
-  `COMPOSE_PROJECT_NAME`, or `SOWA_HOST_PORT_*` keys when agreed.
+  secret values.
 - Do not run installers, elevated `portproxy` commands, or slice lifecycle
   commands; report them as external prerequisites. Do not amend or rewrite
   existing commits.
@@ -58,11 +69,11 @@ execution policy are re-read at each decision point.
    ancestor, or the current directory). Read an existing `.sowa/config.json` if
    present and run `{{SOWA_CLI}} config validate` on it to capture its current
    validation state. Inspect the repository shape, `.gitignore`, compose file
-   candidates and their slice-preflight rules (host-port token shape,
-   unsupported keys, `.env` reserved keys), compose seeds, tracked and
-   target-path git status, secret-bearing files, environment variable names,
-   sandbox readiness, workflow artifacts, long-running command families, and
-   temporary background services.
+   candidates (supported compose subset, legacy token acceptance, derived-path
+   conflicts, and the compose-directory `.env` policy), compose seeds, tracked
+   and target-path git status, secret-bearing files, environment variable
+   names, sandbox readiness, workflow artifacts, long-running command families,
+   and temporary background services.
 2. Build the target configuration from the full-enablement target in
    `references/assessment.md` and classify every gap as a repository-change
    gap, an external/machine prerequisite, or an objective platform limitation.
@@ -92,8 +103,10 @@ execution policy are re-read at each decision point.
 6. Run `{{SOWA_CLI}} config validate` from the project before any commit and
    report the written path, validation result, and remaining follow-up manual
    steps. `config validate` checks only the configuration file, not slice-start
-   preconditions such as tracked files, compose tokens, `.gitignore`, a clean
-   tree, or the portproxy helper; report those separately from the assessment.
+   preconditions such as tracked files, `.gitignore`, a clean tree, compose file
+   existence and the supported compose subset, derived-path conflicts, the
+   compose-directory `.env` policy, or the portproxy helper; report those
+   separately from the assessment.
    - If validation fails with `references missing environment variable <NAME>`
      (code `CONFIG_MISSING_ENV`), the file is schema-valid: do not rewrite or
      weaken the sandbox section. Keep the schema-valid file, commit is allowed
