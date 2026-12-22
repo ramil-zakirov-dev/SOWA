@@ -261,7 +261,13 @@ export const probeWindowsPortFree = (port) =>
     };
     const timer = setTimeout(() => finish(false), WINDOWS_PORT_PROBE_TIMEOUT_MS);
     server.once('error', () => finish(false));
-    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => finish(true));
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+      if (settled) {
+        server.close();
+        return;
+      }
+      finish(true);
+    });
   });
 
 export const probeWslPortFree = (port, wslDistro, options = {}) => {
