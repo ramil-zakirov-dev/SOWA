@@ -165,12 +165,14 @@ Behavior of `sandbox.pre_start`:
   `startSandbox` emits them after policy evaluation and before hook or compose
   commands through an optional `onWarning` callback, or through `console.warn`
   with a `Warning: ` prefix when omitted; callback exceptions propagate.
-  Lifecycle results return warnings transiently only on successful
-  `slice start`/`slice resume`; failed operations do not return warnings and
-  persisted slice/sandbox records never contain warnings. The CLI prints each
-  warning to stderr as `Warning: <text>\n`, and plugin
-  `sowa_slice_start`/`sowa_slice_resume` tool content appends
-  `Warning: <text>` lines; stdout and exit codes are unchanged.
+  Image-policy warnings are returned transiently on successful `slice start`
+  and `slice resume`. The same transient lifecycle warning channel and
+  rendering also carries other successful lifecycle warnings, such as deferred
+  locked-worktree cleanup on close, reconcile, recover, discard, and teardown
+  (including plugin deleted-result tool content). Failed operations do not
+  return warnings, and persisted slice/sandbox records never contain warnings.
+  The CLI prints each warning to stderr as `Warning: <text>\n`, and plugin tool
+  content appends `Warning: <text>` lines; stdout and exit codes are unchanged.
 
 ### `compaction`
 

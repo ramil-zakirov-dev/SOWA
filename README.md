@@ -279,6 +279,30 @@ and portproxy end-to-end traffic, and the elevated helper installation are
 verified manually; unit tests mock those boundaries and report them as
 `Not verified`.
 
+### Locked Worktree Cleanup (Windows)
+
+On Windows, Git can deregister a worktree while another process (for example
+an MCP server, terminal, language server, or watcher) still uses the emptied
+directory as its working directory. When forced removal of an unregistered,
+empty worktree directory fails, SOWA deletes the slice branch, completes
+close, reconcile, recover, discard, and teardown cleanup, and returns a
+transient `Warning: ...` naming the empty `.worktrees/<slice-id>` path. Stop
+the process holding that working directory and delete the empty directory
+manually before reusing the slice id; SOWA rejects an existing
+`.worktrees/<slice-id>` path at start.
+
+If the worktree is still registered, or the directory cannot be removed and is
+not an empty real directory, SOWA fails closed with `WORKTREE_REMOVE_FAILED`
+naming the slice, path, branch, and cause. Stop processes that may use the
+worktree as their working directory and run
+`node scripts/slice.mjs slice recover --slice <slice-id>` (or the
+`sowa_slice_recover` tool); state remains recoverable.
+
+Failed start rollback and `handleSessionBoundary` auto-continuation that
+complete with a deferred empty directory return no warning because there is no
+successful lifecycle result to carry one. Stop the locking process and delete
+the empty directory manually.
+
 ### Compose Derivation and .env Policy
 
 The supported compose subset and compose-directory `.env` policy are enforced
@@ -344,9 +368,10 @@ contract, error mapping, and examples.
   image expressions fail closed with `SANDBOX_IMAGE_POLICY_VIOLATION`, while
   other mutable tags warn; explicit `sandbox.allow_mutable_images: true`
   downgrades fail-closed cases to warnings. Warnings render as `Warning: ...`
-  lines on CLI stderr and in plugin `sowa_slice_start`/`sowa_slice_resume`
-  tool content, are returned transiently by successful lifecycle results, and
-  are never persisted in slice or sandbox records; failed operations do not
+  lines on CLI stderr and in plugin tool content for successful lifecycle
+  results, including deleted `sowa_slice_close` and `sowa_slice_recover`
+  results and discard/teardown results; warnings are returned transiently, are
+  never persisted in slice or sandbox records, and failed operations do not
   return warnings.
 - **Fail-closed errors:** examples include `COMPOSE_UNSUPPORTED_SYNTAX`,
   `COMPOSE_UNSUPPORTED_PORT`, `COMPOSE_DOTENV_MANAGED_KEY`,
