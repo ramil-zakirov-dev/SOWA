@@ -8,15 +8,16 @@ items belong in the plan's `## Verification Plan`, never here.
 
 Permanent repository checks only. Run from the repository root.
 
-Precondition: Node.js >=20 (`package.json` `engines.node`). No install step:
+Precondition: Node.js >=20 (`package.json` `engines.node`); `git` on `PATH` for slice tests. No install step:
 zero runtime dependencies (`package.json`, `README.md`).
 
 ### Task-level (fast)
 
-- `npm run check` — validate agent contracts, permissions, and workflow hygiene
+- `npm run check` — validate agent, workflow, and skill contracts (including
+  skill references and compose documentation guards), permissions, and hygiene
   (`package.json` `scripts.check`; `scripts/check-contracts.mjs`).
 - `npm test` — run unit tests (`package.json` `scripts.test`;
-  `tests/plugin.test.mjs`).
+  `tests/**/*.test.mjs`).
 
 ### Slice-level (full)
 
