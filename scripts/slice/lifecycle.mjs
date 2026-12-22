@@ -1856,7 +1856,10 @@ const rollbackStartTransaction = async (ctx, { mainRoot, paths, sliceId }) => {
       }
 
       persistRollbackProgress(ctx, paths, sliceId, { step: 'remove_worktree' });
-      await Promise.resolve(ctx.git.removeWorktree(mainRoot, sliceId, { force: true }));
+      const removal = await Promise.resolve(
+        ctx.git.removeWorktree(mainRoot, sliceId, { force: true }),
+      );
+      recordDeferredWorktreeWarning(ctx, sliceId, removal);
 
       persistRollbackProgress(ctx, paths, sliceId, { step: 'restore_docs' });
       const docsPaths = [current.specPath, current.planPath];
@@ -2857,7 +2860,7 @@ export async function recoverStartPhases(options = {}) {
 
     if (record.phase === 'starting' || record.phase === 'rolling_back') {
       const result = await rollbackStartTransaction(ctx, { mainRoot, paths, sliceId });
-      return result?.deleted ? { deleted: true } : result;
+      return attachWarnings(result?.deleted ? { deleted: true } : result, ctx);
     }
 
     if (record.phase === 'awaiting_session_move') {
@@ -2879,7 +2882,7 @@ export async function recoverStartPhases(options = {}) {
           typeof observed.directory === 'string' &&
           sameDirectory(observed.directory, expectedWorktree);
         if (confirmed) {
-          return await invokeWithLock(ctx, paths, sliceId, async () => {
+          const confirmedRecord = await invokeWithLock(ctx, paths, sliceId, async () => {
             const current = ctx.state.readSlice(paths, sliceId, null);
             if (!current) {
               throw new SliceError(`Slice record "${sliceId}" does not exist`, {
@@ -2902,10 +2905,11 @@ export async function recoverStartPhases(options = {}) {
               pendingMove: null,
             }));
           });
+          return attachWarnings(confirmedRecord, ctx);
         }
       }
       const result = await rollbackStartTransaction(ctx, { mainRoot, paths, sliceId });
-      return result?.deleted ? { deleted: true } : result;
+      return attachWarnings(result?.deleted ? { deleted: true } : result, ctx);
     }
 
     throw new SliceError(

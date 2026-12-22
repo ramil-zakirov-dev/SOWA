@@ -26,7 +26,7 @@ import {
   writeSlice,
 } from '../../scripts/slice/state.mjs';
 import { startSlice, recoverStartPhases } from '../../scripts/slice/lifecycle.mjs';
-import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
+import { SLICE_ID, setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const FIXED_MS = Date.parse('2026-12-20T10:00:00.000Z');
 const FIXED_ISO = new Date(FIXED_MS).toISOString();
@@ -43,6 +43,9 @@ const STANDARD_COMPOSE = [
 ].join('\n');
 const DERIVED_BASENAME = '.sowa-compose.generated.yml';
 const PG_TEMPLATE = 'postgresql://u:${PG_PASS}@{ip}:5432/db';
+
+const deferredWorktreeWarning = (sliceId, deferredDirectory) =>
+  `Worktree contents and branch "feat/${sliceId}" for slice "${sliceId}" were removed, but empty directory "${deferredDirectory}" could not be deleted (a process likely still uses it as its working directory). Stop processes such as MCP servers, terminals, language servers, or watchers using it, then delete the empty directory manually before reusing slice "${sliceId}".`;
 
 const expectedStandardDerived = (projectName) =>
   [
@@ -2686,6 +2689,233 @@ test('rollback cleanup failure after worktree removal stays rolling_back and rec
   assert.match(sharedExcludeText, /\/\.sowa-compose\.generated\.yml/);
   assert.equal(readSlice(sharedFixture.statePaths, SLICE_ID), null);
   assert.ok(readSlice(sharedFixture.statePaths, 'other-slice'));
+});
+
+test('recoverStartPhases returns transient deferred worktree warning on rollback', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, {});
+  writeSlice(fixture.statePaths, SLICE_ID, {
+    ...fixture.readSliceRecord(),
+    phase: 'rolling_back',
+  });
+  const removeCalls = [];
+  const deps = {
+    ...fixture.deps,
+    git: {
+      removeWorktree: (mainRoot, sliceId, options) => {
+        removeCalls.push({ mainRoot, sliceId, options });
+        return {
+          removedWorktree: true,
+          removedBranch: true,
+          deferredDirectory: fixture.worktreePath,
+        };
+      },
+      removeLocalExclude: (root, derivedRel) => realRemoveLocalExclude(root, derivedRel),
+    },
+  };
+
+  const result = await recoverStartPhases({
+    mainRoot: fixture.repo,
+    sliceId: SLICE_ID,
+    env: fixture.env,
+    stateHome: fixture.stateHome,
+    deps,
+  });
+
+  assert.deepEqual(result, {
+    deleted: true,
+    warnings: [deferredWorktreeWarning(SLICE_ID, fixture.worktreePath)],
+  });
+  assert.equal(removeCalls.length, 1);
+  assert.equal(path.resolve(removeCalls[0].mainRoot), path.resolve(fixture.repo));
+  assert.equal(removeCalls[0].sliceId, SLICE_ID);
+  assert.deepEqual(removeCalls[0].options, { force: true });
+  assert.equal(readSlice(fixture.statePaths, SLICE_ID), null);
+  for (const record of fixture.writeSnapshots) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, 'warnings'), false);
+  }
+});
+
+test('recoverStartPhases re-emits deferred warning after rollback cleanup failure', async (t) => {
+  const fixture = await setupDerivedSliceFixture(t, {});
+  writeSlice(fixture.statePaths, SLICE_ID, {
+    ...fixture.readSliceRecord(),
+    phase: 'rolling_back',
+  });
+  const removeCalls = [];
+  let excludeAttempts = 0;
+  const deps = {
+    ...fixture.deps,
+    git: {
+      removeWorktree: (mainRoot, sliceId, options) => {
+        removeCalls.push({ mainRoot, sliceId, options });
+        return {
+          removedWorktree: true,
+          removedBranch: true,
+          deferredDirectory: fixture.worktreePath,
+        };
+      },
+      removeLocalExclude: (root, derivedRel) => {
+        excludeAttempts += 1;
+        if (excludeAttempts === 1) throw new Error('exclude removal failed');
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  await assertSliceError(
+    recoverStartPhases({
+      mainRoot: fixture.repo,
+      sliceId: SLICE_ID,
+      env: fixture.env,
+      stateHome: fixture.stateHome,
+      deps,
+    }),
+    /exclude removal failed|rollback/i,
+  );
+  const failed = readSlice(fixture.statePaths, SLICE_ID);
+  assert.ok(failed);
+  assert.equal(failed.phase, 'rolling_back');
+  assert.equal(removeCalls.length, 1);
+  for (const record of fixture.writeSnapshots) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, 'warnings'), false);
+  }
+
+  const recovered = await recoverStartPhases({
+    mainRoot: fixture.repo,
+    sliceId: SLICE_ID,
+    env: fixture.env,
+    stateHome: fixture.stateHome,
+    deps,
+  });
+  assert.deepEqual(recovered, {
+    deleted: true,
+    warnings: [deferredWorktreeWarning(SLICE_ID, fixture.worktreePath)],
+  });
+  assert.equal(removeCalls.length, 2);
+  assert.equal(readSlice(fixture.statePaths, SLICE_ID), null);
+  for (const record of fixture.writeSnapshots) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, 'warnings'), false);
+  }
+
+  const releasedFixture = await setupDerivedSliceFixture(t, {});
+  writeSlice(releasedFixture.statePaths, SLICE_ID, {
+    ...releasedFixture.readSliceRecord(),
+    phase: 'rolling_back',
+  });
+  const releasedCalls = [];
+  let releasedExcludeAttempts = 0;
+  const releasedPrimaryDeps = {
+    ...releasedFixture.deps,
+    git: {
+      removeWorktree: (mainRoot, sliceId, options) => {
+        releasedCalls.push({ mainRoot, sliceId, options });
+        return {
+          removedWorktree: true,
+          removedBranch: true,
+          deferredDirectory: releasedFixture.worktreePath,
+        };
+      },
+      removeLocalExclude: (root, derivedRel) => {
+        releasedExcludeAttempts += 1;
+        if (releasedExcludeAttempts === 1) throw new Error('exclude removal failed');
+        return realRemoveLocalExclude(root, derivedRel);
+      },
+    },
+  };
+
+  await assertSliceError(
+    recoverStartPhases({
+      mainRoot: releasedFixture.repo,
+      sliceId: SLICE_ID,
+      env: releasedFixture.env,
+      stateHome: releasedFixture.stateHome,
+      deps: releasedPrimaryDeps,
+    }),
+    /exclude removal failed|rollback/i,
+  );
+
+  const releasedRetryDeps = {
+    ...releasedFixture.deps,
+    git: {
+      removeWorktree: (mainRoot, sliceId, options) => {
+        releasedCalls.push({ mainRoot, sliceId, options });
+        return { removedWorktree: true, removedBranch: true };
+      },
+      removeLocalExclude: (root, derivedRel) => realRemoveLocalExclude(root, derivedRel),
+    },
+  };
+  const released = await recoverStartPhases({
+    mainRoot: releasedFixture.repo,
+    sliceId: SLICE_ID,
+    env: releasedFixture.env,
+    stateHome: releasedFixture.stateHome,
+    deps: releasedRetryDeps,
+  });
+  assert.deepEqual(released, { deleted: true });
+  assert.equal(releasedCalls.length, 2);
+  assert.equal(readSlice(releasedFixture.statePaths, SLICE_ID), null);
+  for (const record of releasedFixture.writeSnapshots) {
+    assert.equal(Object.prototype.hasOwnProperty.call(record, 'warnings'), false);
+  }
+});
+
+test('startSlice rollback with deferred removal still throws original error without returning warnings', async (t) => {
+  const { repo } = setupSandboxRepo(t, { composeText: STANDARD_COMPOSE });
+  const docs = writeDocs(repo);
+  const stateHome = makeTempDir(t, 'sowa-lifecycle-home-');
+  const statePaths = statePathsFor(repo);
+  const sliceId = 'demo-slice';
+  const worktreePath = path.join(repo, '.worktrees', sliceId);
+  const env = { PG_PASS: 'rollback-test-secret' };
+  const failure = new SliceError('fail', { code: 'SANDBOX_PRE_START_FAILED' });
+  const sandboxApi = createFakeSandboxRuntime({
+    paths: statePaths,
+    calls: [],
+    sliceId,
+    onStart: () => {
+      throw failure;
+    },
+  });
+  const removeCalls = [];
+
+  await assert.rejects(
+    startSlice({
+      mainRoot: repo,
+      specPath: docs.specPath,
+      planPath: docs.planPath,
+      env,
+      stateHome,
+      deps: {
+        env,
+        stateHome,
+        now: () => FIXED_MS,
+        sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
+        sandbox: sandboxApi,
+        portproxy: createFakePortproxy(),
+        git: {
+          removeWorktree: (mainRoot, id, options) => {
+            removeCalls.push({ mainRoot, id, options });
+            return {
+              removedWorktree: true,
+              removedBranch: true,
+              deferredDirectory: worktreePath,
+            };
+          },
+        },
+      },
+    }),
+    (err) => {
+      assert.equal(err, failure);
+      assert.equal(err.code, 'SANDBOX_PRE_START_FAILED');
+      assert.equal(Object.prototype.hasOwnProperty.call(err, 'warnings'), false);
+      return true;
+    },
+  );
+
+  assert.equal(removeCalls.length, 1);
+  assert.deepEqual(removeCalls[0].options, { force: true });
+  assert.equal(readSlice(statePaths, sliceId), null);
+  assert.equal(readSandbox(statePaths, sliceId), null);
 });
 
 test('startSlice derived compose write failure never unlinks an existing file and maps later write failures', async (t) => {
