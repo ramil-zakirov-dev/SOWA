@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  COMPOSE_DOC_FORBIDDEN_PHRASES,
   SKILL_FORBIDDEN_PHRASES,
   SKILL_REFERENCE_REQUIRED_TOKENS,
   SKILL_REQUIRED_TOKENS,
@@ -324,6 +325,26 @@ test('README documents the sowa-config skill and validation command', () => {
     'first matching rule',
     'full-enablement target',
     'enablement spec',
+    'automatic compose derivation',
+    'supported compose subset',
+    '.sowa-compose.generated.yml',
+    'info/exclude',
+    'original compose',
+    'never committed',
+    'container_name',
+    'SOWA_HOST_PORT_*',
+    'COMPOSE_PROJECT_NAME',
+    'LOOPBACK_IP',
+    'fail closed',
+    'COMPOSE_UNSUPPORTED_SYNTAX',
+    'COMPOSE_UNSUPPORTED_PORT',
+    'COMPOSE_DOTENV_MANAGED_KEY',
+    'COMPOSE_PORTS_MISMATCH',
+    'COMPOSE_DERIVED_PATH_CONFLICT',
+    'COMPOSE_DERIVED_REGENERATION_FAILED',
+    'COMPOSE_DERIVED_WRITE_FAILED',
+    'COMPOSE_DERIVED_NOT_IGNORED',
+    'GIT_LOCAL_EXCLUDE_FAILED',
   ]) {
     assert.ok(readme.includes(token), `README.md is missing token: ${token}`);
   }
@@ -331,4 +352,16 @@ test('README documents the sowa-config skill and validation command', () => {
   assert.ok(readme.includes('skills/sowa-config/references/assessment.md'));
   assert.ok(readme.includes('explicit confirmation'));
   assert.match(readme, /Not verified/);
+});
+
+test('README avoids old compose token-migration and reserved-env instructions', () => {
+  const readme = readRepoFile('README.md');
+  const normalized = readme.replace(/\s+/g, ' ').toLowerCase();
+  for (const phrase of COMPOSE_DOC_FORBIDDEN_PHRASES) {
+    assert.equal(
+      normalized.includes(phrase.replace(/\s+/g, ' ').toLowerCase()),
+      false,
+      `README.md contains forbidden phrase: ${phrase}`,
+    );
+  }
 });

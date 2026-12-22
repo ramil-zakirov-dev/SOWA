@@ -80,12 +80,15 @@ configuration, gap classification, a path-scoped commit plan, external
 prerequisites, and acceptance checks. After `explicit confirmation` it persists
 the spec at `docs/superpowers/specs/YYYY-MM-DD-sowa-enablement-design.md`,
 applies the agreed SOWA-related repository changes (for example `.gitignore`
-rules, a compliant compose file, reserved `.env` key removal, or the
-enablement spec), writes `.sowa/config.json`, validates before any commit, and
-only then commits the agreed paths path-scoped. A dirty tracked target path is
-a blocker reported to the owner; an untracked agreed target file is inspected
-and then updated or committed; unrelated dirty files, `.env`, and other
-secret-bearing files are never committed. A non-git project is initialized
+rules, a supported standard compose file, remediation of rejected
+compose-directory `.env` keys, or the enablement spec), writes
+`.sowa/config.json`, validates before any commit, and only then commits the
+agreed paths path-scoped. SOWA derives compose automatically, so no manual
+compose rewriting or removal of allowed `.env` keys is required. A dirty
+tracked target path is a blocker reported to the owner; an untracked agreed
+target file is inspected and then updated or committed; unrelated dirty files,
+`.env`, and other secret-bearing files are never committed. A non-git project
+is initialized
 with `git init` and a baseline initial commit of existing project files plus
 the agreed SOWA files after validation passes (excluding git-ignored and
 secret-bearing files), or leaves worktree and sandbox disabled with a recorded
@@ -225,10 +228,16 @@ When enabled:
   untracked spec and plan, and `.worktrees/` must be committed in
   `.gitignore`. Execute tasks and verifiers in the worktree; close merges only
   after slice verification passes.
-- **WSL Podman sandbox** — Compose must be a single self-contained file that
-  publishes host ports as `127.0.0.1:${SOWA_HOST_PORT_<logical>:?<message>}`
-  tokens; SOWA allocates unique loopback addresses and host ports per slice and
-  always runs `podman compose` with an explicit `-p <project>` project name.
+- **WSL Podman sandbox** — Compose files stay standard, and SOWA performs
+  automatic compose derivation: it writes a deterministic sibling
+  `.sowa-compose.generated.yml` in the slice worktree and manages a local
+  exclude entry in shared `<git-common-dir>/info/exclude` so the worktree stays
+  clean. The original compose is untouched and remains usable with plain
+  `docker compose up`. SOWA allocates unique loopback addresses and host ports
+  per slice and always runs `podman compose` with an explicit `-p <project>`
+  project name against the derived file. The derived file and exclude entry
+  are preserved while the worktree exists and removed when the worktree is
+  removed, with reference-counted cleanup of shared exclude entries.
 - **Portproxy helper** — Windows reaches slice addresses through an elevated
   one-time helper install:
   `node scripts/slice.mjs portproxy install` (then `status` or `uninstall`).
@@ -248,12 +257,82 @@ root from the current directory (the nearest git root or nearest
 `.sowa/config.json` ancestor), validates the configuration file schema and
 cross-field rules, and checks sandbox `${VAR}` availability when sandbox is
 enabled. It does not check slice-start prerequisites such as committed config or
-compose files, `.gitignore`, a clean tree, or compose port tokens.
+compose files, `.gitignore`, a clean tree, the supported compose subset,
+derived-path conflicts, or the compose-directory `.env` policy.
 
 Live OpenCode host tool registration and session moves, live WSL Podman stacks
 and portproxy end-to-end traffic, and the elevated helper installation are
 verified manually; unit tests mock those boundaries and report them as
 `Not verified`.
+
+### Compose Derivation and .env Policy
+
+The supported compose subset and compose-directory `.env` policy are enforced
+fail closed; `skills/sowa-config/references/schema.md` documents the complete
+contract, error mapping, and examples.
+
+- **Supported compose subset:** block-style compose with a top-level
+  `services:` mapping, short and long TCP port syntax, numeric host and
+  container ports `1..65535`, optional `127.0.0.1` or `0.0.0.0` host IP
+  normalized to `127.0.0.1`, optional `/tcp`, and literal unique
+  `container_name` matching `^[A-Za-z0-9][A-Za-z0-9_.-]*$` without
+  interpolation, where the derived `<projectName>-<value>` name is `<= 255`
+  characters. Rejected constructs include anchors, aliases, and merge keys;
+  flow-style for services, ports, or `container_name`; tab indentation in
+  structural lines (tabs inside block-scalar bodies are scalar content);
+  multi-document markers; `extends:` and `include:`; `LOOPBACK_IP` outside
+  comments (including block-scalar content); UDP, SCTP, or other non-TCP
+  protocols; port ranges; ephemeral or container-only ports; dynamic port
+  interpolation; unsupported host IPs or IPv6; malformed or out-of-position
+  `SOWA_HOST_PORT` references; and invalid, duplicate, or too-long
+  `container_name`.
+- **Derived output:** SOWA writes a deterministic LF sibling
+  `.sowa-compose.generated.yml` with a `# Generated by SOWA; do not edit.`
+  header in the slice worktree. Published TCP host ports become exact
+  `${SOWA_HOST_PORT_<logicalPort>:?<message>}` tokens; standard ports use
+  `SOWA host port <logicalPort>` as the message and legacy tokens preserve
+  their message. Literal `container_name` becomes `<projectName>-<value>`.
+  Port reallocation changes managed environment values only; derived content
+  stays unchanged.
+- **Legacy token acceptance:** exact legacy
+  `${SOWA_HOST_PORT_<port>:?<message>}` tokens are accepted only in published
+  host-port position and normalized; messages cannot contain quotes,
+  backslashes, braces, dollar signs, or control characters. Malformed,
+  non-exact, or out-of-position forms fail closed (`COMPOSE_INVALID_TOKEN`,
+  with `COMPOSE_PORT_RANGE` only for an exact legacy token whose numeric value
+  is outside `1..65535`). Legacy tokenized compose without a sandbox derived
+  record (including literal `container_name`) keeps using the original compose
+  path and creates no derived/exclude/record state.
+- **Generated-file exclusion and lifecycle:** SOWA manages a local exclude
+  entry in shared `<git-common-dir>/info/exclude` under a repo-local lock, so
+  no manual `.gitignore` entry is required; the derived file and exclude
+  machinery are never committed. They are preserved while the worktree exists.
+  On worktree removal (rollback, close volumes, discard, or closed-pending
+  teardown volumes) the derived file is removed with the worktree, and the
+  exclude entry is removed only when no other slice or sandbox record
+  references the same normalized derived path; shared exclude cleanup is
+  reference-counted. When derivation is needed
+  (`sandboxRecord.derivedComposeFile` present or `requiresDerivation: true`),
+  resume and lifecycle operations refresh or regenerate a missing or stale
+  derived file and repair a lost exclude entry; logical-port drift fails
+  closed with `COMPOSE_PORTS_MISMATCH`, and an invalid or missing original
+  compose fails closed instead of using a stale derived file.
+- **Fail-closed errors:** examples include `COMPOSE_UNSUPPORTED_SYNTAX`,
+  `COMPOSE_UNSUPPORTED_PORT`, `COMPOSE_DOTENV_MANAGED_KEY`,
+  `COMPOSE_PORTS_MISMATCH`, `COMPOSE_DERIVED_PATH_CONFLICT`,
+  `COMPOSE_DERIVED_REGENERATION_FAILED`, `COMPOSE_DERIVED_WRITE_FAILED`,
+  `COMPOSE_DERIVED_NOT_IGNORED`, and `GIT_LOCAL_EXCLUDE_FAILED`. See
+  `skills/sowa-config/references/schema.md` for the complete contract and error
+  mapping.
+- **Compose-directory `.env` policy:** `SOWA_HOST_PORT_*` is always rejected
+  with `COMPOSE_DOTENV_MANAGED_KEY`; `COMPOSE_PROJECT_NAME` is rejected only
+  when the original compose interpolates it outside comments (including
+  block-scalar content; `$$` escaping does not count); `LOOPBACK_IP` is always
+  allowed in compose-directory `.env`, while the original compose still cannot
+  reference it outside comments (`COMPOSE_LOOPBACK_IP`). A read failure reports
+  `COMPOSE_DOTENV_READ_FAILED`. The `LOOPBACK_IP` and `COMPOSE_PROJECT_NAME`
+  reserved keys in `sandbox.env` inside `.sowa/config.json` remain unchanged
+  and are distinct from this compose-directory `.env` policy.
 
 ## Compaction and Auto-Start Execution (Opt-In)
 
