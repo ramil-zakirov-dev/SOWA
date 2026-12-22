@@ -1,9 +1,9 @@
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess, { spawnSync } from 'node:child_process';
 import { SliceError } from '../../scripts/slice/errors.mjs';
 import {
   commitDocs,
@@ -101,6 +101,35 @@ const assertSliceErrorCode = (fn, code) => {
     assert.equal(err.code, code);
     return true;
   });
+};
+
+const mockFsMethod = (t, name, implementation) => {
+  const original = fs[name].bind(fs);
+  const handle = mock.method(fs, name, (...args) => implementation(original, ...args));
+  t.after(() => handle.mock.restore());
+  return handle;
+};
+
+const mockSpawnSync = (t, implementation) => {
+  const handle = mock.method(childProcess, 'spawnSync', (...args) =>
+    implementation(spawnSync, ...args),
+  );
+  t.after(() => handle.mock.restore());
+  return handle;
+};
+
+const registeredWorktreePaths = (repo) =>
+  gitOut(repo, ['worktree', 'list', '--porcelain'])
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => path.resolve(line.slice('worktree '.length)));
+
+const pathEquals = (left, right) => {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return process.platform === 'win32'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
 };
 
 test('getDirty parses NUL porcelain output with renames, spaces, untracked expansion, and ignored paths', (t) => {
@@ -522,6 +551,455 @@ test('removeWorktree removes clean and dirty worktrees with branches and is idem
   );
   removeWorktree(repo, 'dirty-one', { force: true });
 });
+
+test('removeWorktree defers an unregistered empty worktree directory when deletion is locked', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  runGit(repo, ['branch', 'feat/locked']);
+  const worktreePath = path.join(path.resolve(repo), '.worktrees', 'locked');
+  fs.mkdirSync(worktreePath, { recursive: true });
+
+  let failedOnce = false;
+  mockFsMethod(t, 'rmSync', (original, target, ...rest) => {
+    if (
+      !failedOnce &&
+      typeof target === 'string' &&
+      path.resolve(target) === path.resolve(worktreePath)
+    ) {
+      failedOnce = true;
+      throw Object.assign(new Error('simulated locked dir'), { code: 'EPERM' });
+    }
+    return original(target, ...rest);
+  });
+
+  const first = removeWorktree(repo, 'locked', { force: true });
+  assert.deepEqual(first, {
+    removedWorktree: true,
+    removedBranch: true,
+    deferredDirectory: worktreePath,
+  });
+  assert.equal(
+    gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/locked']),
+    1,
+  );
+  assert.equal(fs.existsSync(worktreePath), true);
+  assert.deepEqual(fs.readdirSync(worktreePath), []);
+
+  const second = removeWorktree(repo, 'locked', { force: true });
+  assert.deepEqual(second, { removedWorktree: true, removedBranch: false });
+  assert.equal('deferredDirectory' in second, false);
+  assert.equal(fs.existsSync(worktreePath), false);
+});
+
+test('removeWorktree throws actionable WORKTREE_REMOVE_FAILED for non-empty unregistered directory', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  runGit(repo, ['branch', 'feat/blocked']);
+  const worktreePath = path.join(path.resolve(repo), '.worktrees', 'blocked');
+  writeFile(repo, '.worktrees/blocked/file.txt', 'locked content\n');
+
+  mockFsMethod(t, 'rmSync', (original, target, ...rest) => {
+    if (typeof target === 'string' && path.resolve(target) === path.resolve(worktreePath)) {
+      throw Object.assign(new Error('simulated locked dir'), { code: 'EPERM' });
+    }
+    return original(target, ...rest);
+  });
+
+  assert.throws(
+    () => removeWorktree(repo, 'blocked', { force: true }),
+    (err) => {
+      assert.ok(err instanceof SliceError);
+      assert.equal(err.name, 'SliceError');
+      assert.equal(err.code, 'WORKTREE_REMOVE_FAILED');
+      assert.match(err.message, /blocked/);
+      assert.match(err.message, /feat\/blocked/);
+      assert.match(err.message, /MCP servers/);
+      assert.match(err.message, /slice recover --slice blocked/);
+      assert.match(err.message, /State remains recoverable/);
+      assert.match(err.message, /simulated locked dir/);
+      assert.ok(err.message.includes(worktreePath));
+      assert.deepEqual(err.details, {
+        sliceId: 'blocked',
+        worktreePath,
+        branch: 'feat/blocked',
+        error: 'simulated locked dir',
+        causeCode: 'EPERM',
+      });
+      return true;
+    },
+  );
+  assert.equal(
+    gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/blocked']),
+    0,
+  );
+  assert.equal(fs.existsSync(path.join(worktreePath, 'file.txt')), true);
+});
+
+test('removeWorktree preserves successful removal of non-directory paths and rejects failed removal', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+
+  writeFile(repo, '.worktrees/file-one', 'file one\n');
+  const fileOnePath = path.join(path.resolve(repo), '.worktrees', 'file-one');
+  runGit(repo, ['branch', 'feat/file-one']);
+  const first = removeWorktree(repo, 'file-one', { force: true });
+  assert.deepEqual(first, { removedWorktree: true, removedBranch: true });
+  assert.equal('deferredDirectory' in first, false);
+  assert.equal(fs.existsSync(fileOnePath), false);
+  assert.equal(
+    gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/file-one']),
+    1,
+  );
+
+  writeFile(repo, '.worktrees/file-two', 'file two\n');
+  const fileTwoPath = path.join(path.resolve(repo), '.worktrees', 'file-two');
+  runGit(repo, ['branch', 'feat/file-two']);
+  mockFsMethod(t, 'rmSync', (original, target, ...rest) => {
+    if (typeof target === 'string' && path.resolve(target) === path.resolve(fileTwoPath)) {
+      throw Object.assign(new Error('simulated file lock'), { code: 'EBUSY' });
+    }
+    return original(target, ...rest);
+  });
+
+  assert.throws(
+    () => removeWorktree(repo, 'file-two', { force: true }),
+    (err) => {
+      assert.ok(err instanceof SliceError);
+      assert.equal(err.code, 'WORKTREE_REMOVE_FAILED');
+      assert.equal(err.details.sliceId, 'file-two');
+      assert.equal(err.details.worktreePath, fileTwoPath);
+      assert.equal(err.details.branch, 'feat/file-two');
+      assert.match(err.details.error, /simulated file lock/);
+      assert.equal(err.details.causeCode, 'EBUSY');
+      return true;
+    },
+  );
+  assert.equal(fs.existsSync(fileTwoPath), true);
+  assert.equal(
+    gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/file-two']),
+    0,
+  );
+});
+
+test('removeWorktree treats inspection errors as non-deferrable', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  runGit(repo, ['branch', 'feat/inspect']);
+  const worktreePath = path.join(path.resolve(repo), '.worktrees', 'inspect');
+  fs.mkdirSync(worktreePath, { recursive: true });
+
+  mockFsMethod(t, 'rmSync', (original, target, ...rest) => {
+    if (typeof target === 'string' && path.resolve(target) === path.resolve(worktreePath)) {
+      throw Object.assign(new Error('simulated locked dir'), { code: 'EPERM' });
+    }
+    return original(target, ...rest);
+  });
+  mockFsMethod(t, 'readdirSync', (original, target, ...rest) => {
+    if (typeof target === 'string' && path.resolve(target) === path.resolve(worktreePath)) {
+      throw Object.assign(new Error('inspection failed'), { code: 'EACCES' });
+    }
+    return original(target, ...rest);
+  });
+
+  assert.throws(
+    () => removeWorktree(repo, 'inspect', { force: true }),
+    (err) => {
+      assert.ok(err instanceof SliceError);
+      assert.equal(err.code, 'WORKTREE_REMOVE_FAILED');
+      assert.equal(err.details.sliceId, 'inspect');
+      assert.equal(err.details.worktreePath, worktreePath);
+      assert.equal(err.details.branch, 'feat/inspect');
+      assert.equal(err.details.causeCode, 'EPERM');
+      assert.match(err.details.error, /simulated locked dir/);
+      return true;
+    },
+  );
+  assert.equal(fs.existsSync(worktreePath), true);
+  assert.equal(fs.statSync(worktreePath).isDirectory(), true);
+});
+
+test('removeWorktree reports still-registered git worktree removal failure', (t) => {
+  const repo = initRepo(t);
+  writeFile(repo, '.gitignore', '.worktrees/\n');
+  writeFile(repo, 'README.md', 'hi\n');
+  commitAll(repo, 'init');
+  const { worktreePath } = createWorktree(repo, 'still-registered');
+
+  mockSpawnSync(t, (original, cmd, args, options) => {
+    if (
+      cmd === 'git' &&
+      Array.isArray(args) &&
+      args.includes('worktree') &&
+      args.includes('remove')
+    ) {
+      return { status: 1, stdout: '', stderr: 'simulated git remove failure' };
+    }
+    return original(cmd, args, options);
+  });
+
+  assert.throws(
+    () => removeWorktree(repo, 'still-registered', { force: true }),
+    (err) => {
+      assert.ok(err instanceof SliceError);
+      assert.equal(err.code, 'WORKTREE_REMOVE_FAILED');
+      assert.equal(err.details.sliceId, 'still-registered');
+      assert.equal(err.details.worktreePath, worktreePath);
+      assert.equal(err.details.branch, 'feat/still-registered');
+      assert.equal(err.details.causeCode, 'GIT_COMMAND_FAILED');
+      assert.match(err.details.error, /simulated git remove failure/);
+      assert.match(err.message, /still-registered/);
+      assert.ok(err.message.includes(worktreePath));
+      assert.match(err.message, /feat\/still-registered/);
+      assert.match(err.message, /MCP servers/);
+      assert.match(err.message, /slice recover --slice still-registered/);
+      assert.match(err.message, /State remains recoverable/);
+      return true;
+    },
+  );
+  assert.equal(
+    gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/still-registered']),
+    0,
+  );
+  assert.equal(fs.existsSync(worktreePath), true);
+  assert.equal(
+    registeredWorktreePaths(repo).some((entry) => pathEquals(entry, worktreePath)),
+    true,
+  );
+});
+
+test('removeWorktree handles git removal failure after deregistration', (t) => {
+  let mode = 'fallback-success';
+  mockSpawnSync(t, (original, cmd, args, options) => {
+    if (
+      cmd === 'git' &&
+      Array.isArray(args) &&
+      args.includes('worktree') &&
+      args.includes('remove')
+    ) {
+      original(cmd, args, options);
+      const target = args[args.length - 1];
+      if (mode !== 'missing') {
+        fs.mkdirSync(target, { recursive: true });
+      }
+      return { status: 255, stdout: '', stderr: 'simulated post-deregister failure' };
+    }
+    return original(cmd, args, options);
+  });
+
+  const setup = () => {
+    const repo = initRepo(t);
+    writeFile(repo, '.gitignore', '.worktrees/\n');
+    writeFile(repo, 'README.md', 'hi\n');
+    commitAll(repo, 'init');
+    const { worktreePath } = createWorktree(repo, 'post-remove');
+    return { repo, worktreePath };
+  };
+
+  {
+    mode = 'fallback-success';
+    const { repo, worktreePath } = setup();
+    const result = removeWorktree(repo, 'post-remove', { force: true });
+    assert.deepEqual(result, { removedWorktree: true, removedBranch: true });
+    assert.equal('deferredDirectory' in result, false);
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(
+      gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/post-remove']),
+      1,
+    );
+  }
+
+  {
+    mode = 'missing';
+    const { repo, worktreePath } = setup();
+    const result = removeWorktree(repo, 'post-remove', { force: true });
+    assert.deepEqual(result, { removedWorktree: true, removedBranch: true });
+    assert.equal('deferredDirectory' in result, false);
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(
+      gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/post-remove']),
+      1,
+    );
+  }
+
+  {
+    mode = 'fallback-success';
+    const { repo, worktreePath } = setup();
+    mockFsMethod(t, 'rmSync', (original, target, ...rest) => {
+      if (typeof target === 'string' && path.resolve(target) === path.resolve(worktreePath)) {
+        throw Object.assign(new Error('simulated locked dir'), { code: 'EPERM' });
+      }
+      return original(target, ...rest);
+    });
+    const result = removeWorktree(repo, 'post-remove', { force: true });
+    assert.deepEqual(result, {
+      removedWorktree: true,
+      removedBranch: true,
+      deferredDirectory: worktreePath,
+    });
+    assert.equal(
+      gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/post-remove']),
+      1,
+    );
+    assert.equal(fs.existsSync(worktreePath), true);
+    assert.deepEqual(fs.readdirSync(worktreePath), []);
+  }
+});
+
+test('removeWorktree preserves git errors from branch deletion and worktree prune', (t) => {
+  let failBranchDelete = false;
+  let failPrune = false;
+  mockSpawnSync(t, (original, cmd, args, options) => {
+    if (
+      failBranchDelete &&
+      cmd === 'git' &&
+      Array.isArray(args) &&
+      args.includes('branch') &&
+      args.includes('-D')
+    ) {
+      return { status: 1, stdout: '', stderr: 'simulated branch delete failure' };
+    }
+    if (
+      failPrune &&
+      cmd === 'git' &&
+      Array.isArray(args) &&
+      args.includes('worktree') &&
+      args.includes('prune')
+    ) {
+      return { status: 1, stdout: '', stderr: 'simulated prune failure' };
+    }
+    return original(cmd, args, options);
+  });
+
+  {
+    const repo = initRepo(t);
+    writeFile(repo, '.gitignore', '.worktrees/\n');
+    writeFile(repo, 'README.md', 'hi\n');
+    commitAll(repo, 'init');
+    const { worktreePath } = createWorktree(repo, 'branch-fail');
+    failBranchDelete = true;
+    try {
+      assert.throws(
+        () => removeWorktree(repo, 'branch-fail', { force: true }),
+        (err) => {
+          assert.ok(err instanceof SliceError);
+          assert.equal(err.code, 'GIT_COMMAND_FAILED');
+          assert.match(err.message, /simulated branch delete failure/);
+          return true;
+        },
+      );
+    } finally {
+      failBranchDelete = false;
+    }
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(
+      gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/branch-fail']),
+      0,
+    );
+  }
+
+  {
+    const repo = initRepo(t);
+    writeFile(repo, '.gitignore', '.worktrees/\n');
+    writeFile(repo, 'README.md', 'hi\n');
+    commitAll(repo, 'init');
+    const { worktreePath } = createWorktree(repo, 'prune-fail');
+    fs.rmSync(worktreePath, { recursive: true, force: true });
+    failPrune = true;
+    try {
+      assert.throws(
+        () => removeWorktree(repo, 'prune-fail', { force: true }),
+        (err) => {
+          assert.ok(err instanceof SliceError);
+          assert.equal(err.code, 'GIT_COMMAND_FAILED');
+          assert.match(err.message, /simulated prune failure/);
+          return true;
+        },
+      );
+    } finally {
+      failPrune = false;
+    }
+    assert.equal(fs.existsSync(worktreePath), false);
+  }
+});
+
+test(
+  'removeWorktree defers empty locked directory held by child process cwd',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const repo = initRepo(t);
+    writeFile(repo, '.gitignore', '.worktrees/\n');
+    writeFile(repo, 'README.md', 'hi\n');
+    commitAll(repo, 'init');
+    const { worktreePath } = createWorktree(repo, 'locked-cwd');
+
+    const script = "process.stdout.write('ready\\n'); setInterval(() => {}, 10000)";
+    let child = null;
+    try {
+      child = childProcess.spawn(process.execPath, ['-e', script], {
+        cwd: worktreePath,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('timed out waiting for child process ready')),
+          15000,
+        );
+        let output = '';
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          output += chunk;
+          if (output.includes('ready')) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        child.once('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once('exit', (code, signal) => {
+          clearTimeout(timer);
+          reject(
+            new Error(`child process exited before ready (code ${code}, signal ${signal})`),
+          );
+        });
+      });
+
+      const result = removeWorktree(repo, 'locked-cwd', { force: true });
+      assert.deepEqual(result, {
+        removedWorktree: true,
+        removedBranch: true,
+        deferredDirectory: worktreePath,
+      });
+      assert.equal(
+        gitStatus(repo, ['show-ref', '--verify', '--quiet', 'refs/heads/feat/locked-cwd']),
+        1,
+      );
+      assert.equal(fs.existsSync(worktreePath), true);
+      assert.deepEqual(fs.readdirSync(worktreePath), []);
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        await new Promise((resolve) => {
+          child.once('exit', resolve);
+          child.kill();
+        });
+      }
+    }
+
+    const second = removeWorktree(repo, 'locked-cwd', { force: true });
+    assert.deepEqual(second, { removedWorktree: true, removedBranch: false });
+    assert.equal('deferredDirectory' in second, false);
+    assert.equal(fs.existsSync(worktreePath), false);
+  },
+);
 
 test('detectCompletedMerge reports none, merged, and diverged states', (t) => {
   const repo = initRepo(t);

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import childProcess from 'node:child_process';
 import { SliceError } from './errors.mjs';
 
 const SLICE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -71,7 +71,7 @@ const assertRevision = (value, label) => {
 const stripTrailingNewline = (value) => value.replace(/\r?\n$/, '');
 
 const spawnGit = (cwd, args, extraEnv = {}) => {
-  const result = spawnSync('git', args, {
+  const result = childProcess.spawnSync('git', args, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
@@ -808,6 +808,35 @@ export function createWorktree(mainRoot, sliceId) {
   return { worktreePath, branch };
 }
 
+const inspectEmptyWorktreeDirectory = (worktreePath) => {
+  try {
+    if (!fs.lstatSync(worktreePath).isDirectory()) return false;
+    return fs.readdirSync(worktreePath).length === 0;
+  } catch {
+    return false;
+  }
+};
+
+const makeWorktreeRemoveError = ({ sliceId, worktreePath, branch, detail, causeCode }) => {
+  const detailText = String(detail ?? '').trim();
+  const causeCodeText = typeof causeCode === 'string' ? causeCode.trim() : '';
+  const message =
+    `Failed to remove worktree "${worktreePath}" for slice "${sliceId}" ` +
+    `(branch "${branch}"): ${detailText}. Stop processes that may still use the worktree ` +
+    `as their working directory (for example MCP servers, terminals, language servers, ` +
+    `or watchers), then run "slice recover --slice ${sliceId}". State remains recoverable.`;
+  return new SliceError(message, {
+    code: 'WORKTREE_REMOVE_FAILED',
+    details: {
+      sliceId,
+      worktreePath,
+      branch,
+      error: detailText,
+      ...(causeCodeText ? { causeCode: causeCodeText } : {}),
+    },
+  });
+};
+
 export function removeWorktree(mainRoot, sliceId, options = {}) {
   const rootAbs = assertRoot(mainRoot, 'removeWorktree');
   const id = assertSliceId(sliceId);
@@ -825,13 +854,59 @@ export function removeWorktree(mainRoot, sliceId, options = {}) {
   );
   const pathExists = fs.existsSync(worktreePath);
   let removedWorktree = false;
+  let deferredDirectory = null;
+
+  const removePath = () => {
+    fs.rmSync(worktreePath, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+  };
 
   if (registered && pathExists) {
-    const args = ['worktree', 'remove'];
-    if (force) args.push('--force');
-    args.push(worktreePath);
-    runGit(rootAbs, args);
-    removedWorktree = true;
+    if (!force) {
+      runGit(rootAbs, ['worktree', 'remove', worktreePath]);
+      removedWorktree = true;
+    } else {
+      try {
+        runGit(rootAbs, ['worktree', 'remove', '--force', worktreePath]);
+        removedWorktree = true;
+      } catch (gitErr) {
+        const stillRegistered = listWorktreePaths(rootAbs).some((entry) =>
+          samePath(entry, worktreePath),
+        );
+        if (stillRegistered) {
+          throw makeWorktreeRemoveError({
+            sliceId: id,
+            worktreePath,
+            branch,
+            detail: gitErr instanceof Error ? gitErr.message : String(gitErr),
+            causeCode: 'GIT_COMMAND_FAILED',
+          });
+        }
+        if (fs.existsSync(worktreePath)) {
+          try {
+            removePath();
+          } catch (rmErr) {
+            if (inspectEmptyWorktreeDirectory(worktreePath)) {
+              deferredDirectory = worktreePath;
+            } else {
+              throw makeWorktreeRemoveError({
+                sliceId: id,
+                worktreePath,
+                branch,
+                detail: rmErr instanceof Error ? rmErr.message : String(rmErr),
+                causeCode: rmErr?.code,
+              });
+            }
+          }
+        }
+        runGit(rootAbs, ['worktree', 'prune']);
+        removedWorktree = true;
+      }
+    }
   } else if (registered) {
     runGit(rootAbs, ['worktree', 'prune']);
   } else if (pathExists) {
@@ -842,17 +917,19 @@ export function removeWorktree(mainRoot, sliceId, options = {}) {
       );
     }
     try {
-      fs.rmSync(worktreePath, {
-        recursive: true,
-        force: true,
-        maxRetries: 5,
-        retryDelay: 50,
-      });
-    } catch (err) {
-      throw new SliceError(
-        `Failed to remove worktree directory "${worktreePath}": ${err.message}`,
-        { code: 'WORKTREE_REMOVE_FAILED', details: { worktreePath, branch } },
-      );
+      removePath();
+    } catch (rmErr) {
+      if (inspectEmptyWorktreeDirectory(worktreePath)) {
+        deferredDirectory = worktreePath;
+      } else {
+        throw makeWorktreeRemoveError({
+          sliceId: id,
+          worktreePath,
+          branch,
+          detail: rmErr instanceof Error ? rmErr.message : String(rmErr),
+          causeCode: rmErr?.code,
+        });
+      }
     }
     runGit(rootAbs, ['worktree', 'prune']);
     removedWorktree = true;
@@ -862,6 +939,9 @@ export function removeWorktree(mainRoot, sliceId, options = {}) {
   if (branchExists(rootAbs, branch)) {
     runGit(rootAbs, ['branch', '-D', branch]);
     removedBranch = true;
+  }
+  if (deferredDirectory !== null) {
+    return { removedWorktree: true, removedBranch, deferredDirectory };
   }
   return { removedWorktree, removedBranch };
 }
