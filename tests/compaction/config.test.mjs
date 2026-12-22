@@ -63,6 +63,8 @@ const expectedSandboxDefaults = {
   healthTimeout: 60,
   env: {},
   teardown: { onVerifiedClosed: 'volumes', onFailed: 'containers' },
+  preStart: null,
+  allowMutableImages: false,
 };
 
 test('loadSowaConfig returns defaults when config file is missing', (t) => {

@@ -8,6 +8,7 @@ const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SHELL_TIMEOUT_FLAGS = new Set(['i', 'm', 's']);
 const SHELL_TIMEOUT_PATTERN_FORBIDDEN = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
 export class SowaConfigError extends Error {
   constructor(message, options = {}, details) {
@@ -58,6 +59,8 @@ export const DEFAULT_SANDBOX = deepFreeze({
   healthTimeout: 60,
   env: {},
   teardown: { onVerifiedClosed: 'volumes', onFailed: 'containers' },
+  preStart: null,
+  allowMutableImages: false,
 });
 
 export const DEFAULT_COMPACTION = deepFreeze({
@@ -93,6 +96,8 @@ const defaultSandbox = () => ({
   healthTimeout: DEFAULT_SANDBOX.healthTimeout,
   env: { ...DEFAULT_SANDBOX.env },
   teardown: { ...DEFAULT_SANDBOX.teardown },
+  preStart: DEFAULT_SANDBOX.preStart,
+  allowMutableImages: DEFAULT_SANDBOX.allowMutableImages,
 });
 
 const defaultCompaction = () => ({
@@ -212,6 +217,21 @@ const readNullableString = (value, fallback, label) => {
       code: 'CONFIG_INVALID',
       details: { field: label },
     });
+  }
+  return value;
+};
+
+const readPreStart = (value) => {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== 'string' ||
+    value.trim().length === 0 ||
+    CONTROL_CHARACTER_PATTERN.test(value)
+  ) {
+    throw new SowaConfigError(
+      'Configuration field "sandbox.pre_start" must be a non-empty single-line string or null',
+      { code: 'CONFIG_INVALID', details: { field: 'sandbox.pre_start' } },
+    );
   }
   return value;
 };
@@ -360,6 +380,8 @@ export function validateSowaConfigObject(raw) {
       'health_timeout',
       'env',
       'teardown',
+      'pre_start',
+      'allow_mutable_images',
     ],
     'sandbox',
   );
@@ -384,6 +406,12 @@ export function validateSowaConfigObject(raw) {
     rawSandbox.health_service,
     null,
     'sandbox.health_service',
+  );
+  const preStart = readPreStart(rawSandbox.pre_start);
+  const allowMutableImages = readBoolean(
+    rawSandbox.allow_mutable_images,
+    false,
+    'sandbox.allow_mutable_images',
   );
 
   let healthTimeout = 60;
@@ -547,6 +575,8 @@ export function validateSowaConfigObject(raw) {
       healthTimeout,
       env,
       teardown: { onVerifiedClosed, onFailed },
+      preStart,
+      allowMutableImages,
     },
     compaction: { mode: compactionMode, method: compactionMethod },
     execution: { autoStart },

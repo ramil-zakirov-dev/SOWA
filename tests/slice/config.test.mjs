@@ -50,6 +50,8 @@ test('loadConfig returns disabled defaults when config file is missing', (t) => 
     healthTimeout: 60,
     env: {},
     teardown: { onVerifiedClosed: 'volumes', onFailed: 'containers' },
+    preStart: null,
+    allowMutableImages: false,
   });
 });
 
@@ -70,6 +72,8 @@ test('loadConfig reads and normalizes .sowa/config.json', (t) => {
           pg_dsn: 'postgresql://user:pass@{ip}:5432/db?project={project}',
           tagged: '${TAG}-{ip}',
         },
+        pre_start: ' make build ',
+        allow_mutable_images: true,
         teardown: { on_verified_closed: 'containers', on_failed: 'none' },
       },
     }),
@@ -77,6 +81,8 @@ test('loadConfig reads and normalizes .sowa/config.json', (t) => {
 
   const config = loadConfig(root, { env: { TAG: 'local' } });
   assert.equal(config.filePresent, true);
+  assert.equal(config.sandbox.preStart, ' make build ');
+  assert.equal(config.sandbox.allowMutableImages, true);
   assert.deepEqual(config.worktree, {
     enabled: true,
     copy: ['.env', 'config/local.json'],
@@ -93,7 +99,23 @@ test('loadConfig reads and normalizes .sowa/config.json', (t) => {
       tagged: '${TAG}-{ip}',
     },
     teardown: { onVerifiedClosed: 'containers', onFailed: 'none' },
+    preStart: ' make build ',
+    allowMutableImages: true,
   });
+});
+
+test('loadConfig keeps preStart and allowMutableImages at defaults when omitted', (t) => {
+  const root = makeTempRoot(t);
+  writeConfig(
+    root,
+    '{ "worktree": { "enabled": true }, "sandbox": { "enabled": true } }',
+  );
+
+  const config = loadConfig(root);
+  assert.equal(config.filePresent, true);
+  assert.equal(config.sandbox.enabled, true);
+  assert.equal(config.sandbox.preStart, null);
+  assert.equal(config.sandbox.allowMutableImages, false);
 });
 
 test('validateConfigObject applies defaults and normalizes fields', () => {
@@ -109,6 +131,8 @@ test('validateConfigObject applies defaults and normalizes fields', () => {
       healthTimeout: 60,
       env: {},
       teardown: { onVerifiedClosed: 'volumes', onFailed: 'containers' },
+      preStart: null,
+      allowMutableImages: false,
     },
   });
 
@@ -121,6 +145,35 @@ test('validateConfigObject applies defaults and normalizes fields', () => {
   assert.equal(partial.sandbox.wslDistro, 'Debian');
   assert.equal(partial.sandbox.healthService, null);
   assert.equal(partial.sandbox.healthTimeout, 60);
+});
+
+test('validateConfigObject accepts null/valid pre_start and rejects invalid hook and opt-in values', () => {
+  const base = { worktree: { enabled: true } };
+  const valid = validateConfigObject({
+    ...base,
+    sandbox: { enabled: true, pre_start: 'make build', allow_mutable_images: true },
+  });
+  assert.equal(valid.sandbox.preStart, 'make build');
+  assert.equal(valid.sandbox.allowMutableImages, true);
+  const cleared = validateConfigObject({
+    ...base,
+    sandbox: { enabled: true, pre_start: null, allow_mutable_images: false },
+  });
+  assert.equal(cleared.sandbox.preStart, null);
+  assert.equal(cleared.sandbox.allowMutableImages, false);
+
+  for (const bad of ['', '   ', 123, true, [], {}, 'a\nb', 'a\rb', 'a\0b', 'a\u2028b', 'a\u2029b', 'a\u0007b']) {
+    assertSliceError(
+      () => validateConfigObject({ ...base, sandbox: { enabled: true, pre_start: bad } }),
+      /sandbox\.pre_start/,
+    );
+  }
+  for (const bad of ['true', 1, null, [], {}]) {
+    assertSliceError(
+      () => validateConfigObject({ ...base, sandbox: { enabled: true, allow_mutable_images: bad } }),
+      /sandbox\.allow_mutable_images/,
+    );
+  }
 });
 
 test('loadConfig converts JSON parse errors into SliceError', (t) => {

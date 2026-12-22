@@ -89,6 +89,8 @@ test('config validate exits 0 for a valid config and prints the resolved path', 
       health_service: 'postgres',
       health_timeout: 30,
       env: { DSN: 'postgres://app:${DB_PASS}@{ip}:5432/{project}' },
+      pre_start: 'make build',
+      allow_mutable_images: false,
       teardown: { on_verified_closed: 'containers', on_failed: 'none' },
     },
     compaction: { mode: 'auto', method: 'host' },
@@ -141,6 +143,22 @@ test('config validate exits 1 with parse and validation messages', async (t) => 
       name: 'auto_start without auto compaction',
       config: { execution: { auto_start: true } },
       pattern: /Configuration field "execution\.auto_start" requires "compaction\.mode": "auto"/,
+    },
+    {
+      name: 'sandbox.pre_start newline',
+      config: {
+        worktree: { enabled: true },
+        sandbox: { enabled: true, pre_start: 'make\nbuild' },
+      },
+      pattern: /sandbox\.pre_start/,
+    },
+    {
+      name: 'sandbox.allow_mutable_images string',
+      config: {
+        worktree: { enabled: true },
+        sandbox: { enabled: true, allow_mutable_images: 'true' },
+      },
+      pattern: /sandbox\.allow_mutable_images/,
     },
   ];
 
