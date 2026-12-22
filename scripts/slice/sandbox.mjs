@@ -21,6 +21,7 @@ const WSL_PORT_PROBE_TIMEOUT_MS = 10000;
 const ALLOCATION_COMMIT_ATTEMPTS = 5;
 const DEFAULT_COMPOSE_FILE = 'docker-compose.yml';
 const DEFAULT_HEALTH_TIMEOUT = 60;
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
 const isPlainObject = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -99,6 +100,21 @@ const readWslDistro = (sandbox) => {
     /[\r\n]/.test(value)
   ) {
     throw new SliceError('sandbox.wslDistro must be a non-empty string or null', {
+      code: 'SANDBOX_INVALID_CONFIG',
+    });
+  }
+  return value;
+};
+
+const readPreStart = (sandbox) => {
+  const value = sandbox.preStart;
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== 'string' ||
+    value.trim().length === 0 ||
+    CONTROL_CHARACTER_PATTERN.test(value)
+  ) {
+    throw new SliceError('sandbox.preStart must be a non-empty single-line string or null', {
       code: 'SANDBOX_INVALID_CONFIG',
     });
   }
@@ -872,10 +888,104 @@ export function releaseSandboxAllocation({ mainRoot, sliceId, stateHome } = {}) 
   });
 }
 
+const buildHookArgs = ({ sandboxRecord, sandbox, worktreePath, preStart }) => {
+  const wslDistro = readWslDistro(sandbox);
+  const args = [];
+  if (wslDistro !== null) args.push('-d', wslDistro);
+  args.push('--cd', worktreePath, '--', 'env', '-u', 'LOOPBACK_IP');
+  const managed = buildManagedComposeEnv({
+    projectName: sandboxRecord.projectName,
+    portMap: sandboxRecord.portMap,
+  });
+  for (const [key, value] of Object.entries(managed)) {
+    args.push(`${key}=${value}`);
+  }
+  args.push('sh', '-lc', preStart);
+  return args;
+};
+
+const runPreStartHook = ({ sandboxRecord, command, args, spawnFn }) => {
+  const sliceId = sandboxRecord.sliceId ?? '';
+  const projectName = sandboxRecord.projectName;
+  const baseDetails = { sliceId, projectName, command, args };
+  let result;
+  try {
+    result = spawnFn(command, args, { encoding: 'utf8', windowsHide: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new SliceError(
+      `Pre-start hook for slice "${sliceId}" failed to run ${command}: ${message}`,
+      {
+        code: 'SANDBOX_PRE_START_FAILED',
+        details: { ...baseDetails, error: message },
+      },
+    );
+  }
+  if (result === null || typeof result !== 'object') {
+    throw new SliceError(
+      `Pre-start hook for slice "${sliceId}" returned an invalid spawn result`,
+      {
+        code: 'SANDBOX_PRE_START_FAILED',
+        details: { ...baseDetails, error: 'invalid spawn result' },
+      },
+    );
+  }
+  if (result.error) {
+    const message = result.error instanceof Error ? result.error.message : String(result.error);
+    throw new SliceError(
+      `Pre-start hook for slice "${sliceId}" failed to run ${command}: ${message}`,
+      {
+        code: 'SANDBOX_PRE_START_FAILED',
+        details: { ...baseDetails, error: message },
+      },
+    );
+  }
+  if (result.status !== 0) {
+    const stderr =
+      result.stderr === undefined || result.stderr === null ? '' : String(result.stderr);
+    const stdout =
+      result.stdout === undefined || result.stdout === null ? '' : String(result.stdout);
+    let output = (stderr || stdout || '').trim();
+    if (output.length > 2000) {
+      output = `...[truncated] ${output.slice(-2000)}`;
+    }
+    throw new SliceError(
+      `Pre-start hook for slice "${sliceId}" failed with exit code ${result.status}${output ? `: ${output}` : ''}`,
+      {
+        code: 'SANDBOX_PRE_START_FAILED',
+        details: { ...baseDetails, status: result.status, output },
+      },
+    );
+  }
+  return result;
+};
+
 export function startSandbox({ sandboxRecord, config, worktreePath, deps } = {}) {
   if (!isPlainObject(sandboxRecord)) {
     throw new SliceError('startSandbox requires a sandbox record', {
       code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  const sandbox = getSandboxConfig(config, 'startSandbox');
+  const preStart = readPreStart(sandbox);
+  const options = normalizeDeps(deps);
+  const spawnFn = options.spawn ?? defaultSpawn;
+  assertString(worktreePath, 'startSandbox requires a worktree path');
+  buildManagedComposeEnv({
+    projectName: sandboxRecord.projectName,
+    portMap: sandboxRecord.portMap,
+  });
+  if (preStart !== null) {
+    const args = buildHookArgs({ sandboxRecord, sandbox, worktreePath, preStart });
+    runPreStartHook({ sandboxRecord, command: 'wsl', args, spawnFn });
+    executeCompose({
+      sandboxRecord,
+      config,
+      worktreePath,
+      composeArgs: ['down'],
+      deps,
+      context: `Resetting sandbox stack for slice "${sandboxRecord.sliceId ?? ''}"`,
+      failureCode: 'SANDBOX_START_FAILED',
     });
   }
   executeCompose({

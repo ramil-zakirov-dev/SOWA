@@ -69,6 +69,22 @@ const makeRecord = (overrides = {}) => ({
   ...overrides,
 });
 
+const DEFAULT_WORKTREE_COMPOSE = [
+  'services:',
+  '  app:',
+  `    image: postgres@sha256:${'a'.repeat(64)}`,
+];
+
+const makeWorktree = (t, composeLines = DEFAULT_WORKTREE_COMPOSE) => {
+  const worktreePath = makeTempDir(t, 'sowa-sandbox-wt-');
+  const composeFile = 'docker-compose.yml';
+  if (composeLines !== null) {
+    const text = Array.isArray(composeLines) ? composeLines.join('\n') : composeLines;
+    fs.writeFileSync(path.join(worktreePath, composeFile), `${text}\n`, 'utf8');
+  }
+  return { worktreePath, composeFile };
+};
+
 const assertSliceError = (fn, pattern, code) => {
   assert.throws(fn, (err) => {
     assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
@@ -1061,6 +1077,337 @@ test('startSandbox surfaces compose failures and spawn errors with stderr contex
     /ENOENT/,
     'SANDBOX_SPAWN_FAILED',
   );
+});
+
+test('startSandbox runs pre_start hook then compose down then up -d', (t) => {
+  const { worktreePath } = makeWorktree(t);
+  const calls = [];
+  const spawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const record = makeRecord();
+
+  const updated = startSandbox({
+    sandboxRecord: record,
+    config: makeConfig({ preStart: 'make build' }),
+    worktreePath,
+    deps: { spawn },
+  });
+
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 3);
+
+  assert.equal(calls[0].command, 'wsl');
+  assert.deepEqual(calls[0].args, [
+    '--cd',
+    worktreePath,
+    '--',
+    'env',
+    '-u',
+    'LOOPBACK_IP',
+    `COMPOSE_PROJECT_NAME=${record.projectName}`,
+    'SOWA_HOST_PORT_5432=55432',
+    'sh',
+    '-lc',
+    'make build',
+  ]);
+  assert.deepEqual(calls[0].options, { encoding: 'utf8', windowsHide: true });
+
+  assert.equal(calls[1].command, 'wsl');
+  assert.ok(calls[1].args.includes('compose'));
+  assert.ok(calls[1].args.includes('down'));
+  assert.equal(calls[1].args.includes('-v'), false);
+
+  assert.equal(calls[2].command, 'wsl');
+  assert.ok(calls[2].args.includes('up'));
+  assert.ok(calls[2].args.includes('-d'));
+  assert.ok(calls[2].args.indexOf('up') < calls[2].args.indexOf('-d'));
+});
+
+test('startSandbox pre_start hook and compose calls honor wslDistro', (t) => {
+  const { worktreePath } = makeWorktree(t);
+  const calls = [];
+  const spawn = (command, args, options) => {
+    calls.push({ command, args, options });
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const record = makeRecord();
+
+  const updated = startSandbox({
+    sandboxRecord: record,
+    config: makeConfig({ wslDistro: 'Ubuntu-22.04', preStart: 'make build' }),
+    worktreePath,
+    deps: { spawn },
+  });
+
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].command, 'wsl');
+  assert.deepEqual(calls[0].args, [
+    '-d',
+    'Ubuntu-22.04',
+    '--cd',
+    worktreePath,
+    '--',
+    'env',
+    '-u',
+    'LOOPBACK_IP',
+    `COMPOSE_PROJECT_NAME=${record.projectName}`,
+    'SOWA_HOST_PORT_5432=55432',
+    'sh',
+    '-lc',
+    'make build',
+  ]);
+  for (const call of calls) {
+    assert.equal(call.command, 'wsl');
+    assert.deepEqual(call.args.slice(0, 2), ['-d', 'Ubuntu-22.04']);
+  }
+  assert.ok(calls[1].args.includes('down'));
+  assert.ok(calls[2].args.includes('up'));
+});
+
+test('startSandbox fails on non-zero pre_start hook before compose mutation', (t) => {
+  const { worktreePath } = makeWorktree(t);
+  const calls = [];
+  const record = makeRecord();
+  const hookArgs = [
+    '--cd',
+    worktreePath,
+    '--',
+    'env',
+    '-u',
+    'LOOPBACK_IP',
+    `COMPOSE_PROJECT_NAME=${record.projectName}`,
+    'SOWA_HOST_PORT_5432=55432',
+    'sh',
+    '-lc',
+    'make build',
+  ];
+
+  assert.throws(
+    () =>
+      startSandbox({
+        sandboxRecord: record,
+        config: makeConfig({ preStart: 'make build' }),
+        worktreePath,
+        deps: {
+          spawn: (command, args) => {
+            calls.push({ command, args });
+            return { status: 2, stdout: '', stderr: 'build failed\n' };
+          },
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
+      assert.equal(err.name, 'SliceError');
+      assert.equal(err.code, 'SANDBOX_PRE_START_FAILED');
+      assert.match(err.message, /Pre-start hook for slice "slice-one" failed/);
+      assert.ok(err.message.includes('build failed'));
+      assert.deepEqual(err.details, {
+        sliceId: 'slice-one',
+        projectName: record.projectName,
+        command: 'wsl',
+        args: hookArgs,
+        status: 2,
+        output: 'build failed',
+      });
+      return true;
+    },
+  );
+  assert.equal(calls.length, 1);
+});
+
+test('startSandbox bounds pre_start hook output to the last 2000 characters', (t) => {
+  const { worktreePath } = makeWorktree(t);
+  const record = makeRecord();
+  const longOutput = 'b'.repeat(2500);
+
+  assert.throws(
+    () =>
+      startSandbox({
+        sandboxRecord: record,
+        config: makeConfig({ preStart: 'make build' }),
+        worktreePath,
+        deps: {
+          spawn: () => ({ status: 1, stdout: '', stderr: longOutput }),
+        },
+      }),
+    (err) => {
+      assert.equal(err.code, 'SANDBOX_PRE_START_FAILED');
+      const tail = longOutput.slice(-2000);
+      assert.equal(err.details.output, `...[truncated] ${tail}`);
+      assert.ok(err.details.output.startsWith('...[truncated] '));
+      assert.ok(err.details.output.endsWith(tail));
+      assert.ok(err.message.includes(err.details.output));
+      return true;
+    },
+  );
+});
+
+test('startSandbox pre_start hook failure falls back to stdout when stderr is empty', (t) => {
+  const { worktreePath } = makeWorktree(t);
+
+  assert.throws(
+    () =>
+      startSandbox({
+        sandboxRecord: makeRecord(),
+        config: makeConfig({ preStart: 'make build' }),
+        worktreePath,
+        deps: {
+          spawn: () => ({ status: 1, stdout: '  stdout detail \n', stderr: '' }),
+        },
+      }),
+    (err) => {
+      assert.equal(err.code, 'SANDBOX_PRE_START_FAILED');
+      assert.equal(err.details.status, 1);
+      assert.equal(err.details.output, 'stdout detail');
+      return true;
+    },
+  );
+});
+
+test('startSandbox maps pre_start hook spawn failures to SANDBOX_PRE_START_FAILED', (t) => {
+  const record = makeRecord();
+  const cases = [
+    {
+      label: 'throws',
+      behavior: () => {
+        throw new Error('spawn boom');
+      },
+      error: 'spawn boom',
+    },
+    {
+      label: 'result error',
+      behavior: () => ({ error: new Error('boom'), status: null }),
+      error: 'boom',
+    },
+    {
+      label: 'null result',
+      behavior: () => null,
+      error: 'invalid spawn result',
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { worktreePath } = makeWorktree(t);
+    const calls = [];
+    const hookArgs = [
+      '--cd',
+      worktreePath,
+      '--',
+      'env',
+      '-u',
+      'LOOPBACK_IP',
+      `COMPOSE_PROJECT_NAME=${record.projectName}`,
+      'SOWA_HOST_PORT_5432=55432',
+      'sh',
+      '-lc',
+      'make build',
+    ];
+
+    assert.throws(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: makeConfig({ preStart: 'make build' }),
+          worktreePath,
+          deps: {
+            spawn: (command, args) => {
+              calls.push({ command, args });
+              return testCase.behavior();
+            },
+          },
+        }),
+      (err) => {
+        assert.equal(err.code, 'SANDBOX_PRE_START_FAILED', testCase.label);
+        assert.deepEqual(
+          err.details,
+          {
+            sliceId: 'slice-one',
+            projectName: record.projectName,
+            command: 'wsl',
+            args: hookArgs,
+            error: testCase.error,
+          },
+          testCase.label,
+        );
+        assert.equal(Object.hasOwn(err.details, 'status'), false, testCase.label);
+        assert.equal(Object.hasOwn(err.details, 'output'), false, testCase.label);
+        return true;
+      },
+    );
+    assert.equal(calls.length, 1, testCase.label);
+  }
+});
+
+test('startSandbox blocks compose up -d when compose down fails after pre_start hook', (t) => {
+  const { worktreePath } = makeWorktree(t);
+  const calls = [];
+  const spawn = (command, args) => {
+    calls.push({ command, args });
+    if (calls.length === 1) return { status: 0, stdout: '', stderr: '' };
+    return { status: 125, stdout: '', stderr: 'down failed' };
+  };
+
+  assertSliceError(
+    () =>
+      startSandbox({
+        sandboxRecord: makeRecord(),
+        config: makeConfig({ preStart: 'make build' }),
+        worktreePath,
+        deps: { spawn },
+      }),
+    /down failed/,
+    'SANDBOX_START_FAILED',
+  );
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0].args.includes('sh'));
+  assert.ok(calls[1].args.includes('down'));
+});
+
+test('startSandbox rejects invalid preStart config and skips hook when absent', (t) => {
+  const { worktreePath } = makeWorktree(t);
+  const record = makeRecord();
+  let spawnCalls = 0;
+  const spawn = () => {
+    spawnCalls += 1;
+    return { status: 0, stdout: '', stderr: '' };
+  };
+
+  for (const preStart of ['', '   ', 'a\nb', 'a\rb', 'a\0b', 'a\u2028b', 'a\u2029b', 'a\u0007b', 123, true, [], {}]) {
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: makeConfig({ preStart }),
+          worktreePath,
+          deps: { spawn },
+        }),
+      /preStart/,
+      'SANDBOX_INVALID_CONFIG',
+    );
+  }
+  assert.equal(spawnCalls, 0);
+
+  const calls = [];
+  const updated = startSandbox({
+    sandboxRecord: record,
+    config: makeConfig(),
+    worktreePath,
+    deps: {
+      spawn: (command, args) => {
+        calls.push({ command, args });
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    },
+  });
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'wsl');
+  assert.ok(calls[0].args.includes('up'));
+  assert.ok(calls[0].args.includes('-d'));
+  assert.ok(calls[0].args.indexOf('up') < calls[0].args.indexOf('-d'));
 });
 
 test('waitForHealth polls compose ps until stdout reports healthy', () => {
