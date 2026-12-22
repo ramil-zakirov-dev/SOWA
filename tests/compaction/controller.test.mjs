@@ -185,12 +185,12 @@ test('exports compaction event types, pending limits, and prompt builders', () =
   assert.equal(AUTO_EXECUTE_METADATA_SOURCE, 'sowa.auto_execute');
   assert.equal(
     buildAutoExecutePrompt(PLAN_PATH),
-    `SOWA: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+    `🦉: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
   );
   assert.equal(NEXT_SLICE_BRAINSTORM_METADATA_SOURCE, 'sowa.next_slice_brainstorm');
   assert.equal(
     buildNextSlicePrompt({ stageId: 'stage-1', sliceId: 'S1', nextSliceId: 'S2' }),
-    'SOWA: slice S1 completed successfully in stage stage-1. Begin brainstorming and deep exploration of next slice S2 from docs/superpowers/stages/stage-1-framing.md, following the SOWA workflow rules.',
+    '🦉: slice S1 completed successfully in stage stage-1. Begin brainstorming and deep exploration of next slice S2 from docs/superpowers/stages/stage-1-framing.md, following the SOWA workflow rules.',
   );
   assert.throws(() => buildNextSlicePrompt(), /stageId/);
   for (const missing of ['stageId', 'sliceId', 'nextSliceId']) {
@@ -1541,15 +1541,15 @@ const registerSkipPending = (h, sessionID = 'session-1') => {
 test('buildAutoExecutePrompt distinguishes skipped compaction and validates planPath', () => {
   assert.equal(
     buildAutoExecutePrompt(PLAN_PATH),
-    `SOWA: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+    `🦉: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
   );
   assert.equal(
     buildAutoExecutePrompt(PLAN_PATH, {}),
-    `SOWA: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+    `🦉: context compaction completed. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
   );
   assert.equal(
     buildAutoExecutePrompt(PLAN_PATH, { compactionSkipped: true }),
-    `SOWA: context compaction was skipped for this small plan. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
+    `🦉: context compaction was skipped for this small plan. Execute the saved plan at ${PLAN_PATH} now, following the SOWA workflow rules.`,
   );
   for (const bad of ['', '   ', null, undefined, 42]) {
     assert.throws(() => buildAutoExecutePrompt(bad), /plan path/);

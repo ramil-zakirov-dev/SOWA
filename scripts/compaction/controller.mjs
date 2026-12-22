@@ -44,7 +44,7 @@ export function buildAutoExecutePrompt(planPath, { compactionSkipped = false } =
   const reason = compactionSkipped
     ? 'context compaction was skipped for this small plan'
     : 'context compaction completed';
-  return `SOWA: ${reason}. Execute the saved plan at ${planPath} now, following the SOWA workflow rules.`;
+  return `🦉: ${reason}. Execute the saved plan at ${planPath} now, following the SOWA workflow rules.`;
 }
 
 export function buildNextSlicePrompt({ stageId, sliceId, nextSliceId } = {}) {
@@ -57,7 +57,7 @@ export function buildNextSlicePrompt({ stageId, sliceId, nextSliceId } = {}) {
   if (!isNonEmptyString(nextSliceId)) {
     throw new Error('buildNextSlicePrompt requires a non-empty nextSliceId');
   }
-  return `SOWA: slice ${sliceId} completed successfully in stage ${stageId}. Begin brainstorming and deep exploration of next slice ${nextSliceId} from docs/superpowers/stages/${stageId}-framing.md, following the SOWA workflow rules.`;
+  return `🦉: slice ${sliceId} completed successfully in stage ${stageId}. Begin brainstorming and deep exploration of next slice ${nextSliceId} from docs/superpowers/stages/${stageId}-framing.md, following the SOWA workflow rules.`;
 }
 
 export function createCompactionController(options = {}) {
