@@ -1,14 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { SliceError } from '../../scripts/slice/errors.mjs';
 import { composeProjectName } from '../../scripts/slice/config.mjs';
 import {
   allocateSandbox,
   buildComposeCommand,
   buildManagedComposeEnv,
+  createDefaultProbePort,
+  probeWindowsPortFree,
+  probeWslPortFree,
   releaseSandboxAllocation,
   startSandbox,
   stopSandbox,
@@ -74,9 +79,20 @@ const assertSliceError = (fn, pattern, code) => {
   });
 };
 
+const assertSliceErrorAsync = async (fn, pattern, code) => {
+  await assert.rejects(fn, (err) => {
+    assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
+    assert.equal(err.name, 'SliceError');
+    assert.equal(typeof err.code, 'string');
+    if (code) assert.equal(err.code, code);
+    if (pattern) assert.match(err.message, pattern);
+    return true;
+  });
+};
+
 const lastOctet = (ip) => Number(ip.split('.')[3]);
 
-test('allocateSandbox deterministically allocates loopback IP and free ports under the global lock', (t) => {
+test('allocateSandbox deterministically allocates loopback IP and free ports under the global lock', async (t) => {
   const mainRoot = makeMainRoot(t);
   const stateHome = makeStateHome(t);
   const lockPath = path.join(stateHome, 'allocations.lock');
@@ -99,7 +115,7 @@ test('allocateSandbox deterministically allocates loopback IP and free ports und
     now: fixedNow,
   });
 
-  const record = allocateSandbox({
+  const record = await allocateSandbox({
     mainRoot,
     sliceId: 'slice-one',
     branch: 'feat/slice-one',
@@ -136,7 +152,7 @@ test('allocateSandbox deterministically allocates loopback IP and free ports und
   assert.deepEqual(entries[0].ports, record.portMap);
 
   const secondHome = makeStateHome(t);
-  const again = allocateSandbox({
+  const again = await allocateSandbox({
     mainRoot,
     sliceId: 'slice-one',
     branch: 'feat/slice-one',
@@ -150,7 +166,7 @@ test('allocateSandbox deterministically allocates loopback IP and free ports und
   assert.equal(again.startedAt, record.startedAt);
 });
 
-test('allocateSandbox rejects a duplicate allocation for the same repository and slice', (t) => {
+test('allocateSandbox rejects a duplicate allocation for the same repository and slice', async (t) => {
   const mainRoot = makeMainRoot(t);
   const stateHome = makeStateHome(t);
   const args = {
@@ -162,18 +178,22 @@ test('allocateSandbox rejects a duplicate allocation for the same repository and
     stateHome,
     deps: freeDeps(),
   };
-  allocateSandbox(args);
-  assertSliceError(() => allocateSandbox(args), /already exists/i, 'SANDBOX_ALLOCATION_EXISTS');
+  await allocateSandbox(args);
+  await assertSliceErrorAsync(
+    async () => allocateSandbox(args),
+    /already exists/i,
+    'SANDBOX_ALLOCATION_EXISTS',
+  );
   assert.equal(Object.keys(readAllocations(stateHome).allocations).length, 1);
   assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
 });
 
-test('two slices get distinct IPs and disjoint ports; release is per-slice and idempotent', (t) => {
+test('two slices get distinct IPs and disjoint ports; release is per-slice and idempotent', async (t) => {
   const mainRoot = makeMainRoot(t);
   const stateHome = makeStateHome(t);
   const deps = freeDeps();
 
-  const alpha = allocateSandbox({
+  const alpha = await allocateSandbox({
     mainRoot,
     sliceId: 'alpha',
     branch: 'feat/alpha',
@@ -182,7 +202,7 @@ test('two slices get distinct IPs and disjoint ports; release is per-slice and i
     stateHome,
     deps,
   });
-  const beta = allocateSandbox({
+  const beta = await allocateSandbox({
     mainRoot,
     sliceId: 'beta',
     branch: 'feat/beta',
@@ -211,7 +231,7 @@ test('two slices get distinct IPs and disjoint ports; release is per-slice and i
   assert.deepEqual(readAllocations(stateHome), { schemaVersion: 1, allocations: {} });
 });
 
-test('releaseSandboxAllocation frees registry coordinates for a later allocation', (t) => {
+test('releaseSandboxAllocation frees registry coordinates for a later allocation', async (t) => {
   const mainRoot = makeMainRoot(t);
   const stateHome = makeStateHome(t);
   const deps = freeDeps();
@@ -225,19 +245,19 @@ test('releaseSandboxAllocation frees registry coordinates for a later allocation
     deps,
   };
 
-  const first = allocateSandbox(args);
+  const first = await allocateSandbox(args);
   releaseSandboxAllocation({ mainRoot, sliceId: 'rollback-slice', stateHome });
   assert.deepEqual(readAllocations(stateHome), { schemaVersion: 1, allocations: {} });
 
-  const second = allocateSandbox(args);
+  const second = await allocateSandbox(args);
   assert.equal(second.ip, first.ip);
   assert.deepEqual(second.portMap, first.portMap);
 });
 
-test('allocateSandbox skips IPs and ports already held in the global registry', (t) => {
+test('allocateSandbox skips IPs and ports already held in the global registry', async (t) => {
   const mainRoot = makeMainRoot(t);
   const baselineHome = makeStateHome(t);
-  const baseline = allocateSandbox({
+  const baseline = await allocateSandbox({
     mainRoot,
     sliceId: 'skip-me',
     branch: 'feat/skip-me',
@@ -258,7 +278,7 @@ test('allocateSandbox skips IPs and ports already held in the global registry', 
     },
   });
 
-  const record = allocateSandbox({
+  const record = await allocateSandbox({
     mainRoot,
     sliceId: 'skip-me',
     branch: 'feat/skip-me',
@@ -275,13 +295,13 @@ test('allocateSandbox skips IPs and ports already held in the global registry', 
   assert.equal(Object.keys(readAllocations(stateHome).allocations).length, 2);
 });
 
-test('allocateSandbox uses injected probes and fails with SliceError on exhaustion', (t) => {
+test('allocateSandbox uses injected probes and fails with SliceError on exhaustion', async (t) => {
   const mainRoot = makeMainRoot(t);
   const stateHome = makeStateHome(t);
 
   let ipCalls = 0;
   let portCalls = 0;
-  const record = allocateSandbox({
+  const record = await allocateSandbox({
     mainRoot,
     sliceId: 'selective-probe',
     branch: 'feat/selective-probe',
@@ -305,8 +325,8 @@ test('allocateSandbox uses injected probes and fails with SliceError on exhausti
   assert.match(record.ip, /^127\.0\.0\.\d+$/);
 
   const exhaustedIpHome = makeStateHome(t);
-  assertSliceError(
-    () =>
+  await assertSliceErrorAsync(
+    async () =>
       allocateSandbox({
         mainRoot,
         sliceId: 'no-ip-slice',
@@ -324,8 +344,8 @@ test('allocateSandbox uses injected probes and fails with SliceError on exhausti
 
   let portProbeCalls = 0;
   const exhaustedPortHome = makeStateHome(t);
-  assertSliceError(
-    () =>
+  await assertSliceErrorAsync(
+    async () =>
       allocateSandbox({
         mainRoot,
         sliceId: 'no-port-slice',
@@ -348,6 +368,269 @@ test('allocateSandbox uses injected probes and fails with SliceError on exhausti
   assert.ok(portProbeCalls > 1000);
   assert.deepEqual(readAllocations(exhaustedPortHome), { schemaVersion: 1, allocations: {} });
   assert.equal(fs.existsSync(path.join(exhaustedPortHome, 'allocations.lock')), false);
+});
+
+test('probeWindowsPortFree checks loopback bind availability without process.execPath', async (t) => {
+  const listen = (port) =>
+    new Promise((resolve, reject) => {
+      const server = net.createServer();
+      server.once('error', reject);
+      server.listen({ host: '127.0.0.1', port, exclusive: true }, () => resolve(server));
+    });
+  const close = (server) =>
+    new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+
+  const occupiedServer = await listen(0);
+  t.after(() => close(occupiedServer));
+  const occupiedPort = occupiedServer.address().port;
+
+  const releasedServer = await listen(0);
+  const freePort = releasedServer.address().port;
+  await close(releasedServer);
+
+  const originalExecPath = Object.getOwnPropertyDescriptor(process, 'execPath');
+  Object.defineProperty(process, 'execPath', {
+    value: path.join(os.tmpdir(), 'sowa-missing-node'),
+    configurable: true,
+    writable: true,
+  });
+  t.after(() => {
+    if (originalExecPath) Object.defineProperty(process, 'execPath', originalExecPath);
+    else delete process.execPath;
+  });
+
+  assert.equal(await probeWindowsPortFree(occupiedPort), false);
+  assert.equal(await probeWindowsPortFree(freePort), true);
+});
+
+test('probeWslPortFree maps spawn exit, error, throw, and timeout to boolean', async () => {
+  const spawnCalls = [];
+  const children = [];
+  const makeSpawn = (behavior) => (command, args, options) => {
+    spawnCalls.push({ command, args, options });
+    const child = new EventEmitter();
+    child.kills = 0;
+    child.kill = () => {
+      child.kills += 1;
+    };
+    children.push(child);
+    queueMicrotask(() => behavior(child));
+    return child;
+  };
+
+  assert.equal(
+    await probeWslPortFree(5432, 'Ubuntu', {
+      spawn: makeSpawn((child) => child.emit('exit', 0)),
+      timeoutMs: 15,
+    }),
+    true,
+  );
+  assert.equal(spawnCalls.length, 1);
+  const [{ command, args, options }] = spawnCalls;
+  assert.equal(command, 'wsl');
+  assert.equal(args[0], '-d');
+  assert.equal(args[1], 'Ubuntu');
+  assert.equal(args[2], '-e');
+  assert.equal(args[3], 'python3');
+  assert.equal(args[4], '-c');
+  assert.match(args[5], /socket/);
+  assert.equal(args[6], '5432');
+  assert.deepEqual(options, { stdio: 'ignore', windowsHide: true });
+  assert.equal(children[0].kills, 0);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(children[0].kills, 0);
+
+  assert.equal(
+    await probeWslPortFree(5432, null, {
+      spawn: makeSpawn((child) => child.emit('exit', 1)),
+      timeoutMs: 15,
+    }),
+    false,
+  );
+  assert.equal(spawnCalls[1].args[0], '-e');
+  assert.equal(children[1].kills, 0);
+
+  assert.equal(
+    await probeWslPortFree(5432, 'Ubuntu', {
+      spawn: makeSpawn((child) => child.emit('error', new Error('spawn wsl ENOENT'))),
+      timeoutMs: 15,
+    }),
+    false,
+  );
+  assert.equal(children[2].kills, 0);
+
+  assert.equal(
+    await probeWslPortFree(5432, 'Ubuntu', {
+      spawn: () => {
+        throw new Error('spawn boom');
+      },
+      timeoutMs: 15,
+    }),
+    false,
+  );
+
+  const started = Date.now();
+  const timeoutChildIndex = children.length;
+  assert.equal(
+    await probeWslPortFree(5432, 'Ubuntu', {
+      spawn: makeSpawn(() => {}),
+      timeoutMs: 20,
+    }),
+    false,
+  );
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(children[timeoutChildIndex].kills, 1);
+});
+
+test('createDefaultProbePort skips WSL probe when Windows probe is busy', async () => {
+  const windowsCalls = [];
+  const wslCalls = [];
+  const busyProbe = createDefaultProbePort('Ubuntu', {
+    probeWindows: async (port) => {
+      windowsCalls.push(port);
+      return false;
+    },
+    probeWsl: async (port) => {
+      wslCalls.push(port);
+      return true;
+    },
+  });
+  assert.equal(await busyProbe(5432), false);
+  assert.deepEqual(windowsCalls, [5432]);
+  assert.deepEqual(wslCalls, []);
+
+  const windowsCallsTwo = [];
+  const wslCallsTwo = [];
+  const freeProbe = createDefaultProbePort('Ubuntu', {
+    probeWindows: async (port) => {
+      windowsCallsTwo.push(port);
+      return true;
+    },
+    probeWsl: async (port) => {
+      wslCallsTwo.push(port);
+      return 'yes';
+    },
+  });
+  assert.equal(await freeProbe(6379), true);
+  assert.deepEqual(windowsCallsTwo, [6379]);
+  assert.deepEqual(wslCallsTwo, [6379]);
+});
+
+test('allocateSandbox wraps sync throw and rejected Promise from probes as SANDBOX_PROBE_FAILED', async (t) => {
+  const cases = [
+    {
+      sliceId: 'probe-fail-ip-sync',
+      overrides: {
+        probeIp: () => {
+          throw new Error('ip boom');
+        },
+      },
+      pattern: /Loopback IP probe failed: ip boom/,
+      expectedError: 'ip boom',
+      coordinate: 'ip',
+    },
+    {
+      sliceId: 'probe-fail-ip-async',
+      overrides: {
+        probeIp: async () => {
+          throw new Error('ip boom');
+        },
+      },
+      pattern: /Loopback IP probe failed: ip boom/,
+      expectedError: 'ip boom',
+      coordinate: 'ip',
+    },
+    {
+      sliceId: 'probe-fail-port-sync',
+      overrides: {
+        probePort: () => {
+          throw new Error('port boom');
+        },
+      },
+      pattern: /TCP port probe failed: port boom/,
+      expectedError: 'port boom',
+      coordinate: 'port',
+    },
+    {
+      sliceId: 'probe-fail-port-async',
+      overrides: {
+        probePort: async () => {
+          throw new Error('port boom');
+        },
+      },
+      pattern: /TCP port probe failed: port boom/,
+      expectedError: 'port boom',
+      coordinate: 'port',
+    },
+  ];
+
+  for (const testCase of cases) {
+    const mainRoot = makeMainRoot(t);
+    const stateHome = makeStateHome(t);
+    await assert.rejects(
+      async () =>
+        allocateSandbox({
+          mainRoot,
+          sliceId: testCase.sliceId,
+          branch: `feat/${testCase.sliceId}`,
+          config: makeConfig(),
+          logicalPorts: [5432],
+          stateHome,
+          deps: freeDeps(testCase.overrides),
+        }),
+      (err) => {
+        assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
+        assert.equal(err.code, 'SANDBOX_PROBE_FAILED');
+        assert.match(err.message, testCase.pattern);
+        assert.equal(err.details.error, testCase.expectedError);
+        assert.equal(err.details.sliceId, testCase.sliceId);
+        if (testCase.coordinate === 'ip') {
+          assert.match(err.details.ip, /^127\.0\.0\.\d+$/);
+        } else {
+          assert.ok(Number.isInteger(err.details.port));
+          assert.equal(err.details.logicalPort, 5432);
+        }
+        return true;
+      },
+    );
+    assert.deepEqual(readAllocations(stateHome), { schemaVersion: 1, allocations: {} });
+    assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
+  }
+});
+
+test('allocateSandbox awaits async injected probes', async (t) => {
+  const mainRoot = makeMainRoot(t);
+  const stateHome = makeStateHome(t);
+  const ipCalls = [];
+  const portCalls = [];
+  const record = await allocateSandbox({
+    mainRoot,
+    sliceId: 'async-probe',
+    branch: 'feat/async-probe',
+    config: makeConfig(),
+    logicalPorts: [5432, 6379],
+    stateHome,
+    deps: {
+      probeIp: async (ip) => {
+        ipCalls.push(ip);
+        return true;
+      },
+      probePort: async (port) => {
+        portCalls.push(port);
+        return true;
+      },
+      now: fixedNow,
+    },
+  });
+
+  assert.match(record.ip, /^127\.0\.0\.\d+$/);
+  assert.deepEqual(ipCalls, [record.ip]);
+  assert.ok(portCalls.includes(record.portMap[5432]));
+  assert.ok(portCalls.includes(record.portMap[6379]));
+  assert.notEqual(record.portMap[5432], record.portMap[6379]);
+  assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
 });
 
 test('buildManagedComposeEnv emits explicit managed variables without LOOPBACK_IP or inherited env', (t) => {
@@ -799,10 +1082,10 @@ test('stopSandbox uses down -v only for volumes and down for containers', () => 
   );
 });
 
-test('allocateSandbox stores derivedComposeFile when provided and omits it otherwise', (t) => {
+test('allocateSandbox stores derivedComposeFile when provided and omits it otherwise', async (t) => {
   const mainRoot = makeMainRoot(t);
   const derivedComposeFile = 'infra/.sowa-compose.generated.yml';
-  const record = allocateSandbox({
+  const record = await allocateSandbox({
     mainRoot,
     sliceId: 'derived-slice',
     branch: 'feat/derived-slice',
@@ -817,7 +1100,7 @@ test('allocateSandbox stores derivedComposeFile when provided and omits it other
   assert.equal(record.derivedComposeFile, derivedComposeFile);
   assert.equal(Object.hasOwn(record, 'derivedComposeFile'), true);
 
-  const plain = allocateSandbox({
+  const plain = await allocateSandbox({
     mainRoot,
     sliceId: 'plain-slice',
     branch: 'feat/plain-slice',
@@ -828,7 +1111,7 @@ test('allocateSandbox stores derivedComposeFile when provided and omits it other
   });
   assert.equal(Object.hasOwn(plain, 'derivedComposeFile'), false);
 
-  const explicitUndefined = allocateSandbox({
+  const explicitUndefined = await allocateSandbox({
     mainRoot,
     sliceId: 'undefined-slice',
     branch: 'feat/undefined-slice',

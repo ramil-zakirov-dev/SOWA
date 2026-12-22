@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { SliceError } from './errors.mjs';
 import { composeProjectName, repoHash } from './config.mjs';
 import { readAllocations, withGlobalAllocationLock, writeAllocations } from './state.mjs';
@@ -15,6 +16,8 @@ const PORT_RANGE_END = 65535;
 const PORT_RANGE_SIZE = PORT_RANGE_END - PORT_RANGE_START + 1;
 const HEALTH_POLL_INTERVAL_MS = 500;
 const MAX_BUFFER = 16 * 1024 * 1024;
+const WINDOWS_PORT_PROBE_TIMEOUT_MS = 5000;
+const WSL_PORT_PROBE_TIMEOUT_MS = 10000;
 const DEFAULT_COMPOSE_FILE = 'docker-compose.yml';
 const DEFAULT_HEALTH_TIMEOUT = 60;
 
@@ -241,32 +244,74 @@ const executeCompose = ({
   return result;
 };
 
-const probeWindowsPortFree = (port) => {
-  const script =
-    "const net=require('node:net');const server=net.createServer();server.once('error',()=>process.exit(1));server.listen({host:'127.0.0.1',port:Number(process.argv[1]),exclusive:true},()=>server.close(()=>process.exit(0)));";
-  const result = spawnSync(process.execPath, ['-e', script, String(port)], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 5000,
+export const probeWindowsPortFree = (port) =>
+  new Promise((resolve) => {
+    const server = net.createServer();
+    let settled = false;
+    const finish = (free) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!server.listening) {
+        resolve(free);
+        return;
+      }
+      server.close(() => resolve(free));
+    };
+    const timer = setTimeout(() => finish(false), WINDOWS_PORT_PROBE_TIMEOUT_MS);
+    server.once('error', () => finish(false));
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => finish(true));
   });
-  return !result.error && result.status === 0;
-};
 
-const probeWslPortFree = (port, wslDistro) => {
-  const script = "import socket,sys;s=socket.socket();s.bind(('127.0.0.1',int(sys.argv[1])));s.close()";
+export const probeWslPortFree = (port, wslDistro, options = {}) => {
+  const spawnFn = options.spawn ?? spawn;
+  const timeoutMs = options.timeoutMs ?? WSL_PORT_PROBE_TIMEOUT_MS;
+  const script =
+    "import socket,sys;s=socket.socket();s.bind(('127.0.0.1',int(sys.argv[1])));s.close()";
   const args = [];
   if (wslDistro) args.push('-d', wslDistro);
   args.push('-e', 'python3', '-c', script, String(port));
-  const result = spawnSync('wsl', args, {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 10000,
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    let child = null;
+    const finish = (free) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      resolve(free);
+    };
+    try {
+      child = spawnFn('wsl', args, { stdio: 'ignore', windowsHide: true });
+    } catch {
+      finish(false);
+      return;
+    }
+    if (!child || typeof child.once !== 'function') {
+      finish(false);
+      return;
+    }
+    timer = setTimeout(() => {
+      try {
+        if (typeof child.kill === 'function') child.kill();
+      } catch {
+        // Best-effort termination of a timed-out probe.
+      }
+      finish(false);
+    }, timeoutMs);
+    child.once('error', () => finish(false));
+    child.once('exit', (code) => finish(code === 0));
   });
-  return !result.error && result.status === 0;
 };
 
-const createDefaultProbePort = (wslDistro) => (port) =>
-  probeWindowsPortFree(port) && probeWslPortFree(port, wslDistro);
+export const createDefaultProbePort = (wslDistro, deps = {}) => {
+  const probeWindows = deps.probeWindows ?? probeWindowsPortFree;
+  const probeWsl = deps.probeWsl ?? ((port) => probeWslPortFree(port, wslDistro, deps));
+  return async (port) => {
+    if (!(await probeWindows(port))) return false;
+    return Boolean(await probeWsl(port));
+  };
+};
 
 export function buildManagedComposeEnv({ projectName, portMap } = {}) {
   if (typeof projectName !== 'string' || !PROJECT_NAME_PATTERN.test(projectName)) {
@@ -443,13 +488,14 @@ const collectUsedPorts = (allocations) => {
   return used;
 };
 
-const callProbe = (probe, args, message, details) => {
+const callProbe = async (probe, args, message, details) => {
   try {
-    return Boolean(probe(...args));
+    return Boolean(await probe(...args));
   } catch (err) {
-    throw new SliceError(`${message}: ${err.message}`, {
+    const error = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`${message}: ${error}`, {
       code: 'SANDBOX_PROBE_FAILED',
-      details: { ...details, error: err.message },
+      details: { ...details, error },
     });
   }
 };
@@ -459,13 +505,18 @@ const deriveIpOffset = (sliceId) => {
   return digest.readUInt32BE(0) % IP_SPACE_SIZE;
 };
 
-const selectIp = ({ sliceId, usedIps, probeIp }) => {
+const selectIp = async ({ sliceId, usedIps, probeIp }) => {
   const start = deriveIpOffset(sliceId);
   for (let index = 0; index < IP_SPACE_SIZE; index += 1) {
     const octet = IP_OCTET_START + ((start + index) % IP_SPACE_SIZE);
     const candidate = `127.0.0.${octet}`;
     if (usedIps.has(candidate)) continue;
-    if (!callProbe(probeIp, [candidate, sliceId], 'Loopback IP probe failed', { ip: candidate })) {
+    if (
+      !(await callProbe(probeIp, [candidate, sliceId], 'Loopback IP probe failed', {
+        ip: candidate,
+        sliceId,
+      }))
+    ) {
       continue;
     }
     return candidate;
@@ -484,16 +535,18 @@ const derivePortOffset = (sliceId, logicalPort) => {
   return digest.readUInt32BE(0) % PORT_RANGE_SIZE;
 };
 
-const selectPort = ({ sliceId, logicalPort, usedPorts, probePort }) => {
+const selectPort = async ({ sliceId, logicalPort, usedPorts, probePort }) => {
   const start = derivePortOffset(sliceId, logicalPort);
   for (let index = 0; index < PORT_RANGE_SIZE; index += 1) {
     const port = PORT_RANGE_START + ((start + index) % PORT_RANGE_SIZE);
     if (usedPorts.has(port)) continue;
-    if (!callProbe(probePort, [port, { sliceId, logicalPort }], 'TCP port probe failed', {
-      port,
-      sliceId,
-      logicalPort,
-    })) {
+    if (
+      !(await callProbe(probePort, [port, { sliceId, logicalPort }], 'TCP port probe failed', {
+        port,
+        sliceId,
+        logicalPort,
+      }))
+    ) {
       continue;
     }
     return port;
@@ -564,7 +617,7 @@ export function allocateSandbox({
   const probePort = options.probePort ?? createDefaultProbePort(wslDistro);
   const nowFn = options.now ?? Date.now;
 
-  return withGlobalAllocationLock(stateHome, () => {
+  return withGlobalAllocationLock(stateHome, async () => {
     const registry = readAllocations(stateHome);
     const allocations = isPlainObject(registry.allocations) ? registry.allocations : {};
     if (Object.prototype.hasOwnProperty.call(allocations, key)) {
@@ -576,10 +629,10 @@ export function allocateSandbox({
 
     const usedIps = collectUsedIps(allocations);
     const usedPorts = collectUsedPorts(allocations);
-    const ip = selectIp({ sliceId, usedIps, probeIp });
+    const ip = await selectIp({ sliceId, usedIps, probeIp });
     const portMap = {};
     for (const logicalPort of ports) {
-      const hostPort = selectPort({ sliceId, logicalPort, usedPorts, probePort });
+      const hostPort = await selectPort({ sliceId, logicalPort, usedPorts, probePort });
       usedPorts.add(hostPort);
       portMap[String(logicalPort)] = hostPort;
     }
