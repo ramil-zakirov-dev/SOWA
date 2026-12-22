@@ -39,3 +39,10 @@ zero runtime dependencies (`package.json`, `README.md`).
 - integration/E2E: none — unit tests mock the OpenCode V2 host; live host
   registration is manual (`README.md`, `tests/plugin.test.mjs`).
 - CI: none — no CI workflow or configuration in repository.
+
+## GitHub Issues
+
+After finishing work on a GitHub issue and pushing that work, always update the
+issue to match reality: add a comment with a brief summary and links to the
+pushed commit(s) or PR, and close the issue or update its labels/state if work
+remains.
