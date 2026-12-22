@@ -3,6 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { SliceError } from './errors.mjs';
+import { analyzeComposeServices, evaluateComposeImagePolicy } from './compose.mjs';
 import { composeProjectName, repoHash } from './config.mjs';
 import { readAllocations, withGlobalAllocationLock, writeAllocations } from './state.mjs';
 
@@ -115,6 +116,17 @@ const readPreStart = (sandbox) => {
     CONTROL_CHARACTER_PATTERN.test(value)
   ) {
     throw new SliceError('sandbox.preStart must be a non-empty single-line string or null', {
+      code: 'SANDBOX_INVALID_CONFIG',
+    });
+  }
+  return value;
+};
+
+const readAllowMutableImages = (sandbox) => {
+  const value = sandbox.allowMutableImages;
+  if (value === undefined) return false;
+  if (typeof value !== 'boolean') {
+    throw new SliceError('sandbox.allowMutableImages must be a boolean', {
       code: 'SANDBOX_INVALID_CONFIG',
     });
   }
@@ -404,6 +416,37 @@ export function wslPath(winPath) {
   return rest ? `/mnt/${drive}${rest}` : `/mnt/${drive}`;
 }
 
+const resolveComposeFile = ({ sandboxRecord, sandbox }) => {
+  if (sandboxRecord !== undefined && sandboxRecord !== null) {
+    if (!isPlainObject(sandboxRecord)) {
+      throw new SliceError('sandboxRecord must be an object', {
+        code: 'SANDBOX_INVALID_RECORD',
+      });
+    }
+    if (sandboxRecord.derivedComposeFile !== undefined) {
+      return {
+        composeFile: assertRepoRelativePath(sandboxRecord.derivedComposeFile, {
+          name: 'sandboxRecord.derivedComposeFile',
+          code: 'SANDBOX_INVALID_RECORD',
+          details: { field: 'derivedComposeFile' },
+        }),
+        source: 'record',
+      };
+    }
+    if (sandboxRecord.composeFile !== undefined) {
+      return {
+        composeFile: assertRepoRelativePath(sandboxRecord.composeFile, {
+          name: 'sandboxRecord.composeFile',
+          code: 'SANDBOX_INVALID_RECORD',
+          details: { field: 'composeFile' },
+        }),
+        source: 'record',
+      };
+    }
+  }
+  return { composeFile: readComposeFile(sandbox), source: 'config' };
+};
+
 export function buildComposeCommand({
   sandboxRecord,
   config,
@@ -414,28 +457,7 @@ export function buildComposeCommand({
 } = {}) {
   const sandbox = getSandboxConfig(config, 'buildComposeCommand');
   const wslDistro = readWslDistro(sandbox);
-  let composeFile = null;
-  if (sandboxRecord !== undefined && sandboxRecord !== null) {
-    if (!isPlainObject(sandboxRecord)) {
-      throw new SliceError('sandboxRecord must be an object', {
-        code: 'SANDBOX_INVALID_RECORD',
-      });
-    }
-    if (sandboxRecord.derivedComposeFile !== undefined) {
-      composeFile = assertRepoRelativePath(sandboxRecord.derivedComposeFile, {
-        name: 'sandboxRecord.derivedComposeFile',
-        code: 'SANDBOX_INVALID_RECORD',
-        details: { field: 'derivedComposeFile' },
-      });
-    } else if (sandboxRecord.composeFile !== undefined) {
-      composeFile = assertRepoRelativePath(sandboxRecord.composeFile, {
-        name: 'sandboxRecord.composeFile',
-        code: 'SANDBOX_INVALID_RECORD',
-        details: { field: 'composeFile' },
-      });
-    }
-  }
-  if (composeFile === null) composeFile = readComposeFile(sandbox);
+  const { composeFile } = resolveComposeFile({ sandboxRecord, sandbox });
   const managed = buildManagedComposeEnv({ projectName, portMap });
   assertString(worktreePath, 'buildComposeCommand requires a worktree path');
 
@@ -960,7 +982,20 @@ const runPreStartHook = ({ sandboxRecord, command, args, spawnFn }) => {
   return result;
 };
 
-export function startSandbox({ sandboxRecord, config, worktreePath, deps } = {}) {
+const formatPolicyEntry = (entry) =>
+  `service "${entry.service}" uses image "${entry.image}" (${entry.reason})`;
+
+const formatPolicyViolationMessage = ({ sliceId, violations }) =>
+  `Sandbox image policy violation for slice "${sliceId}": ${violations
+    .map(formatPolicyEntry)
+    .join('; ')}. Configure sandbox.pre_start, pin each image to a digest (image@sha256:<64 hex> or image@sha512:<128 hex>), or set sandbox.allow_mutable_images: true.`;
+
+const formatPolicyWarning = ({ sliceId, entry }) =>
+  `Sandbox image policy warning for slice "${sliceId}": ${formatPolicyEntry(
+    entry,
+  )}. Configure sandbox.pre_start or pin the image to a digest.`;
+
+export function startSandbox({ sandboxRecord, config, worktreePath, deps, onWarning } = {}) {
   if (!isPlainObject(sandboxRecord)) {
     throw new SliceError('startSandbox requires a sandbox record', {
       code: 'SANDBOX_INVALID_ARGS',
@@ -968,6 +1003,12 @@ export function startSandbox({ sandboxRecord, config, worktreePath, deps } = {})
   }
   const sandbox = getSandboxConfig(config, 'startSandbox');
   const preStart = readPreStart(sandbox);
+  const allowMutableImages = readAllowMutableImages(sandbox);
+  if (onWarning !== undefined && typeof onWarning !== 'function') {
+    throw new SliceError('startSandbox onWarning must be a function', {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
   const options = normalizeDeps(deps);
   const spawnFn = options.spawn ?? defaultSpawn;
   assertString(worktreePath, 'startSandbox requires a worktree path');
@@ -975,6 +1016,45 @@ export function startSandbox({ sandboxRecord, config, worktreePath, deps } = {})
     projectName: sandboxRecord.projectName,
     portMap: sandboxRecord.portMap,
   });
+  const resolvedCompose = resolveComposeFile({ sandboxRecord, sandbox });
+  const composeFile =
+    resolvedCompose.source === 'config'
+      ? assertRepoRelativePath(resolvedCompose.composeFile, {
+          name: 'sandbox.composeFile',
+          code: 'SANDBOX_INVALID_CONFIG',
+          details: { field: 'composeFile' },
+        })
+      : resolvedCompose.composeFile;
+
+  const sliceId = sandboxRecord.sliceId ?? '';
+  const { services } = analyzeComposeServices({ root: worktreePath, composeFile });
+  const policy = evaluateComposeImagePolicy({
+    services,
+    hasPreStartHook: preStart !== null,
+    allowMutableImages,
+  });
+  if (policy.violations.length > 0) {
+    throw new SliceError(
+      formatPolicyViolationMessage({ sliceId, violations: policy.violations }),
+      {
+        code: 'SANDBOX_IMAGE_POLICY_VIOLATION',
+        details: {
+          sliceId,
+          projectName: sandboxRecord.projectName,
+          composeFile,
+          violations: policy.violations,
+        },
+      },
+    );
+  }
+  for (const entry of policy.warnings) {
+    const warning = formatPolicyWarning({ sliceId, entry });
+    if (onWarning !== undefined) {
+      onWarning(warning);
+    } else {
+      console.warn(`Warning: ${warning}`);
+    }
+  }
   if (preStart !== null) {
     const args = buildHookArgs({ sandboxRecord, sandbox, worktreePath, preStart });
     runPreStartHook({ sandboxRecord, command: 'wsl', args, spawnFn });

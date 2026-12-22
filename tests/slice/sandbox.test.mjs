@@ -1008,7 +1008,8 @@ test('buildComposeCommand builds explicit WSL podman compose invocation', () => 
   );
 });
 
-test('startSandbox runs compose up -d and updates stack status on success', () => {
+test('startSandbox runs compose up -d and updates stack status on success', (t) => {
+  const { worktreePath } = makeWorktree(t);
   const calls = [];
   const spawn = (command, args, options) => {
     calls.push({ command, args, options });
@@ -1019,7 +1020,7 @@ test('startSandbox runs compose up -d and updates stack status on success', () =
   const updated = startSandbox({
     sandboxRecord: record,
     config: makeConfig(),
-    worktreePath: 'C:\\repo\\.worktrees\\slice-one',
+    worktreePath,
     deps: { spawn },
   });
 
@@ -1040,10 +1041,11 @@ test('startSandbox runs compose up -d and updates stack status on success', () =
   assert.ok(args.includes(`COMPOSE_PROJECT_NAME=${record.projectName}`));
   assert.ok(args.includes('SOWA_HOST_PORT_5432=55432'));
   assert.ok(args.includes('--cd'));
-  assert.equal(args[args.indexOf('--cd') + 1], 'C:\\repo\\.worktrees\\slice-one');
+  assert.equal(args[args.indexOf('--cd') + 1], worktreePath);
 });
 
-test('startSandbox surfaces compose failures and spawn errors with stderr context', () => {
+test('startSandbox surfaces compose failures and spawn errors with stderr context', (t) => {
+  const { worktreePath } = makeWorktree(t);
   const record = makeRecord({ stackStatus: 'starting' });
 
   assertSliceError(
@@ -1051,7 +1053,7 @@ test('startSandbox surfaces compose failures and spawn errors with stderr contex
       startSandbox({
         sandboxRecord: record,
         config: makeConfig(),
-        worktreePath: 'C:\\repo\\wt',
+        worktreePath,
         deps: {
           spawn: () => ({
             status: 125,
@@ -1069,7 +1071,7 @@ test('startSandbox surfaces compose failures and spawn errors with stderr contex
       startSandbox({
         sandboxRecord: record,
         config: makeConfig(),
-        worktreePath: 'C:\\repo\\wt',
+        worktreePath,
         deps: {
           spawn: () => ({ error: new Error('spawn wsl ENOENT'), status: null }),
         },
@@ -1408,6 +1410,605 @@ test('startSandbox rejects invalid preStart config and skips hook when absent', 
   assert.ok(calls[0].args.includes('up'));
   assert.ok(calls[0].args.includes('-d'));
   assert.ok(calls[0].args.indexOf('up') < calls[0].args.indexOf('-d'));
+});
+
+test('startSandbox rejects mutable latest/untagged images before any spawn', (t) => {
+  const cases = [
+    {
+      label: 'latest tag',
+      composeLines: ['services:', '  app:', '    image: app:latest'],
+      image: 'app:latest',
+      kind: 'latest',
+      reason: 'latest tag',
+    },
+    {
+      label: 'untagged image',
+      composeLines: ['services:', '  app:', '    image: worker'],
+      image: 'worker',
+      kind: 'untagged',
+      reason: 'untagged image (implicit latest)',
+    },
+    {
+      label: 'dynamic image',
+      composeLines: ['services:', '  app:', '    image: "${APP_IMAGE}"'],
+      image: '${APP_IMAGE}',
+      kind: 'unclassifiable',
+      reason: 'unclassifiable image expression',
+    },
+    {
+      label: 'unsupported image',
+      composeLines: ['services:', '  app:', '    image: { name: app }'],
+      image: '{ name: app }',
+      kind: 'unclassifiable',
+      reason: 'unclassifiable image expression',
+    },
+    {
+      label: 'build with latest tag',
+      composeLines: ['services:', '  app:', '    build: .', '    image: app:latest'],
+      image: 'app:latest',
+      kind: 'latest',
+      reason: 'latest tag',
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { worktreePath } = makeWorktree(t, testCase.composeLines);
+    const record = makeRecord();
+    let spawnCalls = 0;
+
+    assert.throws(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: makeConfig({ env: { DB_PASS: 'super-secret' } }),
+          worktreePath,
+          deps: {
+            spawn: () => {
+              spawnCalls += 1;
+              return { status: 0, stdout: '', stderr: '' };
+            },
+          },
+        }),
+      (err) => {
+        assert.ok(err instanceof SliceError, testCase.label);
+        assert.equal(err.name, 'SliceError', testCase.label);
+        assert.equal(err.code, 'SANDBOX_IMAGE_POLICY_VIOLATION', testCase.label);
+        assert.match(err.message, /sandbox\.pre_start/, testCase.label);
+        assert.match(err.message, /sandbox\.allow_mutable_images/, testCase.label);
+        assert.match(err.message, /digest/i, testCase.label);
+        assert.ok(err.message.includes('slice-one'), testCase.label);
+        assert.ok(err.message.includes('app'), testCase.label);
+        assert.ok(err.message.includes(testCase.image), testCase.label);
+        assert.equal(err.message.includes('super-secret'), false, testCase.label);
+        assert.deepEqual(
+          err.details,
+          {
+            sliceId: 'slice-one',
+            projectName: record.projectName,
+            composeFile: 'docker-compose.yml',
+            violations: [
+              {
+                service: 'app',
+                image: testCase.image,
+                kind: testCase.kind,
+                reason: testCase.reason,
+              },
+            ],
+          },
+          testCase.label,
+        );
+        assert.equal(JSON.stringify(err.details).includes('super-secret'), false, testCase.label);
+        return true;
+      },
+    );
+    assert.equal(spawnCalls, 0, testCase.label);
+  }
+});
+
+test('startSandbox pre_start exempts image policy and runs hook before compose', (t) => {
+  const { worktreePath } = makeWorktree(t, [
+    'services:',
+    '  app:',
+    '    image: app:latest',
+  ]);
+  const calls = [];
+  const warnings = [];
+  const spawn = (command, args) => {
+    calls.push({ command, args });
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const record = makeRecord();
+
+  const updated = startSandbox({
+    sandboxRecord: record,
+    config: makeConfig({ preStart: 'make build' }),
+    worktreePath,
+    deps: { spawn },
+    onWarning: (warning) => warnings.push(warning),
+  });
+
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 3);
+  assert.ok(calls[0].args.includes('sh'));
+  assert.ok(calls[1].args.includes('down'));
+  assert.ok(calls[2].args.includes('up'));
+  assert.deepEqual(warnings, []);
+});
+
+test('startSandbox accepts sha256 and sha512 digest pins without warnings', (t) => {
+  const images = [
+    `app:latest@sha256:${'aB'.repeat(32)}`,
+    `app@sha512:${'cD'.repeat(64)}`,
+  ];
+
+  for (const image of images) {
+    const { worktreePath } = makeWorktree(t, [
+      'services:',
+      '  app:',
+      `    image: ${image}`,
+    ]);
+    const calls = [];
+    const warnings = [];
+    const spawn = (command, args) => {
+      calls.push({ command, args });
+      return { status: 0, stdout: '', stderr: '' };
+    };
+
+    const updated = startSandbox({
+      sandboxRecord: makeRecord(),
+      config: makeConfig(),
+      worktreePath,
+      deps: { spawn },
+      onWarning: (warning) => warnings.push(warning),
+    });
+
+    assert.equal(updated.stackStatus, 'running');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].args.includes('up'));
+    assert.deepEqual(warnings, []);
+  }
+});
+
+test('startSandbox warns for other mutable tags and starts without attaching warnings', (t) => {
+  const { worktreePath } = makeWorktree(t, [
+    'services:',
+    '  app:',
+    '    image: postgres:16',
+  ]);
+  const calls = [];
+  const warnings = [];
+  const spawn = (command, args) => {
+    calls.push({ command, args });
+    return { status: 0, stdout: '', stderr: '' };
+  };
+
+  const updated = startSandbox({
+    sandboxRecord: makeRecord(),
+    config: makeConfig(),
+    worktreePath,
+    deps: { spawn },
+    onWarning: (warning) => warnings.push(warning),
+  });
+
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].args.includes('up'));
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('slice-one'));
+  assert.ok(warnings[0].includes('app'));
+  assert.ok(warnings[0].includes('postgres:16'));
+  assert.ok(warnings[0].includes('mutable tag'));
+  assert.ok(warnings[0].includes('sandbox.pre_start'));
+  assert.match(warnings[0], /digest/i);
+  assert.equal(Object.hasOwn(updated, 'warnings'), false);
+});
+
+test('startSandbox allowMutableImages downgrades fail-closed image cases to warnings', (t) => {
+  const { worktreePath } = makeWorktree(t, [
+    'services:',
+    '  app:',
+    '    image: app:latest',
+  ]);
+  const calls = [];
+  const warnings = [];
+  const spawn = (command, args) => {
+    calls.push({ command, args });
+    return { status: 0, stdout: '', stderr: '' };
+  };
+
+  const updated = startSandbox({
+    sandboxRecord: makeRecord(),
+    config: makeConfig({ allowMutableImages: true }),
+    worktreePath,
+    deps: { spawn },
+    onWarning: (warning) => warnings.push(warning),
+  });
+
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].args.includes('up'));
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('app:latest'));
+  assert.ok(warnings[0].includes('latest tag'));
+});
+
+test('startSandbox propagates onWarning callback errors before compose spawn', (t) => {
+  const { worktreePath } = makeWorktree(t, [
+    'services:',
+    '  app:',
+    '    image: postgres:16',
+  ]);
+  const calls = [];
+
+  assert.throws(
+    () =>
+      startSandbox({
+        sandboxRecord: makeRecord(),
+        config: makeConfig(),
+        worktreePath,
+        deps: {
+          spawn: (command, args) => {
+            calls.push({ command, args });
+            return { status: 0, stdout: '', stderr: '' };
+          },
+        },
+        onWarning: () => {
+          throw new Error('callback boom');
+        },
+      }),
+    /callback boom/,
+  );
+  assert.equal(calls.length, 0);
+});
+
+test('startSandbox falls back to console.warn when onWarning is omitted', (t) => {
+  const { worktreePath } = makeWorktree(t, [
+    'services:',
+    '  app:',
+    '    image: postgres:16',
+  ]);
+  const originalWarn = console.warn;
+  const warnCalls = [];
+  console.warn = (...args) => {
+    warnCalls.push(args);
+  };
+  t.after(() => {
+    console.warn = originalWarn;
+  });
+  const calls = [];
+
+  const updated = startSandbox({
+    sandboxRecord: makeRecord(),
+    config: makeConfig(),
+    worktreePath,
+    deps: {
+      spawn: (command, args) => {
+        calls.push({ command, args });
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    },
+  });
+
+  assert.equal(updated.stackStatus, 'running');
+  assert.equal(calls.length, 1);
+  assert.equal(warnCalls.length, 1);
+  assert.equal(typeof warnCalls[0][0], 'string');
+  assert.ok(warnCalls[0][0].startsWith('Warning: '));
+  assert.ok(warnCalls[0][0].includes('app'));
+  assert.ok(warnCalls[0][0].includes('postgres:16'));
+});
+
+test('startSandbox validates onWarning and preserves validation precedence before image policy', (t) => {
+  const latestCompose = ['services:', '  app:', '    image: app:latest'];
+  const baseConfig = makeConfig();
+  const record = makeRecord();
+  let spawnCalls = 0;
+  const spawn = () => {
+    spawnCalls += 1;
+    return { status: 0, stdout: '', stderr: '' };
+  };
+
+  {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: baseConfig,
+          worktreePath,
+          deps: { spawn },
+          onWarning: 'nope',
+        }),
+      /onWarning/,
+      'SANDBOX_INVALID_ARGS',
+    );
+  }
+
+  for (const derivedComposeFile of ['../evil.yml', null]) {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord({ derivedComposeFile }),
+          config: baseConfig,
+          worktreePath,
+          deps: { spawn },
+        }),
+      /derivedComposeFile/,
+      'SANDBOX_INVALID_RECORD',
+    );
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord({ projectName: 'bad project' }),
+          config: baseConfig,
+          worktreePath,
+          deps: { spawn },
+        }),
+      /project name/i,
+      'SANDBOX_INVALID_PROJECT_NAME',
+    );
+  }
+
+  for (const portMap of [null, { 5432: '55432' }, { 5432: 70000 }, { abc: 55432 }]) {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord({ portMap }),
+          config: baseConfig,
+          worktreePath,
+          deps: { spawn },
+        }),
+      /port/i,
+      'SANDBOX_INVALID_PORT_MAP',
+    );
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: baseConfig,
+          worktreePath: '',
+          deps: { spawn },
+        }),
+      /worktree path/,
+      'SANDBOX_INVALID_ARGS',
+    );
+    assert.ok(worktreePath.length > 0);
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: makeConfig({ allowMutableImages: 'yes' }),
+          worktreePath,
+          deps: { spawn },
+        }),
+      /allowMutableImages/,
+      'SANDBOX_INVALID_CONFIG',
+    );
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, latestCompose);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord({ composeFile: undefined }),
+          config: makeConfig({ composeFile: '' }),
+          worktreePath,
+          deps: { spawn },
+        }),
+      /composeFile/,
+      'SANDBOX_INVALID_CONFIG',
+    );
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, null);
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: baseConfig,
+          worktreePath,
+          deps: { spawn },
+        }),
+      /docker-compose\.yml/,
+      'COMPOSE_FILE_MISSING',
+    );
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, 'services:\n\tapp:\n\t\timage: app:latest');
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: record,
+          config: baseConfig,
+          worktreePath,
+          deps: { spawn },
+        }),
+      /Compose file/,
+      'COMPOSE_UNSUPPORTED_SYNTAX',
+    );
+  }
+
+  assert.equal(spawnCalls, 0);
+});
+
+test('startSandbox analyzes the effective derived compose ahead of the original compose', (t) => {
+  const derivedComposeFile = 'infra/.sowa-compose.generated.yml';
+  const worktreePath = makeTempDir(t, 'sowa-sandbox-wt-');
+  fs.writeFileSync(
+    path.join(worktreePath, 'docker-compose.yml'),
+    `services:\n  app:\n    image: postgres@sha256:${'a'.repeat(64)}\n`,
+    'utf8',
+  );
+  fs.mkdirSync(path.join(worktreePath, 'infra'), { recursive: true });
+  fs.writeFileSync(
+    path.join(worktreePath, derivedComposeFile),
+    'services:\n  app:\n    image: app:latest\n',
+    'utf8',
+  );
+  const record = makeRecord({ derivedComposeFile });
+  let spawnCalls = 0;
+
+  assert.throws(
+    () =>
+      startSandbox({
+        sandboxRecord: record,
+        config: makeConfig(),
+        worktreePath,
+        deps: {
+          spawn: () => {
+            spawnCalls += 1;
+            return { status: 0, stdout: '', stderr: '' };
+          },
+        },
+      }),
+    (err) => {
+      assert.equal(err.code, 'SANDBOX_IMAGE_POLICY_VIOLATION');
+      assert.deepEqual(err.details, {
+        sliceId: 'slice-one',
+        projectName: record.projectName,
+        composeFile: derivedComposeFile,
+        violations: [
+          {
+            service: 'app',
+            image: 'app:latest',
+            kind: 'latest',
+            reason: 'latest tag',
+          },
+        ],
+      });
+      return true;
+    },
+  );
+  assert.equal(spawnCalls, 0);
+});
+
+test('startSandbox treats missing preStart and allowMutableImages config fields as unset', (t) => {
+  const legacySandbox = makeConfig().sandbox;
+  assert.equal(Object.hasOwn(legacySandbox, 'preStart'), false);
+  assert.equal(Object.hasOwn(legacySandbox, 'allowMutableImages'), false);
+  const config = { worktree: { enabled: true, copy: [] }, sandbox: legacySandbox };
+
+  {
+    const { worktreePath } = makeWorktree(t, [
+      'services:',
+      '  app:',
+      '    image: app:latest',
+    ]);
+    let spawnCalls = 0;
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord(),
+          config,
+          worktreePath,
+          deps: {
+            spawn: () => {
+              spawnCalls += 1;
+              return { status: 0, stdout: '', stderr: '' };
+            },
+          },
+        }),
+      /image policy/i,
+      'SANDBOX_IMAGE_POLICY_VIOLATION',
+    );
+    assert.equal(spawnCalls, 0);
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, [
+      'services:',
+      '  app:',
+      '    image: postgres:16',
+    ]);
+    const calls = [];
+    const warnings = [];
+    const updated = startSandbox({
+      sandboxRecord: makeRecord(),
+      config,
+      worktreePath,
+      deps: {
+        spawn: (command, args) => {
+          calls.push({ command, args });
+          return { status: 0, stdout: '', stderr: '' };
+        },
+      },
+      onWarning: (warning) => warnings.push(warning),
+    });
+    assert.equal(updated.stackStatus, 'running');
+    assert.equal(calls.length, 1);
+    assert.ok(calls[0].args.includes('up'));
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].includes('mutable tag'));
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, [
+      'services:',
+      '  app:',
+      '    image: app:latest',
+    ]);
+    let spawnCalls = 0;
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord({ composeFile: undefined }),
+          config: makeConfig({ composeFile: '../x.yml' }),
+          worktreePath,
+          deps: {
+            spawn: () => {
+              spawnCalls += 1;
+              return { status: 0, stdout: '', stderr: '' };
+            },
+          },
+        }),
+      /composeFile/,
+      'SANDBOX_INVALID_CONFIG',
+    );
+    assert.equal(spawnCalls, 0);
+  }
+
+  {
+    const { worktreePath } = makeWorktree(t, [
+      'services:',
+      '  app:',
+      '    image: app:latest',
+    ]);
+    let spawnCalls = 0;
+    assertSliceError(
+      () =>
+        startSandbox({
+          sandboxRecord: makeRecord({ derivedComposeFile: '../evil.yml' }),
+          config: makeConfig(),
+          worktreePath,
+          deps: {
+            spawn: () => {
+              spawnCalls += 1;
+              return { status: 0, stdout: '', stderr: '' };
+            },
+          },
+        }),
+      /derivedComposeFile/,
+      'SANDBOX_INVALID_RECORD',
+    );
+    assert.equal(spawnCalls, 0);
+  }
 });
 
 test('waitForHealth polls compose ps until stdout reports healthy', () => {
@@ -1871,8 +2472,15 @@ test('buildComposeCommand rejects invalid sandbox record paths with SANDBOX_INVA
   );
 });
 
-test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path from the record', () => {
+test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path from the record', (t) => {
   const derivedComposeFile = 'infra/.sowa-compose.generated.yml';
+  const worktreePath = makeTempDir(t, 'sowa-sandbox-wt-');
+  fs.mkdirSync(path.join(worktreePath, 'infra'), { recursive: true });
+  fs.writeFileSync(
+    path.join(worktreePath, derivedComposeFile),
+    `${DEFAULT_WORKTREE_COMPOSE.join('\n')}\n`,
+    'utf8',
+  );
   const record = makeRecord({
     derivedComposeFile,
     stackStatus: 'starting',
@@ -1887,7 +2495,7 @@ test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path
   const started = startSandbox({
     sandboxRecord: record,
     config: makeConfig({ composeFile: 'ignored/docker-compose.yml' }),
-    worktreePath: 'C:\\repo\\wt',
+    worktreePath,
     deps: { spawn },
   });
   assert.equal(started.stackStatus, 'running');
@@ -1903,7 +2511,7 @@ test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path
   const health = waitForHealth({
     sandboxRecord: { ...started, stackStatus: 'running' },
     config: makeConfig({ healthService: 'postgres', composeFile: 'ignored/docker-compose.yml' }),
-    worktreePath: 'C:\\repo\\wt',
+    worktreePath,
     deps: { spawn },
   });
   assert.equal(health.stackStatus, 'running');
@@ -1915,7 +2523,7 @@ test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path
   const stoppedVolumes = stopSandbox({
     sandboxRecord: health,
     config: makeConfig({ composeFile: 'ignored/docker-compose.yml' }),
-    worktreePath: 'C:\\repo\\wt',
+    worktreePath,
     mode: 'volumes',
     deps: { spawn },
   });
@@ -1929,7 +2537,7 @@ test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path
   const stoppedContainers = stopSandbox({
     sandboxRecord: { ...stoppedVolumes, stackStatus: 'running' },
     config: makeConfig({ composeFile: 'ignored/docker-compose.yml' }),
-    worktreePath: 'C:\\repo\\wt',
+    worktreePath,
     mode: 'containers',
     deps: { spawn },
   });
