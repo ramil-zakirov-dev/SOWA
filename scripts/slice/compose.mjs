@@ -10,6 +10,15 @@ const DECIMAL_PORT_PATTERN = /^[1-9][0-9]{0,4}$/;
 const HOST_PORT_TOKEN =
   /^\$\{SOWA_HOST_PORT_([1-9][0-9]{0,4}):\?([^"{}$\\\x00-\x1f\r\n}]*)\}$/;
 const BLOCK_SCALAR_INDICATOR = /^[|>](?:[+-]?[1-9]?|[1-9][+-]?)$/;
+const IMAGE_DIGEST_PATTERN =
+  /^[^@\s]+@(?:sha256:[0-9a-fA-F]{64}|sha512:[0-9a-fA-F]{128})$/;
+const IMAGE_UNSAFE_CHARACTER = /[\s\x00-\x1f\x7f-\x9f]/;
+const IMAGE_POLICY_REASONS = {
+  latest: 'latest tag',
+  untagged: 'untagged image (implicit latest)',
+  'mutable-tag': 'mutable tag',
+  unclassifiable: 'unclassifiable image expression',
+};
 const DOTENV_KEY =
   /^\s*(?:export\s+)?(?:"([A-Za-z_][A-Za-z0-9_]*)"|'([A-Za-z_][A-Za-z0-9_]*)'|([A-Za-z_][A-Za-z0-9_]*))\s*=/;
 
@@ -522,7 +531,7 @@ const parseServicesBlock = ({ children, composeFile }) => {
       body.push(children[j]);
       j += 1;
     }
-    services.push(parseServiceBody({ body, composeFile }));
+    services.push({ name: mapping.key, ...parseServiceBody({ body, composeFile }) });
     i = j;
   }
 
@@ -530,7 +539,7 @@ const parseServicesBlock = ({ children, composeFile }) => {
 };
 
 const parseServiceBody = ({ body, composeFile }) => {
-  const result = { containerNames: [], portProperties: [] };
+  const result = { containerNames: [], portProperties: [], imageMetadata: null, hasBuild: false };
   if (body.length === 0) return result;
 
   const propertyIndent = body[0].indent;
@@ -591,6 +600,28 @@ const parseServiceBody = ({ body, composeFile }) => {
         );
       }
       result.portProperties.push(parsePortsProperty({ nested, composeFile }));
+    } else if (mapping.key === 'image') {
+      const rawValue = mapping.value.trim();
+      if (
+        nested.length > 0 ||
+        rawValue === '' ||
+        /^[\[{]/.test(rawValue) ||
+        BLOCK_SCALAR_INDICATOR.test(rawValue)
+      ) {
+        result.imageMetadata = { kind: 'unsupported', value: rawValue };
+      } else {
+        const parsed = parseScalarLiteral(rawValue);
+        if (!parsed.valid || parsed.value === '') {
+          result.imageMetadata = { kind: 'unsupported', value: rawValue };
+        } else {
+          result.imageMetadata = {
+            kind: parsed.value.includes('$') ? 'dynamic' : 'literal',
+            value: parsed.value,
+          };
+        }
+      }
+    } else if (mapping.key === 'build') {
+      result.hasBuild = true;
     }
 
     i = j;
@@ -598,6 +629,13 @@ const parseServiceBody = ({ body, composeFile }) => {
 
   return result;
 };
+
+const buildServiceMetadata = (services) =>
+  services.map((service) => ({
+    name: service.name,
+    image: service.imageMetadata,
+    hasBuild: service.hasBuild,
+  }));
 
 const parsePortsProperty = ({ nested, composeFile }) => {
   const items = [];
@@ -1235,9 +1273,9 @@ const scanComposeScalars = ({ records, portEntries, composeFile }) => {
   return [...interpolated].sort();
 };
 
-const analyzeCompose = ({ root, composeFile }) => {
+const analyzeCompose = ({ root, composeFile, allowGenerated = false }) => {
   const normalizedCompose = normalizeComposePath(composeFile);
-  const derivedRel = deriveComposePath(composeFile);
+  const derivedRel = allowGenerated ? null : deriveComposePath(composeFile);
   const rootAbs = path.resolve(root);
   const composeAbs = path.resolve(rootAbs, normalizedCompose.split('/').join(path.sep));
   const rel = path.relative(rootAbs, composeAbs);
@@ -1298,7 +1336,9 @@ const analyzeCompose = ({ root, composeFile }) => {
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
 
   const baseDir = path.dirname(composeAbs);
-  const derivedAbs = path.join(baseDir, DERIVED_COMPOSE_BASENAME);
+  const derivedAbs = allowGenerated
+    ? null
+    : path.join(baseDir, DERIVED_COMPOSE_BASENAME);
   const rawLines = text.split(/\r\n|\n|\r/);
   const records = analyzeLines(rawLines, composeFile);
   const structuralRecords = records.filter((rec) => rec.kind === 'structural');
@@ -1350,6 +1390,7 @@ const analyzeCompose = ({ root, composeFile }) => {
     rawLines,
     containerEntries,
     portEntries,
+    services: buildServiceMetadata(services),
   };
 };
 
@@ -1423,6 +1464,7 @@ export function validateCompose({ root, composeFile } = {}) {
     derivedAbs: analysis.derivedAbs,
     interpolatedVars: analysis.interpolatedVars,
     requiresDerivation: analysis.requiresDerivation,
+    services: analysis.services,
   };
 }
 
@@ -1454,8 +1496,80 @@ export function deriveCompose({ root, composeFile, projectName } = {}) {
     derivedAbs: analysis.derivedAbs,
     interpolatedVars: analysis.interpolatedVars,
     requiresDerivation: analysis.requiresDerivation,
+    services: analysis.services,
     content,
   };
+}
+
+export function analyzeComposeServices({ root, composeFile } = {}) {
+  if (typeof root !== 'string' || root.trim().length === 0) {
+    throw new SliceError('analyzeComposeServices requires a repository root path', {
+      code: 'COMPOSE_INVALID_ARGS',
+    });
+  }
+  const analysis = analyzeCompose({ root, composeFile, allowGenerated: true });
+  return { services: analysis.services };
+}
+
+const classifyComposeImage = (metadata) => {
+  if (!metadata || typeof metadata !== 'object' || metadata.kind !== 'literal') {
+    return 'unclassifiable';
+  }
+  const { value } = metadata;
+  if (
+    typeof value !== 'string' ||
+    value.trim() === '' ||
+    IMAGE_UNSAFE_CHARACTER.test(value) ||
+    value.includes('$')
+  ) {
+    return 'unclassifiable';
+  }
+  if (value.includes('@')) {
+    return IMAGE_DIGEST_PATTERN.test(value) ? null : 'unclassifiable';
+  }
+  const segment = value.slice(value.lastIndexOf('/') + 1);
+  const firstColon = segment.indexOf(':');
+  if (firstColon === -1) return 'untagged';
+  if (segment.indexOf(':', firstColon + 1) !== -1) return 'unclassifiable';
+  const tag = segment.slice(firstColon + 1);
+  if (tag === '') return 'unclassifiable';
+  if (tag === 'latest') return 'latest';
+  return 'mutable-tag';
+};
+
+export function evaluateComposeImagePolicy({
+  services,
+  hasPreStartHook,
+  allowMutableImages,
+} = {}) {
+  if (!Array.isArray(services)) {
+    throw new SliceError('evaluateComposeImagePolicy requires a services array', {
+      code: 'COMPOSE_INVALID_ARGS',
+    });
+  }
+  const warnings = [];
+  const violations = [];
+  if (hasPreStartHook) return { warnings, violations };
+
+  for (const service of services) {
+    const metadata = service?.image;
+    if (metadata === null) continue;
+    const kind = classifyComposeImage(metadata);
+    if (kind === null) continue;
+    const entry = {
+      service: service?.name,
+      image: metadata?.value,
+      kind,
+      reason: IMAGE_POLICY_REASONS[kind],
+    };
+    if (kind === 'mutable-tag' || allowMutableImages) {
+      warnings.push(entry);
+    } else {
+      violations.push(entry);
+    }
+  }
+
+  return { warnings, violations };
 }
 
 export function scanManagedDotEnv(baseDir, options = {}) {
