@@ -320,6 +320,7 @@ const setupActiveSlice = async (
     composeText = DEFAULT_COMPOSE,
     configOverrides = {},
     onProbe,
+    onStart,
   } = {},
 ) => {
   const config = makeConfig({
@@ -339,7 +340,7 @@ const setupActiveSlice = async (
   const statePaths = statePathsFor(repo);
   const sandboxCalls = [];
   const events = [];
-  const sandboxApi = createFakeSandboxRuntime({ calls: sandboxCalls, events, onProbe });
+  const sandboxApi = createFakeSandboxRuntime({ calls: sandboxCalls, events, onProbe, onStart });
   const portproxy = createFakePortproxy({ events });
   const env = sandbox ? { PG_PASS: 'secret-value' } : {};
   const writeSnapshots = [];
@@ -2962,6 +2963,120 @@ test('resumeSlice persists stopped status for a newly allocated sandbox when sta
   assert.deepEqual(persisted.portMap, starts[0].args.sandboxRecord.portMap);
   assert.equal(persisted.projectName, starts[0].args.sandboxRecord.projectName);
   assert.equal(readSlice(statePaths, SLICE_ID).phase, 'aborted');
+});
+
+test('resumeSlice returns transient warnings without persisting them', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onProbe: () => ({
+      running: false,
+      expectedServices: ['postgres'],
+      runningServices: [],
+    }),
+    onStart: (args) => {
+      args.onWarning('resume warning');
+      return { ...args.sandboxRecord, stackStatus: 'running' };
+    },
+  });
+  const { repo, statePaths, deps } = fixture;
+  const sliceBefore = readSlice(statePaths, SLICE_ID);
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  assert.equal(Object.prototype.hasOwnProperty.call(sliceBefore, 'warnings'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(sandboxBefore, 'warnings'), false);
+  const callsBefore = fixture.sandboxCalls.length;
+
+  const resumed = await resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps });
+
+  assert.equal(resumed.phase, 'active');
+  assert.deepEqual(resumed.warnings, ['resume warning']);
+  const starts = fixture.sandboxCalls
+    .slice(callsBefore)
+    .filter((call) => call.name === 'startSandbox');
+  assert.equal(starts.length, 1);
+  const sliceAfter = readSlice(statePaths, SLICE_ID);
+  assert.equal(Object.prototype.hasOwnProperty.call(sliceAfter, 'warnings'), false);
+  const sandboxAfter = readSandbox(statePaths, SLICE_ID);
+  assert.equal(Object.prototype.hasOwnProperty.call(sandboxAfter, 'warnings'), false);
+
+  const liveFixture = await setupActiveSlice(t, { sandbox: true });
+  const liveCallsBefore = liveFixture.sandboxCalls.length;
+  const liveResumed = await resumeSlice({
+    mainRoot: liveFixture.repo,
+    sliceId: SLICE_ID,
+    deps: {
+      ...liveFixture.deps,
+      sandbox: {
+        ...liveFixture.deps.sandbox,
+        startSandbox: () => {
+          throw new Error('unexpected startSandbox call');
+        },
+      },
+    },
+  });
+
+  assert.equal(liveResumed.phase, 'active');
+  assert.equal(liveResumed.warnings, undefined);
+  assert.equal(Object.prototype.hasOwnProperty.call(liveResumed, 'warnings'), false);
+  assert.equal(
+    liveFixture.sandboxCalls
+      .slice(liveCallsBefore)
+      .some((call) => call.name === 'startSandbox'),
+    false,
+  );
+});
+
+test('resumeSlice rejects hook/policy restart failures and persists stopped', async (t) => {
+  for (const code of ['SANDBOX_PRE_START_FAILED', 'SANDBOX_IMAGE_POLICY_VIOLATION']) {
+    const startError = new SliceError('restart failed', { code });
+    const fixture = await setupActiveSlice(t, {
+      sandbox: true,
+      onProbe: () => ({
+        running: false,
+        expectedServices: ['postgres'],
+        runningServices: [],
+      }),
+    });
+    const { repo, statePaths, deps } = fixture;
+    const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+    const phaseBefore = readSlice(statePaths, SLICE_ID).phase;
+    const portproxySyncBefore = fixture.portproxy.calls.filter(
+      (call) => call.name === 'syncPortproxy',
+    ).length;
+    const failingDeps = {
+      ...deps,
+      sandbox: {
+        ...fixture.deps.sandbox,
+        startSandbox: (args) => {
+          fixture.sandboxCalls.push({ name: 'startSandbox', args });
+          throw startError;
+        },
+      },
+    };
+
+    await assert.rejects(
+      resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps: failingDeps }),
+      (err) => {
+        assert.equal(err, startError);
+        assert.equal(err.code, code);
+        assert.equal(err.message, 'restart failed');
+        assert.equal(Object.prototype.hasOwnProperty.call(err, 'warnings'), false);
+        return true;
+      },
+    );
+
+    const sandboxAfter = readSandbox(statePaths, SLICE_ID);
+    assert.ok(sandboxAfter);
+    assert.equal(sandboxAfter.stackStatus, 'stopped');
+    assert.equal(sandboxAfter.ip, sandboxBefore.ip);
+    assert.deepEqual(sandboxAfter.portMap, sandboxBefore.portMap);
+    assert.equal(sandboxAfter.projectName, sandboxBefore.projectName);
+    assert.equal(sandboxAfter.derivedComposeFile, sandboxBefore.derivedComposeFile);
+    assert.equal(readSlice(statePaths, SLICE_ID).phase, phaseBefore);
+    assert.equal(
+      fixture.portproxy.calls.filter((call) => call.name === 'syncPortproxy').length,
+      portproxySyncBefore,
+    );
+  }
 });
 
 test('handleSessionBoundary completes a pending resume from an aborted slice only after worktree confirmation', async (t) => {

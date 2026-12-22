@@ -172,6 +172,7 @@ const buildContext = (options) => {
     nowFn,
     nowIso: () => toIsoTimestamp(nowFn()),
     lockOptions,
+    warnings: [],
     sandboxDeps: resolveSandboxInnerDeps(deps),
     portproxyDeps: resolvePortproxyInnerDeps(deps),
     config: {
@@ -444,6 +445,13 @@ const buildContext = (options) => {
       ),
     },
   };
+};
+
+const attachWarnings = (result, ctx) => {
+  if (!isPlainObject(result) || !Array.isArray(ctx.warnings) || ctx.warnings.length === 0) {
+    return result;
+  }
+  return { ...result, warnings: [...ctx.warnings] };
 };
 
 const normalizePathForComparison = (value) => {
@@ -2631,6 +2639,7 @@ const executeStart = async (ctx, pre) => {
             config: recordConfig,
             worktreePath,
             deps: ctx.sandboxDeps,
+            onWarning: (warning) => ctx.warnings.push(warning),
           }),
         );
         const runningRecord = isPlainObject(started)
@@ -2768,7 +2777,8 @@ export async function startSlice(options = {}) {
     }
     const ctx = buildContext(options);
     const pre = await preflightStart(ctx, options);
-    return await executeStart(ctx, pre);
+    const result = await executeStart(ctx, pre);
+    return attachWarnings(result, ctx);
   } catch (err) {
     if (err instanceof SliceError) throw err;
     const detail = err instanceof Error ? err.message : String(err);
@@ -5084,6 +5094,7 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
           config: current.config,
           worktreePath,
           deps: ctx.sandboxDeps,
+          onWarning: (warning) => ctx.warnings.push(warning),
         }),
       );
     } catch (err) {
@@ -5316,23 +5327,26 @@ export async function resumeSlice(options = {}) {
     );
 
     if (pluginSessionId === null) {
-      return await invokeWithLock(ctx, paths, sliceId, async () => {
-        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
-        if (!RESUME_PHASES.has(current.phase)) {
-          throw new SliceError(
-            `Slice "${sliceId}" changed phase to "${current.phase}" during resume`,
-            {
-              code: 'SLICE_STATE_CHANGED',
-              details: { sliceId, phase: current.phase },
-            },
-          );
-        }
-        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
-          ...withResumeCheckpoint(record, { step: 'cli_active' }),
-          phase: 'active',
-          pendingMove: null,
-        }));
-      });
+      return attachWarnings(
+        await invokeWithLock(ctx, paths, sliceId, async () => {
+          const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+          if (!RESUME_PHASES.has(current.phase)) {
+            throw new SliceError(
+              `Slice "${sliceId}" changed phase to "${current.phase}" during resume`,
+              {
+                code: 'SLICE_STATE_CHANGED',
+                details: { sliceId, phase: current.phase },
+              },
+            );
+          }
+          return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+            ...withResumeCheckpoint(record, { step: 'cli_active' }),
+            phase: 'active',
+            pendingMove: null,
+          }));
+        }),
+        ctx,
+      );
     }
 
     const worktreePath = recordWorktreePath(snapshot, mainRoot, sliceId);
@@ -5343,28 +5357,31 @@ export async function resumeSlice(options = {}) {
       typeof before.directory === 'string' &&
       sameDirectory(before.directory, worktreePath);
     if (confirmedAlready) {
-      return await invokeWithLock(ctx, paths, sliceId, async () => {
-        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
-        if (!RESUME_PHASES.has(current.phase)) {
-          throw new SliceError(
-            `Slice "${sliceId}" changed phase to "${current.phase}" during resume confirmation`,
-            {
-              code: 'SLICE_STATE_CHANGED',
-              details: { sliceId, phase: current.phase },
-            },
-          );
-        }
-        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
-          ...withResumeCheckpoint(record, {
-            step: 'session_confirmed',
-            sessionConfirmed: true,
+      return attachWarnings(
+        await invokeWithLock(ctx, paths, sliceId, async () => {
+          const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+          if (!RESUME_PHASES.has(current.phase)) {
+            throw new SliceError(
+              `Slice "${sliceId}" changed phase to "${current.phase}" during resume confirmation`,
+              {
+                code: 'SLICE_STATE_CHANGED',
+                details: { sliceId, phase: current.phase },
+              },
+            );
+          }
+          return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+            ...withResumeCheckpoint(record, {
+              step: 'session_confirmed',
+              sessionConfirmed: true,
+              sessionId: targetSessionId,
+            }),
+            phase: 'active',
             sessionId: targetSessionId,
-          }),
-          phase: 'active',
-          sessionId: targetSessionId,
-          pendingMove: null,
-        }));
-      });
+            pendingMove: null,
+          }));
+        }),
+        ctx,
+      );
     }
 
     const pending = await invokeWithLock(ctx, paths, sliceId, async () => {
@@ -5410,28 +5427,31 @@ export async function resumeSlice(options = {}) {
       typeof after.directory === 'string' &&
       sameDirectory(after.directory, worktreePath);
     if (confirmedWorktree) {
-      return await invokeWithLock(ctx, paths, sliceId, async () => {
-        const current = getSliceRecordOrThrow(ctx, paths, sliceId);
-        if (!RESUME_PHASES.has(current.phase)) {
-          throw new SliceError(
-            `Slice "${sliceId}" changed phase to "${current.phase}" during resume confirmation`,
-            {
-              code: 'SLICE_STATE_CHANGED',
-              details: { sliceId, phase: current.phase },
-            },
-          );
-        }
-        return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
-          ...withResumeCheckpoint(record, {
-            step: 'session_confirmed',
-            sessionConfirmed: true,
+      return attachWarnings(
+        await invokeWithLock(ctx, paths, sliceId, async () => {
+          const current = getSliceRecordOrThrow(ctx, paths, sliceId);
+          if (!RESUME_PHASES.has(current.phase)) {
+            throw new SliceError(
+              `Slice "${sliceId}" changed phase to "${current.phase}" during resume confirmation`,
+              {
+                code: 'SLICE_STATE_CHANGED',
+                details: { sliceId, phase: current.phase },
+              },
+            );
+          }
+          return updateSliceUnderLock(ctx, paths, sliceId, (record) => ({
+            ...withResumeCheckpoint(record, {
+              step: 'session_confirmed',
+              sessionConfirmed: true,
+              sessionId: targetSessionId,
+            }),
+            phase: 'active',
             sessionId: targetSessionId,
-          }),
-          phase: 'active',
-          sessionId: targetSessionId,
-          pendingMove: null,
-        }));
-      });
+            pendingMove: null,
+          }));
+        }),
+        ctx,
+      );
     }
 
     const pendingOutcome =
@@ -5451,8 +5471,11 @@ export async function resumeSlice(options = {}) {
       sameDirectory(after.directory, mainRoot) &&
       !before.ok;
     if (pendingOutcome || unchanged || movedToMainPending) {
-      return await invokeWithLock(ctx, paths, sliceId, async () =>
-        getSliceRecordOrThrow(ctx, paths, sliceId),
+      return attachWarnings(
+        await invokeWithLock(ctx, paths, sliceId, async () =>
+          getSliceRecordOrThrow(ctx, paths, sliceId),
+        ),
+        ctx,
       );
     }
     throw new SliceError(

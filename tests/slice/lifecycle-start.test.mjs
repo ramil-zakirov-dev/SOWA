@@ -985,6 +985,108 @@ test('startSlice sandbox start allocates under lock order, starts stack, syncs p
   );
 });
 
+test('startSlice returns transient sandbox warnings without persisting them', async (t) => {
+  const { repo } = setupSandboxRepo(t, { composeText: STANDARD_COMPOSE });
+  const docs = writeDocs(repo);
+  const stateHome = makeTempDir(t, 'sowa-lifecycle-home-');
+  const statePaths = statePathsFor(repo);
+  const sliceId = 'demo-slice';
+  const env = { PG_PASS: 'warning-test-secret' };
+  const sandboxCalls = [];
+  const sandboxApi = createFakeSandboxRuntime({
+    paths: statePaths,
+    calls: sandboxCalls,
+    sliceId,
+    onStart: (args) => {
+      args.onWarning('sandbox warning one');
+      return { ...args.sandboxRecord, stackStatus: 'running' };
+    },
+  });
+  const portproxy = createFakePortproxy();
+
+  const record = await startSlice({
+    mainRoot: repo,
+    specPath: docs.specPath,
+    planPath: docs.planPath,
+    env,
+    stateHome,
+    deps: {
+      env,
+      stateHome,
+      now: () => FIXED_MS,
+      sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
+      sandbox: sandboxApi,
+      portproxy,
+    },
+  });
+
+  assert.equal(record.phase, 'active');
+  assert.deepEqual(record.warnings, ['sandbox warning one']);
+  const persistedSlice = readSlice(statePaths, sliceId);
+  assert.equal(Object.prototype.hasOwnProperty.call(persistedSlice, 'warnings'), false);
+  const persistedSandbox = readSandbox(statePaths, sliceId);
+  assert.equal(Object.prototype.hasOwnProperty.call(persistedSandbox, 'warnings'), false);
+});
+
+test('startSlice rolls back on pre-start hook or image policy failure', async (t) => {
+  for (const code of ['SANDBOX_PRE_START_FAILED', 'SANDBOX_IMAGE_POLICY_VIOLATION']) {
+    const { repo } = setupSandboxRepo(t, { composeText: STANDARD_COMPOSE });
+    const docs = writeDocs(repo);
+    const stateHome = makeTempDir(t, 'sowa-lifecycle-home-');
+    const statePaths = statePathsFor(repo);
+    const sliceId = 'demo-slice';
+    const worktreePath = path.join(repo, '.worktrees', sliceId);
+    const env = { PG_PASS: 'rollback-test-secret' };
+    const sandboxCalls = [];
+    const failure = new SliceError('fail', { code });
+    const sandboxApi = createFakeSandboxRuntime({
+      paths: statePaths,
+      calls: sandboxCalls,
+      sliceId,
+      onStart: (args) => {
+        args.onWarning('transient');
+        throw failure;
+      },
+    });
+    const portproxy = createFakePortproxy();
+
+    await assert.rejects(
+      startSlice({
+        mainRoot: repo,
+        specPath: docs.specPath,
+        planPath: docs.planPath,
+        env,
+        stateHome,
+        deps: {
+          env,
+          stateHome,
+          now: () => FIXED_MS,
+          sandboxDeps: { probeIp: () => true, probePort: () => true, now: () => FIXED_MS },
+          sandbox: sandboxApi,
+          portproxy,
+        },
+      }),
+      (err) => {
+        assert.equal(err, failure);
+        assert.equal(err.code, code);
+        assert.equal(err.message, 'fail');
+        assert.equal(Object.prototype.hasOwnProperty.call(err, 'warnings'), false);
+        return true;
+      },
+    );
+
+    assert.equal(fs.existsSync(worktreePath), false);
+    assert.equal(branchExists(repo, `feat/${sliceId}`), false);
+    assert.equal(readSlice(statePaths, sliceId), null);
+    assert.equal(readSandbox(statePaths, sliceId), null);
+    assert.deepEqual(readAllocations(stateHome).allocations, {});
+    assert.equal(
+      portproxy.calls.some((entry) => entry.name === 'clearPortproxyRules'),
+      true,
+    );
+  }
+});
+
 test('startSlice plugin start confirms session directory in worktree and becomes active', async (t) => {
   const repo = setupRepo(t);
   const docs = writeDocs(repo);
