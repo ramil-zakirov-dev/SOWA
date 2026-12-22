@@ -12,6 +12,7 @@ import {
   buildComposeCommand,
   buildManagedComposeEnv,
   createDefaultProbePort,
+  probeSandboxStack,
   probeWindowsPortFree,
   probeWslPortFree,
   releaseSandboxAllocation,
@@ -1589,4 +1590,493 @@ test('startSandbox, waitForHealth, and stopSandbox pass the derived compose path
   assert.equal(calls.length, 4);
   assert.equal(calls[3].args[calls[3].args.indexOf('-f') + 1], derivedComposeFile);
   assert.equal(calls[3].args.includes('-v'), false);
+});
+
+test('probeSandboxStack reports live single-service and multi-service stacks with normalized arrays', () => {
+  const singleCalls = [];
+  const single = probeSandboxStack({
+    sandboxRecord: makeRecord({ stackStatus: 'running' }),
+    config: makeConfig(),
+    worktreePath: 'C:\\repo\\.worktrees\\slice-one',
+    deps: {
+      spawn: (command, args) => {
+        singleCalls.push({ command, args });
+        if (args.includes('compose')) {
+          return { status: 0, stdout: 'postgres\n', stderr: '' };
+        }
+        return { status: 0, stdout: 'postgres\n', stderr: '' };
+      },
+    },
+  });
+  assert.deepEqual(single, {
+    running: true,
+    expectedServices: ['postgres'],
+    runningServices: ['postgres'],
+  });
+  assert.equal(singleCalls.length, 2);
+
+  const multiCalls = [];
+  const multi = probeSandboxStack({
+    sandboxRecord: makeRecord({ stackStatus: 'running' }),
+    config: makeConfig(),
+    worktreePath: 'C:\\repo\\.worktrees\\slice-one',
+    deps: {
+      spawn: (command, args) => {
+        multiCalls.push({ command, args });
+        if (args.includes('compose')) {
+          return { status: 0, stdout: 'postgres\nredis\n', stderr: '' };
+        }
+        return { status: 0, stdout: ' redis \n\npostgres\npostgres\n', stderr: '' };
+      },
+    },
+  });
+  assert.deepEqual(multi, {
+    running: true,
+    expectedServices: ['postgres', 'redis'],
+    runningServices: ['postgres', 'redis'],
+  });
+  assert.equal(multiCalls.length, 2);
+
+  const extraCalls = [];
+  const extra = probeSandboxStack({
+    sandboxRecord: makeRecord({ stackStatus: 'running' }),
+    config: makeConfig(),
+    worktreePath: 'C:\\repo\\.worktrees\\slice-one',
+    deps: {
+      spawn: (command, args) => {
+        extraCalls.push({ command, args });
+        if (args.includes('compose')) {
+          return { status: 0, stdout: 'postgres\nredis\n', stderr: '' };
+        }
+        return { status: 0, stdout: 'worker\npostgres\nredis\n', stderr: '' };
+      },
+    },
+  });
+  assert.deepEqual(extra, {
+    running: true,
+    expectedServices: ['postgres', 'redis'],
+    runningServices: ['postgres', 'redis', 'worker'],
+  });
+  assert.equal(extraCalls.length, 2);
+});
+
+test('probeSandboxStack returns running false when expected services are missing or no containers run', () => {
+  const cases = [
+    { label: 'partial subset', runningStdout: 'postgres\n', expectedRunning: ['postgres'] },
+    { label: 'empty output', runningStdout: '', expectedRunning: [] },
+    { label: 'blank lines', runningStdout: ' \n\r\n\t\n', expectedRunning: [] },
+  ];
+
+  for (const { label, runningStdout, expectedRunning } of cases) {
+    const calls = [];
+    const result = probeSandboxStack({
+      sandboxRecord: makeRecord({ stackStatus: 'running' }),
+      config: makeConfig(),
+      worktreePath: 'C:\\repo\\wt',
+      deps: {
+        spawn: (command, args) => {
+          calls.push({ command, args });
+          if (args.includes('compose')) {
+            return { status: 0, stdout: 'postgres\nredis\n', stderr: '' };
+          }
+          return { status: 0, stdout: runningStdout, stderr: '' };
+        },
+      },
+    });
+    assert.deepEqual(
+      result,
+      {
+        running: false,
+        expectedServices: ['postgres', 'redis'],
+        runningServices: expectedRunning,
+      },
+      label,
+    );
+    assert.equal(calls.length, 2, label);
+  }
+});
+
+test('probeSandboxStack emits expected compose services and podman ps commands independent of healthService', () => {
+  const record = makeRecord({ stackStatus: 'running' });
+  const worktreePath = 'C:\\repo\\.worktrees\\slice-one';
+  const { command: expectedCommand, args: expectedArgs } = buildComposeCommand({
+    sandboxRecord: record,
+    config: makeConfig(),
+    worktreePath,
+    projectName: record.projectName,
+    portMap: record.portMap,
+    composeArgs: ['config', '--services'],
+  });
+
+  const makeSpawn = (calls) => (command, args, options) => {
+    calls.push({ command, args, options });
+    if (args.includes('compose')) {
+      return { status: 0, stdout: 'postgres\n', stderr: '' };
+    }
+    return { status: 0, stdout: 'postgres\n', stderr: '' };
+  };
+
+  const withoutHealthCalls = [];
+  const withoutHealth = probeSandboxStack({
+    sandboxRecord: record,
+    config: makeConfig({ healthService: null }),
+    worktreePath,
+    deps: { spawn: makeSpawn(withoutHealthCalls) },
+  });
+
+  const withHealthCalls = [];
+  const withHealth = probeSandboxStack({
+    sandboxRecord: record,
+    config: makeConfig({ healthService: 'redis' }),
+    worktreePath,
+    deps: { spawn: makeSpawn(withHealthCalls) },
+  });
+
+  assert.deepEqual(withHealth, withoutHealth);
+  assert.deepEqual(withHealthCalls, withoutHealthCalls);
+  assert.equal(withoutHealthCalls.length, 2);
+
+  const [expectedCall, runningCall] = withoutHealthCalls;
+  assert.equal(expectedCall.command, expectedCommand);
+  assert.deepEqual(expectedCall.args, expectedArgs);
+  assert.deepEqual(expectedCall.options, { encoding: 'utf8', windowsHide: true });
+  assert.ok(expectedCall.args.includes('compose'));
+  assert.ok(expectedCall.args.includes('config'));
+  assert.ok(expectedCall.args.includes('--services'));
+  assert.equal(
+    expectedCall.args[expectedCall.args.indexOf('-p') + 1],
+    record.projectName,
+  );
+  assert.equal(expectedCall.args[expectedCall.args.indexOf('-f') + 1], 'docker-compose.yml');
+  assert.ok(expectedCall.args.includes(`COMPOSE_PROJECT_NAME=${record.projectName}`));
+  assert.ok(expectedCall.args.includes('SOWA_HOST_PORT_5432=55432'));
+  assert.equal(expectedCall.args[expectedCall.args.indexOf('--cd') + 1], worktreePath);
+
+  assert.equal(runningCall.command, 'wsl');
+  assert.deepEqual(runningCall.args, [
+    '--',
+    'podman',
+    'ps',
+    '--filter',
+    `label=io.podman.compose.project=${record.projectName}`,
+    '--filter',
+    'status=running',
+    '--format',
+    '{{ index .Labels "com.docker.compose.service"}}',
+  ]);
+  assert.deepEqual(runningCall.options, { encoding: 'utf8', windowsHide: true });
+  assert.equal(runningCall.args.includes('-p'), false);
+  assert.equal(runningCall.args.includes('-f'), false);
+  assert.equal(runningCall.args.includes('compose'), false);
+
+  const distroCalls = [];
+  const distroResult = probeSandboxStack({
+    sandboxRecord: record,
+    config: makeConfig({ wslDistro: 'Debian' }),
+    worktreePath,
+    deps: { spawn: makeSpawn(distroCalls) },
+  });
+  assert.deepEqual(distroResult, withoutHealth);
+  assert.deepEqual(distroCalls[0].args.slice(0, 2), ['-d', 'Debian']);
+  assert.deepEqual(distroCalls[1].args, [
+    '-d',
+    'Debian',
+    '--',
+    'podman',
+    'ps',
+    '--filter',
+    `label=io.podman.compose.project=${record.projectName}`,
+    '--filter',
+    'status=running',
+    '--format',
+    '{{ index .Labels "com.docker.compose.service"}}',
+  ]);
+});
+
+test('probeSandboxStack propagates derivedComposeFile ahead of composeFile and config compose paths', () => {
+  const calls = [];
+  const record = makeRecord({
+    stackStatus: 'running',
+    composeFile: 'record/docker-compose.yml',
+    derivedComposeFile: 'infra/.sowa-compose.generated.yml',
+  });
+  const result = probeSandboxStack({
+    sandboxRecord: record,
+    config: makeConfig({
+      composeFile: 'config/docker-compose.yml',
+      wslDistro: 'Ubuntu-22.04',
+    }),
+    worktreePath: 'C:\\repo\\wt',
+    deps: {
+      spawn: (command, args) => {
+        calls.push({ command, args });
+        if (args.includes('compose')) {
+          return { status: 0, stdout: 'postgres\n', stderr: '' };
+        }
+        return { status: 0, stdout: 'postgres\n', stderr: '' };
+      },
+    },
+  });
+
+  assert.deepEqual(result, {
+    running: true,
+    expectedServices: ['postgres'],
+    runningServices: ['postgres'],
+  });
+  const [expectedCall] = calls;
+  assert.equal(expectedCall.command, 'wsl');
+  assert.equal(expectedCall.args[0], '-d');
+  assert.equal(expectedCall.args[1], 'Ubuntu-22.04');
+  assert.equal(
+    expectedCall.args[expectedCall.args.indexOf('-f') + 1],
+    'infra/.sowa-compose.generated.yml',
+  );
+  assert.equal(expectedCall.args.includes('record/docker-compose.yml'), false);
+  assert.equal(expectedCall.args.includes('config/docker-compose.yml'), false);
+  assert.equal(expectedCall.args[expectedCall.args.indexOf('-p') + 1], record.projectName);
+  assert.ok(expectedCall.args.includes(`COMPOSE_PROJECT_NAME=${record.projectName}`));
+  assert.ok(expectedCall.args.includes('SOWA_HOST_PORT_5432=55432'));
+});
+
+test('probeSandboxStack remaps spawn failures, non-zero exits, and empty expected services to SANDBOX_STACK_PROBE_FAILED', () => {
+  const record = makeRecord({ stackStatus: 'running' });
+  const worktreePath = 'C:\\repo\\wt';
+  const config = makeConfig();
+  const expectedCommand = buildComposeCommand({
+    sandboxRecord: record,
+    config,
+    worktreePath,
+    projectName: record.projectName,
+    portMap: record.portMap,
+    composeArgs: ['config', '--services'],
+  });
+  const runningArgs = [
+    '--',
+    'podman',
+    'ps',
+    '--filter',
+    `label=io.podman.compose.project=${record.projectName}`,
+    '--filter',
+    'status=running',
+    '--format',
+    '{{ index .Labels "com.docker.compose.service"}}',
+  ];
+
+  const expectFailure = ({ stage, behavior, expectedDetails }) => {
+    const calls = [];
+    const spawn = (command, args) => {
+      calls.push({ command, args });
+      const isExpectedQuery = args.includes('compose') && args.includes('--services');
+      if (isExpectedQuery) {
+        if (stage === 'expected_services') return behavior();
+        return { status: 0, stdout: 'postgres\n', stderr: '' };
+      }
+      if (stage === 'running_services') return behavior();
+      return { status: 0, stdout: 'postgres\n', stderr: '' };
+    };
+
+    assert.throws(
+      () => probeSandboxStack({ sandboxRecord: record, config, worktreePath, deps: { spawn } }),
+      (err) => {
+        assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
+        assert.equal(err.name, 'SliceError');
+        assert.equal(err.code, 'SANDBOX_STACK_PROBE_FAILED');
+        assert.notEqual(err.code, 'SANDBOX_SPAWN_FAILED');
+        assert.match(err.message, /Sandbox stack probe for slice "slice-one" failed/);
+        assert.deepEqual(err.details, {
+          sliceId: 'slice-one',
+          projectName: record.projectName,
+          stage,
+          command: stage === 'expected_services' ? expectedCommand.command : 'wsl',
+          args: stage === 'expected_services' ? expectedCommand.args : runningArgs,
+          ...expectedDetails,
+        });
+        return true;
+      },
+    );
+    assert.equal(calls.length, stage === 'expected_services' ? 1 : 2);
+  };
+
+  for (const stage of ['expected_services', 'running_services']) {
+    expectFailure({
+      stage,
+      behavior: () => {
+        throw new Error('spawn boom');
+      },
+      expectedDetails: { error: 'spawn boom' },
+    });
+    expectFailure({
+      stage,
+      behavior: () => ({ error: new Error('boom'), status: null }),
+      expectedDetails: { error: 'boom' },
+    });
+    expectFailure({
+      stage,
+      behavior: () => ({ status: 125, stdout: 'partial out', stderr: 'stderr detail' }),
+      expectedDetails: { status: 125, stdout: 'partial out', stderr: 'stderr detail' },
+    });
+    expectFailure({
+      stage,
+      behavior: () => null,
+      expectedDetails: {},
+    });
+  }
+
+  const emptyCalls = [];
+  assert.throws(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: record,
+        config,
+        worktreePath,
+        deps: {
+          spawn: (command, args) => {
+            emptyCalls.push({ command, args });
+            return { status: 0, stdout: ' \n\r\n\t\n', stderr: '' };
+          },
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
+      assert.equal(err.name, 'SliceError');
+      assert.equal(err.code, 'SANDBOX_STACK_PROBE_FAILED');
+      assert.match(err.message, /Sandbox stack probe for slice "slice-one" failed/);
+      assert.equal(err.details.sliceId, 'slice-one');
+      assert.equal(err.details.projectName, record.projectName);
+      assert.equal(err.details.stage, 'expected_services');
+      assert.equal(err.details.command, expectedCommand.command);
+      assert.deepEqual(err.details.args, expectedCommand.args);
+      assert.equal(err.details.status, 0);
+      return true;
+    },
+  );
+  assert.equal(emptyCalls.length, 1);
+});
+
+test('probeSandboxStack validates arguments and propagates existing validation codes unchanged', () => {
+  const worktreePath = 'C:\\repo\\wt';
+  let spawnCalls = 0;
+  const spawn = () => {
+    spawnCalls += 1;
+    throw new Error('spawn must not be invoked for invalid probe arguments');
+  };
+
+  assertSliceError(
+    () => probeSandboxStack(),
+    /requires a sandbox record/,
+    'SANDBOX_INVALID_ARGS',
+  );
+  for (const sandboxRecord of [null, 'record', 42, []]) {
+    assertSliceError(
+      () =>
+        probeSandboxStack({
+          sandboxRecord,
+          config: makeConfig(),
+          worktreePath,
+          deps: { spawn },
+        }),
+      /requires a sandbox record/,
+      'SANDBOX_INVALID_ARGS',
+    );
+  }
+
+  for (const config of [undefined, null, 'config', 42, []]) {
+    assertSliceError(
+      () =>
+        probeSandboxStack({
+          sandboxRecord: makeRecord({ stackStatus: 'running' }),
+          config,
+          worktreePath,
+          deps: { spawn },
+        }),
+      /requires a configuration object/,
+      'SANDBOX_INVALID_ARGS',
+    );
+  }
+
+  assertSliceError(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: makeRecord({ stackStatus: 'running' }),
+        config: makeConfig({ wslDistro: ' ' }),
+        worktreePath,
+        deps: { spawn },
+      }),
+    /wslDistro/,
+    'SANDBOX_INVALID_CONFIG',
+  );
+
+  assertSliceError(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: makeRecord({ stackStatus: 'running', projectName: 'bad project' }),
+        config: makeConfig(),
+        worktreePath,
+        deps: { spawn },
+      }),
+    /project name/i,
+    'SANDBOX_INVALID_PROJECT_NAME',
+  );
+
+  assertSliceError(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: makeRecord({ stackStatus: 'running', composeFile: '../outside.yml' }),
+        config: makeConfig(),
+        worktreePath,
+        deps: { spawn },
+      }),
+    /composeFile/,
+    'SANDBOX_INVALID_RECORD',
+  );
+
+  for (const portMap of [null, { 5432: '55432' }, { 5432: 70000 }, { abc: 55432 }]) {
+    assertSliceError(
+      () =>
+        probeSandboxStack({
+          sandboxRecord: makeRecord({ stackStatus: 'running', portMap }),
+          config: makeConfig(),
+          worktreePath,
+          deps: { spawn },
+        }),
+      /port/i,
+      'SANDBOX_INVALID_PORT_MAP',
+    );
+  }
+
+  assertSliceError(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: makeRecord({ stackStatus: 'running' }),
+        config: makeConfig(),
+        worktreePath,
+        deps: 'invalid',
+      }),
+    /dependencies must be an object/,
+    'SANDBOX_INVALID_DEPS',
+  );
+  assertSliceError(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: makeRecord({ stackStatus: 'running' }),
+        config: makeConfig(),
+        worktreePath,
+        deps: { spawn: 'not-a-function' },
+      }),
+    /spawn/,
+    'SANDBOX_INVALID_DEPS',
+  );
+  assertSliceError(
+    () =>
+      probeSandboxStack({
+        sandboxRecord: makeRecord({ stackStatus: 'running' }),
+        config: makeConfig(),
+        worktreePath: '',
+        deps: { spawn },
+      }),
+    /worktree path/,
+    'SANDBOX_INVALID_ARGS',
+  );
+
+  assert.equal(spawnCalls, 0);
 });

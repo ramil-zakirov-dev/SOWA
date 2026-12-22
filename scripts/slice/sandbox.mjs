@@ -443,6 +443,142 @@ export function buildComposeCommand({
   return { command: 'wsl', args };
 }
 
+const parseProbeServiceLines = (stdout) => {
+  const unique = new Set();
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) unique.add(trimmed);
+  }
+  return [...unique].sort();
+};
+
+const runProbeSpawn = ({ spawnFn, command, args, context, details }) => {
+  let result;
+  try {
+    result = spawnFn(command, args, { encoding: 'utf8', windowsHide: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`${context}: ${message}`, {
+      code: 'SANDBOX_STACK_PROBE_FAILED',
+      details: { ...details, command, args, error: message },
+    });
+  }
+  if (result === null || typeof result !== 'object') {
+    throw new SliceError(`${context}: invalid spawn result`, {
+      code: 'SANDBOX_STACK_PROBE_FAILED',
+      details: { ...details, command, args },
+    });
+  }
+  if (result.error) {
+    const message = result.error instanceof Error ? result.error.message : String(result.error);
+    throw new SliceError(`${context}: ${message}`, {
+      code: 'SANDBOX_STACK_PROBE_FAILED',
+      details: { ...details, command, args, error: message },
+    });
+  }
+  const stdout = result.stdout === undefined || result.stdout === null ? '' : String(result.stdout);
+  const stderr = result.stderr === undefined || result.stderr === null ? '' : String(result.stderr);
+  if (result.status !== 0) {
+    const detail = (stderr || stdout || '').trim();
+    throw new SliceError(`${context} with exit code ${result.status}${detail ? `: ${detail}` : ''}`, {
+      code: 'SANDBOX_STACK_PROBE_FAILED',
+      details: {
+        ...details,
+        command,
+        args,
+        status: result.status,
+        stdout,
+        stderr,
+      },
+    });
+  }
+  return { status: result.status, stdout, stderr };
+};
+
+export function probeSandboxStack({ sandboxRecord, config, worktreePath, deps } = {}) {
+  if (!isPlainObject(sandboxRecord)) {
+    throw new SliceError('probeSandboxStack requires a sandbox record', {
+      code: 'SANDBOX_INVALID_ARGS',
+    });
+  }
+  const sandbox = getSandboxConfig(config, 'probeSandboxStack');
+  const options = normalizeDeps(deps);
+  const spawnFn = options.spawn ?? defaultSpawn;
+  const sliceId = sandboxRecord.sliceId ?? '';
+  const projectName = sandboxRecord.projectName;
+
+  const expectedQuery = buildComposeCommand({
+    sandboxRecord,
+    config,
+    worktreePath,
+    projectName,
+    portMap: sandboxRecord.portMap,
+    composeArgs: ['config', '--services'],
+  });
+  const expectedDetails = {
+    sliceId,
+    projectName,
+    stage: 'expected_services',
+  };
+  const expectedContext = `Sandbox stack probe for slice "${sliceId}" failed during expected_services`;
+  const expectedResult = runProbeSpawn({
+    spawnFn,
+    command: expectedQuery.command,
+    args: expectedQuery.args,
+    context: expectedContext,
+    details: expectedDetails,
+  });
+  const expectedServices = parseProbeServiceLines(expectedResult.stdout);
+  if (expectedServices.length === 0) {
+    throw new SliceError(`${expectedContext}: no expected services reported`, {
+      code: 'SANDBOX_STACK_PROBE_FAILED',
+      details: {
+        ...expectedDetails,
+        command: expectedQuery.command,
+        args: expectedQuery.args,
+        status: expectedResult.status,
+        stdout: expectedResult.stdout,
+        stderr: expectedResult.stderr,
+      },
+    });
+  }
+
+  const wslDistro = readWslDistro(sandbox);
+  const runningArgs = [];
+  if (wslDistro !== null) runningArgs.push('-d', wslDistro);
+  runningArgs.push(
+    '--',
+    'podman',
+    'ps',
+    '--filter',
+    `label=io.podman.compose.project=${projectName}`,
+    '--filter',
+    'status=running',
+    '--format',
+    '{{ index .Labels "com.docker.compose.service"}}',
+  );
+  const runningResult = runProbeSpawn({
+    spawnFn,
+    command: 'wsl',
+    args: runningArgs,
+    context: `Sandbox stack probe for slice "${sliceId}" failed during running_services`,
+    details: {
+      sliceId,
+      projectName,
+      stage: 'running_services',
+    },
+  });
+  const runningServices = parseProbeServiceLines(runningResult.stdout);
+  const runningSet = new Set(runningServices);
+  return {
+    running:
+      expectedServices.length > 0 &&
+      expectedServices.every((service) => runningSet.has(service)),
+    expectedServices,
+    runningServices,
+  };
+}
+
 const allocationKey = (mainRoot, sliceId) => `${repoHash(mainRoot)}:${sliceId}`;
 
 const normalizeLogicalPorts = (logicalPorts) => {
