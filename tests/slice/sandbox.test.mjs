@@ -92,7 +92,7 @@ const assertSliceErrorAsync = async (fn, pattern, code) => {
 
 const lastOctet = (ip) => Number(ip.split('.')[3]);
 
-test('allocateSandbox deterministically allocates loopback IP and free ports under the global lock', async (t) => {
+test('allocateSandbox deterministically allocates loopback IP and free ports without holding the global lock during probes', async (t) => {
   const mainRoot = makeMainRoot(t);
   const stateHome = makeStateHome(t);
   const lockPath = path.join(stateHome, 'allocations.lock');
@@ -103,13 +103,13 @@ test('allocateSandbox deterministically allocates loopback IP and free ports und
     probeIp: (ip) => {
       ipProbeCalls += 1;
       assert.match(ip, /^127\.0\.0\.\d+$/);
-      assert.equal(fs.existsSync(expectedLockPath), true);
+      assert.equal(fs.existsSync(expectedLockPath), false);
       return true;
     },
     probePort: (port) => {
       portProbeCalls += 1;
       assert.ok(Number.isInteger(port));
-      assert.equal(fs.existsSync(expectedLockPath), true);
+      assert.equal(fs.existsSync(expectedLockPath), false);
       return true;
     },
     now: fixedNow,
@@ -164,6 +164,219 @@ test('allocateSandbox deterministically allocates loopback IP and free ports und
   assert.equal(again.ip, record.ip);
   assert.deepEqual(again.portMap, record.portMap);
   assert.equal(again.startedAt, record.startedAt);
+});
+
+test('allocateSandbox retries from a fresh snapshot when coordinates change before commit', async (t) => {
+  const mainRoot = makeMainRoot(t);
+  const stateHome = makeStateHome(t);
+  let injectedIp = null;
+  let injectedPort = null;
+  let portProbeCalls = 0;
+
+  const record = await allocateSandbox({
+    mainRoot,
+    sliceId: 'retry-slice',
+    branch: 'feat/retry-slice',
+    config: makeConfig(),
+    logicalPorts: [5432],
+    stateHome,
+    deps: {
+      probeIp: async (ip) => {
+        if (injectedIp === null) injectedIp = ip;
+        return true;
+      },
+      probePort: async (port) => {
+        portProbeCalls += 1;
+        if (portProbeCalls === 1) {
+          injectedPort = port;
+          const registry = readAllocations(stateHome);
+          writeAllocations(stateHome, {
+            schemaVersion: 1,
+            allocations: {
+              ...registry.allocations,
+              'other-repo:other-slice': {
+                ip: injectedIp,
+                ports: { 5432: port },
+              },
+            },
+          });
+        }
+        return true;
+      },
+      now: fixedNow,
+    },
+  });
+
+  assert.notEqual(record.ip, injectedIp);
+  assert.notEqual(record.portMap[5432], injectedPort);
+  assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
+  const registry = readAllocations(stateHome);
+  const entries = Object.values(registry.allocations);
+  assert.equal(entries.length, 2);
+  assert.equal(entries.some((entry) => entry.ip === injectedIp), true);
+  assert.equal(entries.some((entry) => entry.ip === record.ip), true);
+  assert.equal(
+    entries.some((entry) => entry.ports && entry.ports[5432] === injectedPort),
+    true,
+  );
+  assert.equal(entries.some((entry) => entry.sliceId === 'retry-slice'), true);
+});
+
+test('allocateSandbox rejects with SANDBOX_ALLOCATION_CONFLICT after five commit conflicts', async (t) => {
+  const mainRoot = makeMainRoot(t);
+  const stateHome = makeStateHome(t);
+  let currentIp = null;
+  let attempt = 0;
+  let ipProbeCalls = 0;
+
+  await assert.rejects(
+    async () =>
+      allocateSandbox({
+        mainRoot,
+        sliceId: 'conflict-slice',
+        branch: 'feat/conflict-slice',
+        config: makeConfig(),
+        logicalPorts: [5432],
+        stateHome,
+        deps: {
+          probeIp: async (ip) => {
+            ipProbeCalls += 1;
+            currentIp = ip;
+            return true;
+          },
+          probePort: async (port) => {
+            attempt += 1;
+            const registry = readAllocations(stateHome);
+            writeAllocations(stateHome, {
+              schemaVersion: 1,
+              allocations: {
+                ...registry.allocations,
+                [`other-repo:other-${attempt}`]: {
+                  ip: currentIp,
+                  ports: { 5432: port },
+                },
+              },
+            });
+            return true;
+          },
+          now: fixedNow,
+        },
+      }),
+    (err) => {
+      assert.ok(err instanceof SliceError, `expected SliceError, got ${err?.name}`);
+      assert.equal(err.name, 'SliceError');
+      assert.equal(err.code, 'SANDBOX_ALLOCATION_CONFLICT');
+      assert.equal(
+        err.message,
+        'Unable to commit sandbox allocation for slice "conflict-slice" after 5 attempt(s); selected coordinates changed concurrently',
+      );
+      assert.deepEqual(err.details, {
+        sliceId: 'conflict-slice',
+        projectName: composeProjectName('conflict-slice', mainRoot),
+        attempts: 5,
+      });
+      return true;
+    },
+  );
+
+  assert.equal(ipProbeCalls, 5);
+  const registry = readAllocations(stateHome);
+  const entries = Object.values(registry.allocations);
+  assert.equal(entries.length, 5);
+  for (let index = 1; index <= 5; index += 1) {
+    assert.equal(Object.hasOwn(registry.allocations, `other-repo:other-${index}`), true);
+  }
+  assert.equal(entries.some((entry) => entry.sliceId === 'conflict-slice'), false);
+  assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
+});
+
+test('allocateSandbox commit rejects duplicate slice key after concurrent snapshot', async (t) => {
+  const mainRoot = makeMainRoot(t);
+  const stateHome = makeStateHome(t);
+  let markEntered;
+  const entered = new Promise((resolve) => {
+    markEntered = resolve;
+  });
+  let releaseGate;
+  const gate = new Promise((resolve) => {
+    releaseGate = resolve;
+  });
+  const args = {
+    mainRoot,
+    sliceId: 'slice-one',
+    branch: 'feat/slice-one',
+    config: makeConfig(),
+    logicalPorts: [5432],
+    stateHome,
+  };
+
+  const first = allocateSandbox({
+    ...args,
+    deps: {
+      probeIp: () => true,
+      probePort: async () => {
+        markEntered();
+        await gate;
+        return true;
+      },
+      now: fixedNow,
+    },
+  });
+
+  await entered;
+  const second = await allocateSandbox({ ...args, deps: freeDeps() });
+
+  const rejection = assertSliceErrorAsync(
+    first,
+    /already exists/i,
+    'SANDBOX_ALLOCATION_EXISTS',
+  );
+  const exactRejection = assert.rejects(first, (err) => {
+    assert.equal(err.message, 'Sandbox allocation already exists for slice "slice-one"');
+    assert.deepEqual(err.details, {
+      sliceId: 'slice-one',
+      projectName: composeProjectName('slice-one', mainRoot),
+    });
+    return true;
+  });
+  releaseGate();
+  await rejection;
+  await exactRejection;
+
+  const registry = readAllocations(stateHome);
+  const entries = Object.values(registry.allocations);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].ip, second.ip);
+  assert.deepEqual(entries[0].ports, second.portMap);
+  assert.equal(fs.existsSync(path.join(stateHome, 'allocations.lock')), false);
+});
+
+test('allocateSandbox reclaims a stale allocation lock from a dead process', async (t) => {
+  const mainRoot = makeMainRoot(t);
+  const stateHome = makeStateHome(t);
+  const lockPath = path.join(stateHome, 'allocations.lock');
+  fs.mkdirSync(stateHome, { recursive: true });
+  fs.writeFileSync(
+    lockPath,
+    `${JSON.stringify({ pid: 2147483647, createdAt: '2026-12-22T00:00:00.000Z' })}\n`,
+    'utf8',
+  );
+
+  const record = await allocateSandbox({
+    mainRoot,
+    sliceId: 'stale-lock-slice',
+    branch: 'feat/stale-lock-slice',
+    config: makeConfig(),
+    logicalPorts: [5432],
+    stateHome,
+    deps: freeDeps(),
+  });
+
+  assert.equal(record.sliceId, 'stale-lock-slice');
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.equal(fs.existsSync(`${lockPath}.reclaim`), false);
+  const registry = readAllocations(stateHome);
+  assert.equal(Object.keys(registry.allocations).length, 1);
 });
 
 test('allocateSandbox rejects a duplicate allocation for the same repository and slice', async (t) => {

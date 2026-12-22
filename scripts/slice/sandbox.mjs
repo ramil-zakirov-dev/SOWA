@@ -18,6 +18,7 @@ const HEALTH_POLL_INTERVAL_MS = 500;
 const MAX_BUFFER = 16 * 1024 * 1024;
 const WINDOWS_PORT_PROBE_TIMEOUT_MS = 5000;
 const WSL_PORT_PROBE_TIMEOUT_MS = 10000;
+const ALLOCATION_COMMIT_ATTEMPTS = 5;
 const DEFAULT_COMPOSE_FILE = 'docker-compose.yml';
 const DEFAULT_HEALTH_TIMEOUT = 60;
 
@@ -577,6 +578,31 @@ const toIsoTimestamp = (value) => {
   return date.toISOString();
 };
 
+const allocationExistsError = ({ sliceId, projectName }) =>
+  new SliceError(`Sandbox allocation already exists for slice "${sliceId}"`, {
+    code: 'SANDBOX_ALLOCATION_EXISTS',
+    details: { sliceId, projectName },
+  });
+
+const selectAllocationCoordinates = async ({
+  sliceId,
+  allocations,
+  ports,
+  probeIp,
+  probePort,
+}) => {
+  const usedIps = collectUsedIps(allocations);
+  const usedPorts = collectUsedPorts(allocations);
+  const ip = await selectIp({ sliceId, usedIps, probeIp });
+  const portMap = {};
+  for (const logicalPort of ports) {
+    const hostPort = await selectPort({ sliceId, logicalPort, usedPorts, probePort });
+    usedPorts.add(hostPort);
+    portMap[String(logicalPort)] = hostPort;
+  }
+  return { ip, portMap };
+};
+
 export function allocateSandbox({
   mainRoot,
   sliceId,
@@ -617,53 +643,76 @@ export function allocateSandbox({
   const probePort = options.probePort ?? createDefaultProbePort(wslDistro);
   const nowFn = options.now ?? Date.now;
 
-  return withGlobalAllocationLock(stateHome, async () => {
-    const registry = readAllocations(stateHome);
-    const allocations = isPlainObject(registry.allocations) ? registry.allocations : {};
-    if (Object.prototype.hasOwnProperty.call(allocations, key)) {
-      throw new SliceError(`Sandbox allocation already exists for slice "${sliceId}"`, {
-        code: 'SANDBOX_ALLOCATION_EXISTS',
-        details: { sliceId, projectName },
+  return (async () => {
+    for (let attempt = 1; attempt <= ALLOCATION_COMMIT_ATTEMPTS; attempt += 1) {
+      const snapshot = readAllocations(stateHome);
+      const snapshotAllocations = isPlainObject(snapshot.allocations)
+        ? snapshot.allocations
+        : {};
+      if (Object.prototype.hasOwnProperty.call(snapshotAllocations, key)) {
+        throw allocationExistsError({ sliceId, projectName });
+      }
+      const { ip, portMap } = await selectAllocationCoordinates({
+        sliceId,
+        allocations: snapshotAllocations,
+        ports,
+        probeIp,
+        probePort,
       });
+
+      const committed = await withGlobalAllocationLock(
+        stateHome,
+        () => {
+          const registry = readAllocations(stateHome);
+          const allocations = isPlainObject(registry.allocations) ? registry.allocations : {};
+          if (Object.prototype.hasOwnProperty.call(allocations, key)) {
+            throw allocationExistsError({ sliceId, projectName });
+          }
+          const usedIps = collectUsedIps(allocations);
+          const usedPorts = collectUsedPorts(allocations);
+          const conflictsIp = usedIps.has(ip);
+          const conflictsPort = Object.values(portMap).some((port) => usedPorts.has(port));
+          if (conflictsIp || conflictsPort) return null;
+          const startedAt = toIsoTimestamp(nowFn());
+          const record = {
+            schemaVersion: 1,
+            sliceId,
+            branch,
+            projectName,
+            ip,
+            portMap,
+            composeFile,
+            ...(resolvedDerivedComposeFile === null
+              ? {}
+              : { derivedComposeFile: resolvedDerivedComposeFile }),
+            stackStatus: 'starting',
+            startedAt,
+          };
+          allocations[key] = {
+            projectName,
+            sliceId,
+            branch,
+            mainRoot: path.resolve(mainRoot),
+            ip,
+            ports: { ...portMap },
+            createdAt: startedAt,
+          };
+          writeAllocations(stateHome, { ...registry, schemaVersion: 1, allocations });
+          return record;
+        },
+        { async: true },
+      );
+      if (committed !== null) return committed;
     }
 
-    const usedIps = collectUsedIps(allocations);
-    const usedPorts = collectUsedPorts(allocations);
-    const ip = await selectIp({ sliceId, usedIps, probeIp });
-    const portMap = {};
-    for (const logicalPort of ports) {
-      const hostPort = await selectPort({ sliceId, logicalPort, usedPorts, probePort });
-      usedPorts.add(hostPort);
-      portMap[String(logicalPort)] = hostPort;
-    }
-
-    const startedAt = toIsoTimestamp(nowFn());
-    const record = {
-      schemaVersion: 1,
-      sliceId,
-      branch,
-      projectName,
-      ip,
-      portMap,
-      composeFile,
-      ...(resolvedDerivedComposeFile === null
-        ? {}
-        : { derivedComposeFile: resolvedDerivedComposeFile }),
-      stackStatus: 'starting',
-      startedAt,
-    };
-    allocations[key] = {
-      projectName,
-      sliceId,
-      branch,
-      mainRoot: path.resolve(mainRoot),
-      ip,
-      ports: { ...portMap },
-      createdAt: startedAt,
-    };
-    writeAllocations(stateHome, { ...registry, schemaVersion: 1, allocations });
-    return record;
-  });
+    throw new SliceError(
+      `Unable to commit sandbox allocation for slice "${sliceId}" after ${ALLOCATION_COMMIT_ATTEMPTS} attempt(s); selected coordinates changed concurrently`,
+      {
+        code: 'SANDBOX_ALLOCATION_CONFLICT',
+        details: { sliceId, projectName, attempts: ALLOCATION_COMMIT_ATTEMPTS },
+      },
+    );
+  })();
 }
 
 export function releaseSandboxAllocation({ mainRoot, sliceId, stateHome } = {}) {
