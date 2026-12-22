@@ -231,6 +231,7 @@ const forbiddenSandbox = () => ({
   waitForHealth: forbiddenDep('waitForHealth'),
   stopSandbox: forbiddenDep('stopSandbox'),
   releaseSandboxAllocation: forbiddenDep('releaseSandboxAllocation'),
+  probeSandboxStack: forbiddenDep('probeSandboxStack'),
 });
 
 const makePreflightDeps = (stateHome, env = {}, overrides = {}) => ({
@@ -304,6 +305,10 @@ const createFakePortproxy = ({ overrides = {}, onSync, onClear, onHelper } = {})
 };
 
 const createFakeSandboxRuntime = ({ paths, calls, onStart, onWait, onStop, sliceId }) => ({
+  probeSandboxStack: (args) => {
+    calls.push({ name: 'probeSandboxStack', args });
+    return { running: true, expectedServices: ['postgres'], runningServices: ['postgres'] };
+  },
   startSandbox: (args) => {
     calls.push({ name: 'startSandbox', args });
     assert.equal(
@@ -568,6 +573,7 @@ test('startSlice sandbox preflight rejects untracked/dirty compose, missing help
     startSandbox: forbiddenDep('startSandbox'),
     waitForHealth: forbiddenDep('waitForHealth'),
     stopSandbox: forbiddenDep('stopSandbox'),
+    probeSandboxStack: forbiddenDep('probeSandboxStack'),
   };
 
   await assertSliceError(
@@ -780,6 +786,7 @@ test('startSlice without session or sandbox transfers docs, copies ignored files
       waitForHealth: forbiddenDep('waitForHealth'),
       stopSandbox: forbiddenDep('stopSandbox'),
       releaseSandboxAllocation: forbiddenDep('releaseSandboxAllocation'),
+      probeSandboxStack: forbiddenDep('probeSandboxStack'),
     },
     portproxy: {
       isHelperInstalled: forbiddenDep('isHelperInstalled'),
@@ -1150,6 +1157,7 @@ test('startSlice rolls back when worktree.copy fails and makes no sandbox or por
       waitForHealth: forbiddenDep('waitForHealth'),
       stopSandbox: forbiddenDep('stopSandbox'),
       releaseSandboxAllocation: forbiddenDep('releaseSandboxAllocation'),
+      probeSandboxStack: forbiddenDep('probeSandboxStack'),
     },
     portproxy: {
       isHelperInstalled: forbiddenDep('isHelperInstalled'),

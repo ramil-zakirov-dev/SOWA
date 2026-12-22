@@ -257,6 +257,10 @@ const createFakePortproxy = ({ onSync, onClear, onHelper } = {}) => {
 };
 
 const createFakeSandboxRuntime = ({ calls, onStart, onWait, onStop }) => ({
+  probeSandboxStack: (args) => {
+    calls.push({ name: 'probeSandboxStack', args });
+    return { running: true, expectedServices: ['postgres'], runningServices: ['postgres'] };
+  },
   startSandbox: (args) => {
     calls.push({ name: 'startSandbox', args });
     if (onStart) return onStart(args);

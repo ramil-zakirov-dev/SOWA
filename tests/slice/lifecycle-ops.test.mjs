@@ -264,6 +264,7 @@ const createFakeSandboxRuntime = ({
   onStop,
   onAllocate,
   onRelease,
+  onProbe,
 } = {}) => ({
   allocateSandbox: (args) => {
     calls.push({ name: 'allocateSandbox', args });
@@ -276,6 +277,11 @@ const createFakeSandboxRuntime = ({
     events.push('release');
     if (onRelease) return onRelease(args);
     return realReleaseSandboxAllocation(args);
+  },
+  probeSandboxStack: (args) => {
+    calls.push({ name: 'probeSandboxStack', args });
+    if (onProbe) return onProbe(args);
+    return { running: true, expectedServices: ['postgres'], runningServices: ['postgres'] };
   },
   startSandbox: (args) => {
     calls.push({ name: 'startSandbox', args });
@@ -313,6 +319,7 @@ const setupActiveSlice = async (
     docs: docsOverride,
     composeText = DEFAULT_COMPOSE,
     configOverrides = {},
+    onProbe,
   } = {},
 ) => {
   const config = makeConfig({
@@ -332,7 +339,7 @@ const setupActiveSlice = async (
   const statePaths = statePathsFor(repo);
   const sandboxCalls = [];
   const events = [];
-  const sandboxApi = createFakeSandboxRuntime({ calls: sandboxCalls, events });
+  const sandboxApi = createFakeSandboxRuntime({ calls: sandboxCalls, events, onProbe });
   const portproxy = createFakePortproxy({ events });
   const env = sandbox ? { PG_PASS: 'secret-value' } : {};
   const writeSnapshots = [];
@@ -2567,10 +2574,245 @@ test('listStatus lists all live slices and reports detail rows with the exact st
   const detail = listStatus({ mainRoot: repo, sliceId: 'slice-two', deps });
   assert.equal(detail.length, 1);
   assert.deepEqual(detail[0], rows[1]);
+  let probeCalls = 0;
+  const guardedDeps = {
+    ...deps,
+    sandbox: {
+      ...sandboxApi,
+      probeSandboxStack: () => {
+        probeCalls += 1;
+        throw new Error('listStatus must not probe sandbox runtime');
+      },
+    },
+  };
+  const guardedRows = listStatus({ mainRoot: repo, deps: guardedDeps });
+  assert.deepEqual(guardedRows, rows);
+  const guardedDetail = listStatus({
+    mainRoot: repo,
+    sliceId: 'slice-two',
+    deps: guardedDeps,
+  });
+  assert.deepEqual(guardedDetail, detail);
+  assert.equal(probeCalls, 0);
+  assert.equal(
+    sandboxCalls.some((call) => call.name === 'probeSandboxStack'),
+    false,
+  );
   assert.throws(
     () => listStatus({ mainRoot: repo, sliceId: 'missing-slice', deps }),
     (err) => err instanceof SliceError && /does not exist/i.test(err.message),
   );
+});
+
+test('resumeSlice probes a persisted running sandbox, preserves a live stack, and syncs portproxy', async (t) => {
+  const fixture = await setupActiveSlice(t, { sandbox: true });
+  const { repo, statePaths, worktreePath, deps } = fixture;
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  const configBefore = readSlice(statePaths, SLICE_ID).config;
+  const callsBefore = fixture.sandboxCalls.length;
+  const portproxySyncBefore = fixture.portproxy.calls.filter(
+    (call) => call.name === 'syncPortproxy',
+  ).length;
+
+  const resumed = await resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps });
+
+  assert.equal(resumed.phase, 'active');
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  const probes = newCalls.filter((call) => call.name === 'probeSandboxStack');
+  assert.equal(probes.length, 1);
+  assert.deepEqual(probes[0].args.sandboxRecord, sandboxBefore);
+  assert.deepEqual(probes[0].args.config, configBefore);
+  assert.equal(probes[0].args.worktreePath, worktreePath);
+  assert.deepEqual(probes[0].args.deps, deps.sandboxDeps);
+  assert.equal(newCalls.filter((call) => call.name === 'startSandbox').length, 0);
+  assert.equal(newCalls.filter((call) => call.name === 'stopSandbox').length, 0);
+  assert.equal(newCalls.filter((call) => call.name === 'waitForHealth').length, 1);
+  assert.equal(
+    fixture.portproxy.calls.filter((call) => call.name === 'syncPortproxy').length,
+    portproxySyncBefore + 1,
+  );
+  assert.deepEqual(readSandbox(statePaths, SLICE_ID), sandboxBefore);
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, 'active');
+});
+
+test('resumeSlice restarts a dead persisted-running sandbox even when health_service is null', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    configOverrides: { healthService: null },
+    onProbe: () => ({
+      running: false,
+      expectedServices: ['postgres'],
+      runningServices: [],
+    }),
+  });
+  const { repo, statePaths, deps } = fixture;
+  assert.equal(readSlice(statePaths, SLICE_ID).config.sandbox.healthService, null);
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  const callsBefore = fixture.sandboxCalls.length;
+  const portproxySyncBefore = fixture.portproxy.calls.filter(
+    (call) => call.name === 'syncPortproxy',
+  ).length;
+
+  const resumed = await resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps });
+
+  assert.equal(resumed.phase, 'active');
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  assert.equal(newCalls.filter((call) => call.name === 'probeSandboxStack').length, 1);
+  const starts = newCalls.filter((call) => call.name === 'startSandbox');
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0].args.sandboxRecord, sandboxBefore);
+  assert.equal(readSandbox(statePaths, SLICE_ID).stackStatus, 'running');
+  assert.equal(
+    fixture.portproxy.calls.filter((call) => call.name === 'syncPortproxy').length,
+    portproxySyncBefore + 1,
+  );
+});
+
+test('resumeSlice propagates a probe SliceError unchanged without stack mutation or portproxy sync', async (t) => {
+  const probeError = new SliceError('sandbox runtime probe failed', {
+    code: 'SANDBOX_STACK_PROBE_FAILED',
+    details: { stage: 'running_services' },
+  });
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onProbe: () => {
+      throw probeError;
+    },
+  });
+  const { repo, statePaths, deps } = fixture;
+  const sliceBefore = readSlice(statePaths, SLICE_ID);
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  const callsBefore = fixture.sandboxCalls.length;
+  const portproxyMutationBefore = fixture.portproxy.calls.filter((call) =>
+    ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+  ).length;
+
+  await assert.rejects(
+    resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps }),
+    (err) => {
+      assert.equal(err, probeError);
+      return true;
+    },
+  );
+
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, sliceBefore.phase);
+  assert.equal(readSandbox(statePaths, SLICE_ID).stackStatus, sandboxBefore.stackStatus);
+  assert.deepEqual(readSandbox(statePaths, SLICE_ID), sandboxBefore);
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  assert.equal(
+    newCalls.filter((call) => ['startSandbox', 'stopSandbox'].includes(call.name)).length,
+    0,
+  );
+  assert.equal(
+    fixture.portproxy.calls.filter((call) =>
+      ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+    ).length,
+    portproxyMutationBefore,
+  );
+});
+
+test('resumeSlice wraps non-SliceError probe failures as SANDBOX_STACK_PROBE_FAILED', async (t) => {
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onProbe: () => {
+      throw new Error('probe transport exploded');
+    },
+  });
+  const { repo, statePaths, deps } = fixture;
+  const sliceBefore = readSlice(statePaths, SLICE_ID);
+  const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+  const callsBefore = fixture.sandboxCalls.length;
+  const portproxyMutationBefore = fixture.portproxy.calls.filter((call) =>
+    ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+  ).length;
+
+  await assertSliceError(
+    resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps }),
+    (err) => {
+      assert.match(
+        err.message,
+        /Sandbox stack probe failed for slice "demo-slice" during resume/,
+      );
+      assert.equal(err.details?.error, 'probe transport exploded');
+      return true;
+    },
+    'SANDBOX_STACK_PROBE_FAILED',
+  );
+
+  assert.equal(readSlice(statePaths, SLICE_ID).phase, sliceBefore.phase);
+  assert.equal(readSandbox(statePaths, SLICE_ID).stackStatus, sandboxBefore.stackStatus);
+  assert.deepEqual(readSandbox(statePaths, SLICE_ID), sandboxBefore);
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  assert.equal(
+    newCalls.filter((call) => ['startSandbox', 'stopSandbox'].includes(call.name)).length,
+    0,
+  );
+  assert.equal(
+    fixture.portproxy.calls.filter((call) =>
+      ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+    ).length,
+    portproxyMutationBefore,
+  );
+});
+
+test('resumeSlice rejects invalid probe results with SANDBOX_STACK_PROBE_FAILED', async (t) => {
+  for (const result of [null, { running: 'yes' }]) {
+    const fixture = await setupActiveSlice(t, {
+      sandbox: true,
+      onProbe: () => result,
+    });
+    const { repo, statePaths, deps } = fixture;
+    const sandboxBefore = readSandbox(statePaths, SLICE_ID);
+    const callsBefore = fixture.sandboxCalls.length;
+    const portproxyMutationBefore = fixture.portproxy.calls.filter((call) =>
+      ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+    ).length;
+
+    await assertSliceError(
+      resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps }),
+      /invalid result/i,
+      'SANDBOX_STACK_PROBE_FAILED',
+    );
+
+    assert.equal(readSlice(statePaths, SLICE_ID).phase, 'active');
+    assert.equal(readSandbox(statePaths, SLICE_ID).stackStatus, sandboxBefore.stackStatus);
+    assert.deepEqual(readSandbox(statePaths, SLICE_ID), sandboxBefore);
+    const newCalls = fixture.sandboxCalls.slice(callsBefore);
+    assert.equal(
+      newCalls.filter((call) => ['startSandbox', 'stopSandbox'].includes(call.name)).length,
+      0,
+    );
+    assert.equal(
+      fixture.portproxy.calls.filter((call) =>
+        ['syncPortproxy', 'clearPortproxyRules'].includes(call.name),
+      ).length,
+      portproxyMutationBefore,
+    );
+  }
+});
+
+test('resumeSlice starts a persisted stopped sandbox without probing runtime state', async (t) => {
+  let probeCalls = 0;
+  const fixture = await setupActiveSlice(t, {
+    sandbox: true,
+    onFailed: 'containers',
+    onProbe: () => {
+      probeCalls += 1;
+      throw new Error('probe must not run for a stopped sandbox');
+    },
+  });
+  const { repo, statePaths, deps } = fixture;
+  await abortSlice({ mainRoot: repo, sliceId: SLICE_ID, deps });
+  assert.equal(readSandbox(statePaths, SLICE_ID).stackStatus, 'stopped');
+  const callsBefore = fixture.sandboxCalls.length;
+
+  const resumed = await resumeSlice({ mainRoot: repo, sliceId: SLICE_ID, deps });
+
+  assert.equal(resumed.phase, 'active');
+  assert.equal(probeCalls, 0);
+  const newCalls = fixture.sandboxCalls.slice(callsBefore);
+  assert.equal(newCalls.filter((call) => call.name === 'probeSandboxStack').length, 0);
+  assert.equal(newCalls.filter((call) => call.name === 'startSandbox').length, 1);
 });
 
 test('handleSessionBoundary completes a pending resume from an aborted slice only after worktree confirmation', async (t) => {

@@ -403,6 +403,12 @@ const buildContext = (options) => {
         sandboxModule.waitForHealth,
       ),
       stopSandbox: pickModuleFn(deps, 'sandbox', 'stopSandbox', sandboxModule.stopSandbox),
+      probeSandboxStack: pickModuleFn(
+        deps,
+        'sandbox',
+        'probeSandboxStack',
+        sandboxModule.probeSandboxStack,
+      ),
     },
     portproxy: {
       syncPortproxy: pickModuleFn(
@@ -3058,6 +3064,7 @@ const hasSandboxWrapperOverride = (ctx) => {
     'buildManagedComposeEnv',
     'wslPath',
     'buildComposeCommand',
+    'probeSandboxStack',
   ]) {
     if (typeof deps[key] === 'function') return true;
   }
@@ -5119,7 +5126,36 @@ const ensureResumeStackLocked = async (ctx, { mainRoot, paths, sliceId }) => {
 
   if (isPlainObject(sandboxRecord)) {
     if (sandboxRecord.stackStatus === 'running') {
-      if (shouldRunCloseHealthCheck(ctx) || hasExplicitWaitForHealth(ctx)) {
+      let probe;
+      try {
+        probe = await Promise.resolve(
+          ctx.sandbox.probeSandboxStack({
+            sandboxRecord,
+            config: current.config,
+            worktreePath,
+            deps: ctx.sandboxDeps,
+          }),
+        );
+      } catch (err) {
+        if (err instanceof SliceError) throw err;
+        throw toSliceError(
+          err,
+          'SANDBOX_STACK_PROBE_FAILED',
+          `Sandbox stack probe failed for slice "${sliceId}" during resume`,
+        );
+      }
+      if (!isPlainObject(probe) || typeof probe.running !== 'boolean') {
+        throw new SliceError(
+          `Sandbox stack probe for slice "${sliceId}" returned an invalid result`,
+          {
+            code: 'SANDBOX_STACK_PROBE_FAILED',
+            details: { sliceId },
+          },
+        );
+      }
+      if (probe.running === false) {
+        await startAndWait(sandboxRecord);
+      } else if (shouldRunCloseHealthCheck(ctx) || hasExplicitWaitForHealth(ctx)) {
         let healthy;
         try {
           healthy = await Promise.resolve(

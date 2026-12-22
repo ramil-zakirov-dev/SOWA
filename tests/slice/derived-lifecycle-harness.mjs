@@ -135,7 +135,7 @@ const createFakePortproxy = ({ events = [] } = {}) => {
   return api;
 };
 
-const createFakeSandboxRuntime = ({ calls, events = [] }) => ({
+const createFakeSandboxRuntime = ({ calls, events = [], onProbe }) => ({
   allocateSandbox: (args) => {
     calls.push({ name: 'allocateSandbox', args });
     events.push('allocate');
@@ -145,6 +145,11 @@ const createFakeSandboxRuntime = ({ calls, events = [] }) => ({
     calls.push({ name: 'releaseSandboxAllocation', args });
     events.push('release');
     return realReleaseSandboxAllocation(args);
+  },
+  probeSandboxStack: (args) => {
+    calls.push({ name: 'probeSandboxStack', args });
+    if (onProbe) return onProbe(args);
+    return { running: true, expectedServices: ['postgres'], runningServices: ['postgres'] };
   },
   startSandbox: (args) => {
     calls.push({ name: 'startSandbox', args });
