@@ -439,6 +439,13 @@ const writeSliceResult = (writeOut, action, sliceId, result) => {
   writeOut(`${line}\n`);
 };
 
+const writeResultWarnings = (writeErr, result) => {
+  if (!isPlainObject(result) || !Array.isArray(result.warnings)) return;
+  for (const warning of result.warnings) {
+    writeErr(`Warning: ${String(warning)}\n`);
+  }
+};
+
 const escapePowerShellSingleQuoted = (value) => String(value).replace(/'/g, "''");
 
 const buildElevatedRequest = (action, scriptPath) => {
@@ -518,7 +525,7 @@ const runPortproxyScript = async (action, context) => {
 };
 
 const runSliceAction = async (action, rest, context) => {
-  const { options, env, writeOut } = context;
+  const { options, env, writeOut, writeErr } = context;
 
   if (action === 'start') {
     const values = parseOptions(
@@ -546,6 +553,7 @@ const runSliceAction = async (action, rest, context) => {
       }),
     );
     writeStartOutput(writeOut, values.sliceId, record, mainRoot);
+    writeResultWarnings(writeErr, record);
     return 0;
   }
 
@@ -689,6 +697,7 @@ const runSliceAction = async (action, rest, context) => {
   if (action === 'teardown') request.volumes = values.volumes === true;
   const result = await Promise.resolve(lifecycleFn(request));
   writeSliceResult(writeOut, action, values.sliceId, result);
+  writeResultWarnings(writeErr, result);
   return 0;
 };
 

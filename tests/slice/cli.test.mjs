@@ -387,6 +387,43 @@ test('slice start omits sliceId when not supplied', async () => {
   assert.equal('session' in options, false);
 });
 
+test('slice start prints lifecycle warnings to stderr while keeping stdout unchanged', async () => {
+  const harness = makeDispatchHarness();
+  const warning = 'service "app" uses mutable image "app:1.2" (mutable tag)';
+  harness.options.startSlice = async (options) => {
+    harness.calls.lifecycle.startSlice = options;
+    return {
+      sliceId: 'alpha',
+      phase: 'active',
+      worktreePath: path.join(harness.root, '.worktrees', 'alpha'),
+      branch: 'feat/alpha',
+      warnings: [warning],
+    };
+  };
+  const result = await captureCli(
+    ['slice', 'start', '--spec', 'docs/spec.md', '--plan', 'docs/plan.md', '--slice', 'Alpha'],
+    harness.options,
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Slice alpha started/);
+  assert.match(result.stdout, /Phase: active/);
+  assert.match(result.stdout, /worktrees/);
+  assert.match(result.stdout, /feat\/alpha/);
+  assert.equal(result.stderr, `Warning: ${warning}\n`);
+});
+
+test('slice resume prints lifecycle warnings to stderr while keeping stdout unchanged', async () => {
+  const harness = makeDispatchHarness();
+  harness.options.resumeSlice = async (options) => {
+    harness.calls.lifecycle.resumeSlice = options;
+    return { sliceId: 'alpha', phase: 'active', warnings: ['resume warning'] };
+  };
+  const result = await captureCli(['slice', 'resume', '--slice', 'alpha'], harness.options);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, 'Slice alpha: phase active\n');
+  assert.equal(result.stderr, 'Warning: resume warning\n');
+});
+
 test('slice lifecycle commands pass mainRoot, sliceId, and flags to lifecycle functions', async () => {
   const cases = [
     {

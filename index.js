@@ -777,6 +777,11 @@ const formatSliceRecordResult = (actionLabel, requestedSliceId, result) => {
   if (isNonEmptyString(result.sessionId)) lines.push(`Session: ${result.sessionId}`);
   if (isNonEmptyString(result.worktreePath)) lines.push(`Worktree: ${result.worktreePath}`);
   if (isNonEmptyString(result.branch)) lines.push(`Branch: ${result.branch}`);
+  if (Array.isArray(result.warnings)) {
+    for (const warning of result.warnings) {
+      lines.push(`Warning: ${String(warning)}`);
+    }
+  }
   return lines.join('\n');
 };
 

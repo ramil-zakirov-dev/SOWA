@@ -689,6 +689,57 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   assert.equal(statusOneCall.args.mainRoot, repoRoot);
 });
 
+test('slice start and resume tool content appends warning lines', async (t) => {
+  const definitions = new Map();
+  const repoRoot = makeTempDir(t, 'sowa-plugin-warning-repo-');
+  const ctx = {
+    tool: {
+      transform: async (fn) => {
+        fn({ add: (def) => definitions.set(def.name, def) });
+      },
+    },
+    session: {
+      get: async ({ sessionID }) => ({
+        data: { id: sessionID, location: { directory: repoRoot } },
+      }),
+      move: async () => {},
+    },
+  };
+  const lifecycle = {
+    startSlice: async () => ({
+      sliceId: 'canonical-demo',
+      phase: 'active',
+      warnings: ['warning one'],
+    }),
+    resumeSlice: async () => ({
+      sliceId: 'demo-slice',
+      phase: 'active',
+      warnings: ['warning two'],
+    }),
+  };
+  await registerSliceTools(ctx, {
+    logger: silentLogger,
+    deps: { mainRoot: repoRoot, lifecycle },
+  });
+  const toolContext = { sessionID: 'session-42' };
+
+  const startText = readToolContent(
+    await definitions
+      .get('sowa_slice_start')
+      .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md' }, toolContext),
+  );
+  assert.match(startText, /phase active/);
+  assert.equal(startText.endsWith('\nWarning: warning one'), true);
+
+  const resumeText = readToolContent(
+    await definitions
+      .get('sowa_slice_resume')
+      .execute({ sliceId: 'demo-slice' }, toolContext),
+  );
+  assert.match(resumeText, /phase active/);
+  assert.equal(resumeText.endsWith('\nWarning: warning two'), true);
+});
+
 test('slice tools resolve mainRoot from V2 session location and injected roots', async (t) => {
   const makeStatusDefinitions = async ({
     ctx = {},
