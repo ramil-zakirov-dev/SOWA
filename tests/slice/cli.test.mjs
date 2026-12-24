@@ -213,6 +213,14 @@ const makeDispatchHarness = (overrides = {}) => {
     return typeof result === 'function' ? result(options) : result;
   };
   const defaults = {
+    acceptPlan: recordLifecycle('acceptPlan', {
+      mode: 'direct',
+      sliceId: 'alpha',
+      specPath: 'docs/spec.md',
+      planPath: 'docs/plan.md',
+      docsCommit: 'a'.repeat(40),
+      sliceBaseSha: 'a'.repeat(40),
+    }),
     startSlice: recordLifecycle('startSlice', {
       sliceId: 'alpha',
       phase: 'active',
@@ -246,6 +254,13 @@ test('CLI usage errors exit 2 with message and usage on stderr', async () => {
   const cases = [
     { argv: [], pattern: /Missing command/i },
     { argv: ['bogus', 'action'], pattern: /Unknown command/i },
+    { argv: ['plan'], pattern: /Missing plan action/i },
+    { argv: ['plan', 'nope'], pattern: /Unknown plan action/i },
+    { argv: ['plan', 'accept'], pattern: /Missing required option "--spec"/ },
+    {
+      argv: ['plan', 'accept', '--spec', 'a.md'],
+      pattern: /Missing required option "--plan"/,
+    },
     { argv: ['slice'], pattern: /Missing slice action/i },
     { argv: ['slice', 'nope'], pattern: /Unknown slice action/i },
     { argv: ['slice', 'start'], pattern: /Missing required option "--spec"/ },
@@ -342,6 +357,57 @@ test('unknown slice id exits 1 with message on stderr', async (t) => {
   assert.equal(injected.stdout, '');
   assert.match(injected.stderr, /does not exist/);
   assert.doesNotMatch(injected.stderr, /Usage:/);
+});
+
+test('plan accept dispatches to acceptPlan and prints the direct docs commit', async () => {
+  const harness = makeDispatchHarness();
+  const result = await captureCli(
+    ['plan', 'accept', '--spec', 'docs/spec.md', '--plan', 'docs/plan.md', '--slice', 'Alpha'],
+    harness.options,
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  const options = harness.calls.lifecycle.acceptPlan;
+  assert.deepEqual(options, {
+    mainRoot: harness.root,
+    inputRoot: path.resolve(harness.options.cwd),
+    specPath: 'docs/spec.md',
+    planPath: 'docs/plan.md',
+    sliceId: 'Alpha',
+    env: harness.env,
+    stateHome: harness.stateHome,
+  });
+  assert.match(result.stdout, /Plan accepted: slice alpha/);
+  assert.match(result.stdout, /Mode: direct \(worktree isolation disabled\)/);
+  assert.match(result.stdout, /Docs commit: a{40}/);
+  assert.match(result.stdout, /Spec: docs\/spec\.md/);
+  assert.match(result.stdout, /Plan: docs\/plan\.md/);
+});
+
+test('plan accept prints the isolated slice start output with its docs commit', async () => {
+  const harness = makeDispatchHarness();
+  harness.options.acceptPlan = async (options) => {
+    harness.calls.lifecycle.acceptPlan = options;
+    return {
+      mode: 'isolated',
+      sliceId: 'alpha',
+      phase: 'active',
+      worktreePath: path.join(harness.root, '.worktrees', 'alpha'),
+      branch: 'feat/alpha',
+      sliceBaseSha: 'b'.repeat(40),
+    };
+  };
+  const result = await captureCli(
+    ['plan', 'accept', '--spec', 'docs/spec.md', '--plan', 'docs/plan.md'],
+    harness.options,
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.match(result.stdout, /Slice alpha started/);
+  assert.match(result.stdout, /Phase: active/);
+  assert.match(result.stdout, /Worktree: .*worktrees/);
+  assert.match(result.stdout, /Branch: feat\/alpha/);
+  assert.match(result.stdout, /Docs commit: b{40}/);
 });
 
 test('slice start dispatches to startSlice without a session and prints worktree path', async () => {

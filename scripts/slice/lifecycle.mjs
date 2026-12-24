@@ -2808,6 +2808,123 @@ export async function startSlice(options = {}) {
   }
 }
 
+export async function acceptPlan(options = {}) {
+  try {
+    if (!isPlainObject(options)) {
+      throw new SliceError('acceptPlan options must be an object', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    if (
+      typeof options.mainRoot !== 'string' ||
+      options.mainRoot.trim().length === 0 ||
+      options.mainRoot.includes('\0')
+    ) {
+      throw new SliceError('acceptPlan requires a repository root path', {
+        code: 'LIFECYCLE_INVALID_ARGS',
+      });
+    }
+    const ctx = buildContext(options);
+    const mainRoot = path.resolve(options.mainRoot);
+    const loaded = await Promise.resolve(ctx.config.loadConfig(mainRoot, { env: ctx.env }));
+    if (!isPlainObject(loaded) || !isPlainObject(loaded.worktree) || !isPlainObject(loaded.sandbox)) {
+      throw new SliceError('SOWA configuration is invalid', { code: 'CONFIG_INVALID' });
+    }
+    if (loaded.worktree.enabled === true) {
+      const record = await startSlice(options);
+      return { ...record, mode: 'isolated' };
+    }
+
+    const specItem = normalizeDocsFile(mainRoot, options.specPath, 'spec');
+    const planItem = normalizeDocsFile(mainRoot, options.planPath, 'plan');
+    if (specItem.rel === planItem.rel) {
+      throw new SliceError('specPath and planPath must refer to different files', {
+        code: 'DOCS_PATH_INVALID',
+        details: { path: specItem.rel },
+      });
+    }
+    const rawSliceId =
+      options.sliceId === undefined || options.sliceId === null
+        ? path.posix.basename(planItem.rel).replace(/\.md$/i, '')
+        : options.sliceId;
+    const sliceId = ctx.config.canonicalSliceId(rawSliceId);
+    if (typeof sliceId !== 'string' || !SLICE_ID_PATTERN.test(sliceId)) {
+      throw new SliceError(`Invalid slice id "${String(rawSliceId)}"`, {
+        code: 'INVALID_SLICE_ID',
+        details: { sliceId: rawSliceId },
+      });
+    }
+
+    const docsRels = [specItem.rel, planItem.rel];
+    const dirty = await Promise.resolve(ctx.git.getDirty(mainRoot));
+    if (!Array.isArray(dirty)) {
+      throw new SliceError('Git status returned an invalid result', {
+        code: 'GIT_INVALID_OUTPUT',
+      });
+    }
+    const docsDirty = dirty.some(
+      (entry) =>
+        isPlainObject(entry) &&
+        typeof entry.path === 'string' &&
+        docsRels.includes(entry.path),
+    );
+    if (!docsDirty) {
+      const tracked = [];
+      for (const rel of docsRels) {
+        tracked.push(await Promise.resolve(ctx.git.isTrackedAtHead(mainRoot, rel)));
+      }
+      if (tracked.every(Boolean)) {
+        const head = await Promise.resolve(ctx.git.getHead(mainRoot));
+        if (typeof head !== 'string' || head.trim().length === 0) {
+          throw new SliceError('Git returned an invalid HEAD commit id', {
+            code: 'GIT_INVALID_OUTPUT',
+          });
+        }
+        return {
+          mode: 'direct',
+          sliceId,
+          specPath: specItem.rel,
+          planPath: planItem.rel,
+          docsCommit: head,
+          sliceBaseSha: head,
+          alreadyCommitted: true,
+        };
+      }
+      throw new SliceError(
+        `No changes to commit for spec "${specItem.rel}" and plan "${planItem.rel}"; ensure both are tracked or unignored in the current checkout`,
+        {
+          code: 'DOCS_NOT_COMMITTED',
+          details: { specPath: specItem.rel, planPath: planItem.rel },
+        },
+      );
+    }
+
+    const docsCommit = await Promise.resolve(
+      ctx.git.commitDocs(mainRoot, docsRels, sliceId),
+    );
+    if (typeof docsCommit !== 'string' || docsCommit.trim().length === 0) {
+      throw new SliceError('Git returned an invalid docs commit id', {
+        code: 'GIT_INVALID_OUTPUT',
+      });
+    }
+    return {
+      mode: 'direct',
+      sliceId,
+      specPath: specItem.rel,
+      planPath: planItem.rel,
+      docsCommit,
+      sliceBaseSha: docsCommit,
+    };
+  } catch (err) {
+    if (err instanceof SliceError) throw err;
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SliceError(`Plan acceptance failed: ${detail}`, {
+      code: 'PLAN_ACCEPT_FAILED',
+      details: { error: detail },
+    });
+  }
+}
+
 export async function recoverStartPhases(options = {}) {
   try {
     if (!isPlainObject(options)) {

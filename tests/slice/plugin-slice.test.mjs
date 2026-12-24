@@ -39,6 +39,7 @@ import { setupDerivedSliceFixture } from './derived-lifecycle-harness.mjs';
 
 const SLICE_ID = 'demo-slice';
 const TOOL_NAMES = [
+  'sowa_plan_accept',
   'sowa_slice_start',
   'sowa_slice_resume',
   'sowa_slice_close',
@@ -453,7 +454,7 @@ test('registerSliceTools warns and returns empty when tool.transform is unavaila
   assert.ok(warns.some((args) => String(args[0]).includes('tool.transform')));
 });
 
-test('registerSliceTools registers seven tools with JSON input schemas', async () => {
+test('registerSliceTools registers eight tools with JSON input schemas', async () => {
   const definitions = new Map();
   const ctx = {
     tool: {
@@ -481,6 +482,14 @@ test('registerSliceTools registers seven tools with JSON input schemas', async (
     assert.equal(def.input.additionalProperties, false);
   }
 
+  assert.deepEqual(
+    Object.keys(definitions.get('sowa_plan_accept').input.properties).sort(),
+    ['plan', 'sliceId', 'spec'],
+  );
+  assert.deepEqual(definitions.get('sowa_plan_accept').input.required, [
+    'spec',
+    'plan',
+  ]);
   assert.deepEqual(
     Object.keys(definitions.get('sowa_slice_start').input.properties).sort(),
     ['plan', 'sliceId', 'spec'],
@@ -551,6 +560,7 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   const calls = [];
   const lifecycle = {};
   for (const fnName of [
+    'acceptPlan',
     'startSlice',
     'resumeSlice',
     'closeSlice',
@@ -561,6 +571,15 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
   ]) {
     lifecycle[fnName] = async (args) => {
       calls.push({ name: fnName, args });
+      if (fnName === 'acceptPlan') {
+        return {
+          mode: 'direct',
+          sliceId: 'canonical-demo',
+          specPath: args.specPath,
+          planPath: args.planPath,
+          docsCommit: 'a'.repeat(40),
+        };
+      }
       if (fnName === 'startSlice') {
         return {
           sliceId: 'canonical-demo',
@@ -605,6 +624,25 @@ test('slice tools forward canonical inputs and session adapters to lifecycle hel
       .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md' }, toolContext),
   );
   assert.match(startText, /canonical-demo/);
+  const acceptText = readToolContent(
+    await definitions
+      .get('sowa_plan_accept')
+      .execute({ spec: 'docs/spec.md', plan: 'docs/plan.md', sliceId: 'My Slice' }, toolContext),
+  );
+  assert.match(acceptText, /Plan accepted: slice canonical-demo/);
+  assert.match(acceptText, /Mode: direct/);
+  assert.match(acceptText, /Docs commit: a{40}/);
+  assert.match(acceptText, /Spec: .*docs[\\/]spec\.md/);
+  assert.match(acceptText, /Plan: .*docs[\\/]plan\.md/);
+  const acceptCall = calls.find((call) => call.name === 'acceptPlan');
+  assert.equal(acceptCall.args.mainRoot, repoRoot);
+  assert.equal(acceptCall.args.inputRoot, repoRoot);
+  assert.equal(acceptCall.args.specPath, path.resolve(repoRoot, 'docs/spec.md'));
+  assert.equal(acceptCall.args.planPath, path.resolve(repoRoot, 'docs/plan.md'));
+  assert.equal(acceptCall.args.sliceId, 'My Slice');
+  assert.equal(acceptCall.args.sessionId, 'session-42');
+  assert.equal(acceptCall.args.env, env);
+  assert.equal(acceptCall.args.stateHome, stateHome);
   const startCall = calls.find((call) => call.name === 'startSlice');
   assert.equal(startCall.args.mainRoot, repoRoot);
   assert.equal(startCall.args.inputRoot, repoRoot);

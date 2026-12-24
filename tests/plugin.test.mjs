@@ -278,6 +278,7 @@ test('setup registers slice tools alongside agents and hooks', async () => {
 
   assert.equal(registeredAgents.length, 6);
   assert.deepEqual(registeredTools, [
+    'sowa_plan_accept',
     'sowa_slice_start',
     'sowa_slice_resume',
     'sowa_slice_close',

@@ -12,6 +12,8 @@ const CHECK_SCRIPT = path.join(REPO_ROOT, 'scripts', 'check-contracts.mjs');
 
 const WORKFLOW_REQUIRED_TOKENS = [
   '{{SOWA_CLI}}',
+  'sowa_plan_accept',
+  'plan accept',
   'sowa_slice_start',
   'sowa_slice_resume',
   'sowa_slice_close',
@@ -107,6 +109,9 @@ test('README documents opt-in slice isolation disabled by default', () => {
   assert.match(readme, /opt-in/i);
   assert.ok(readme.includes('enabled: false'), 'README must mention disabled config');
   assert.ok(readme.includes('unchanged'), 'README must state default behavior is unchanged');
+  assert.ok(readme.includes('sowa_plan_accept'), 'README must document plan acceptance docs commit');
+  assert.ok(readme.includes('plan accept'), 'README must document the plan accept CLI');
+  assert.match(readme, /commit.*spec and plan.*path-scoped/i);
 });
 
 test('checkContracts returns no errors for the repository', () => {

@@ -115,6 +115,9 @@ test('workflow rules include compaction gate tokens and stop-gate prohibitions',
     section7,
     /auto-start turn[\s\S]*?sowa_slice_start[\s\S]*?repository-relative spec and plan paths before executing any task/,
   );
+  assert.match(section7, /sowa_plan_accept/);
+  assert.match(section7, /plan accept --spec <spec> --plan <plan>/);
+  assert.match(section7, /always commits the spec and plan markdown path-scoped/i);
   assert.match(section7, /whether compaction ran or was skipped/i);
 
   assert.ok(!workflow.includes('compaction.mode'), 'workflow text must stay mode-independent');
@@ -154,6 +157,8 @@ test('README documents compaction and execution configuration and repository sha
   assert.match(readme, /non-git directory/i);
   assert.match(readme, /isolation disabled/i);
   assert.match(readme, /worktree isolation enabled/i);
+  assert.match(readme, /sowa_plan_accept/);
+  assert.match(readme, /commits the spec and plan markdown path-scoped/i);
   assert.ok(
     readme.includes(
       'owner plan-approval and route-override pause is removed only when `execution.auto_start: true`',

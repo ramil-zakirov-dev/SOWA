@@ -269,29 +269,30 @@ on dispatch unless configured explicitly. If `plan-executor`, `task-verifier`,
 or `slice-verifier` is unavailable, stop — do not silently replace it with
 `general`.
 
-## 7. Conditional Slice Isolation
+## 7. Plan Acceptance and Conditional Slice Isolation
 
 Isolation is opt-in through a committed `.sowa/config.json` with worktree or
-sandbox settings enabled. When no config exists or `enabled: false`, the
-workflow above applies unchanged and no isolation tool has side effects.
-
-When isolation is enabled:
+sandbox settings enabled. When no config exists or `enabled: false`, no
+worktree, sandbox, or other isolation operation is created and no isolation tool has side effects.
 
 1. After the plan is approved and before execution starts, call the plugin
-   tool `sowa_slice_start` with the spec and plan paths (or run
-   `{{SOWA_CLI}} slice start --spec <spec> --plan <plan>`). When execution
+   tool `sowa_plan_accept` with the spec and plan paths (or run
+   `{{SOWA_CLI}} plan accept --spec <spec> --plan <plan>`). When execution
    starts in a plugin-injected auto-start turn after the plan gate, whether
-   compaction ran or was skipped, call `sowa_slice_start` with the
-   repository-relative spec and plan paths before executing any task. If the
-   main working tree is
-   dirty beyond the current slice's new untracked spec and plan, or the
-   worktree path `.worktrees/<slice-id>` is not ignored, stop and warn: list
-   the dirty paths or tell the owner to add `.worktrees/` to the committed
-   `.gitignore`. Do not start execution until resolved.
-2. Execute tasks and verifiers in the slice worktree (the session moves there
-   after start), passing the explicit slice id. Use
-   `{{SOWA_CLI}} slice exec --slice <id> -- <command...>` for commands that
-   require sandbox environment variables.
+   compaction ran or was skipped, call `sowa_plan_accept` (which delegates to
+   `sowa_slice_start` when worktree isolation is enabled) with the
+   repository-relative spec and plan paths before executing any task. It
+   always commits the spec and plan markdown path-scoped. When worktree
+   isolation is enabled it also starts the isolated slice worktree and moves
+   session context there; when isolation is disabled it creates the docs
+   commit in the current checkout and leaves execution there.
+2. When worktree isolation is enabled, if the main working tree is dirty beyond the current slice's new untracked spec and plan, or the worktree
+   path `.worktrees/<slice-id>` is not ignored, stop and warn: list the dirty
+   paths or tell the owner to add `.worktrees/` to the committed `.gitignore`.
+   Do not start execution until resolved. Execute tasks and verifiers in the
+   slice worktree (the session moves there after start), passing the explicit
+   slice id. Use `{{SOWA_CLI}} slice exec --slice <id> -- <command...>` for
+   commands that require sandbox environment variables.
 3. Reattach an active or aborted slice with `sowa_slice_resume` (or
    `{{SOWA_CLI}} slice resume --slice <id>`), and inspect phases with
    `sowa_slice_status` (or `{{SOWA_CLI}} slice status`).

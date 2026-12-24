@@ -219,7 +219,8 @@ in automated tests.
 Slice isolation is opt-in through a committed `.sowa/config.json` at the
 repository root. Without that file (or with isolation disabled via
 `enabled: false`), SOWA behavior is unchanged and no worktree, WSL, Podman, or
-`netsh` command runs.
+`netsh` command runs; `sowa_plan_accept` still commits the slice spec and plan
+markdown path-scoped in the current checkout before the first task.
 
 When enabled:
 
@@ -255,11 +256,19 @@ When enabled:
   one-time helper install:
   `node scripts/slice.mjs portproxy install` (then `status` or `uninstall`).
   Normal slice work stays unelevated.
-- **CLI and plugin tools** — plugin tools cover `sowa_slice_start`,
-  `sowa_slice_resume`, `sowa_slice_close`, `sowa_slice_abort`,
-  `sowa_slice_discard`, `sowa_slice_recover`, and `sowa_slice_status`. All
-  seven slice tools are direct tools (`options: { codemode: false }`) that
-  return text/JSON content in `Tool.Result`. The CLI exposes `slice start`,
+- **CLI and plugin tools** — plugin tools cover `sowa_plan_accept`,
+  `sowa_slice_start`, `sowa_slice_resume`, `sowa_slice_close`,
+  `sowa_slice_abort`, `sowa_slice_discard`, `sowa_slice_recover`, and
+  `sowa_slice_status`. All eight slice and plan-acceptance tools are direct
+  tools (`options: { codemode: false }`) that return text/JSON content in
+  `Tool.Result`. Before executing the first task after plan approval (including
+  auto-start turns after the plan gate), call `sowa_plan_accept` (or
+  `plan accept --spec <spec> --plan <plan>`) with the spec and plan paths. It
+  always commits the spec and plan markdown path-scoped: when worktree
+  isolation is enabled it starts the isolated slice worktree and branch through
+  the same lifecycle as `sowa_slice_start` and moves the session there; when
+  isolation is disabled it commits only those docs in the current checkout and
+  leaves execution in place. The CLI exposes `plan accept`, `slice start`,
   `status`, `resume`, `exec`, `close`, `abort`, `discard`, `recover`, and
   `teardown`, `config validate`, plus `portproxy install|status|uninstall`.
   Commands that need sandbox environment variables run in the worktree through
@@ -525,12 +534,14 @@ Compaction and auto-start never require git or a worktree:
 - Git repository, isolation disabled: policy is read from
   `<git root>/.sowa/config.json`; the auto flow with compaction or with skipped
   plan-gate compaction runs in the current checkout with no slice lifecycle
-  call.
+  call, and `sowa_plan_accept` commits the spec and plan markdown path-scoped
+  before tasks run.
 - Git repository, worktree isolation enabled: the auto-started execution turn,
-  after compaction or after skipped compaction, still calls `sowa_slice_start`
-  with the repository-relative spec and plan paths before executing tasks, then
-  executes the plan from the same repository-relative path in the slice
-  worktree.
+  after compaction or after skipped compaction, still calls
+  `sowa_plan_accept` with the repository-relative spec and plan paths before
+  executing tasks; it commits the docs and starts the isolated slice worktree
+  through the slice-start lifecycle, then executes the plan from the same
+  repository-relative path in the slice worktree.
 
 With worktree isolation active, SOWA calls `sowa_slice_close` unconditionally
 after `slice-verifier` returns `PASS`, before the next-slice branch. This keeps

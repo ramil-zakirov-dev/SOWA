@@ -15,6 +15,7 @@ import { resolveRepositoryRoot } from './root.mjs';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const USAGE = `Usage:
+  node scripts/slice.mjs plan accept --spec <path> --plan <path> [--slice <id>]
   node scripts/slice.mjs slice start --spec <path> --plan <path> [--slice <id>]
   node scripts/slice.mjs slice status [--slice <id>] [--json]
   node scripts/slice.mjs slice resume --slice <id>
@@ -701,6 +702,66 @@ const runSliceAction = async (action, rest, context) => {
   return 0;
 };
 
+const runPlanAction = async (action, rest, context) => {
+  if (action !== 'accept') {
+    throw new UsageError(`Unknown plan action "${action}".`);
+  }
+  const values = parseOptions(
+    rest,
+    {
+      '--spec': { type: 'value', key: 'specPath', required: true },
+      '--plan': { type: 'value', key: 'planPath', required: true },
+      '--slice': { type: 'value', key: 'sliceId' },
+    },
+    'plan accept',
+  );
+  const { options, env, writeOut, writeErr } = context;
+  const { mainRoot } = await resolveRepo(context);
+  const stateHome = resolveStateHome(context);
+  const acceptPlanFn =
+    pickFunction(options, 'acceptPlan', 'lifecycle') ?? lifecycleModule.acceptPlan;
+  const result = await Promise.resolve(
+    acceptPlanFn({
+      mainRoot,
+      inputRoot: path.resolve(context.cwd),
+      specPath: values.specPath,
+      planPath: values.planPath,
+      sliceId: values.sliceId,
+      env,
+      stateHome,
+    }),
+  );
+  if (!isPlainObject(result)) {
+    throw new SliceError('Plan acceptance returned no usable result', {
+      code: 'PLAN_ACCEPT_INVALID_RESULT',
+    });
+  }
+  if (result.mode === 'direct') {
+    const lines = [
+      `Plan accepted: slice ${result.sliceId}`,
+      'Mode: direct (worktree isolation disabled)',
+    ];
+    if (typeof result.docsCommit === 'string' && result.docsCommit.length > 0) {
+      lines.push(`Docs commit: ${result.docsCommit}`);
+    }
+    if (typeof result.specPath === 'string' && result.specPath.length > 0) {
+      lines.push(`Spec: ${result.specPath}`);
+    }
+    if (typeof result.planPath === 'string' && result.planPath.length > 0) {
+      lines.push(`Plan: ${result.planPath}`);
+    }
+    if (result.alreadyCommitted === true) lines.push('Docs already committed');
+    writeOut(`${lines.join('\n')}\n`);
+  } else {
+    writeStartOutput(writeOut, values.sliceId, result, mainRoot);
+    if (typeof result.sliceBaseSha === 'string' && result.sliceBaseSha.length > 0) {
+      writeOut(`Docs commit: ${result.sliceBaseSha}\n`);
+    }
+  }
+  writeResultWarnings(writeErr, result);
+  return 0;
+};
+
 const runPortproxyAction = async (action, rest, context) => {
   if (action === 'install' || action === 'uninstall') {
     parseOptions(rest, {}, `portproxy ${action}`);
@@ -738,6 +799,10 @@ const runConfigAction = async (action, rest, context) => {
 const dispatch = async (argv, context) => {
   if (argv.length === 0) throw new UsageError('Missing command.');
   const group = argv[0];
+  if (group === 'plan') {
+    if (argv.length < 2) throw new UsageError('Missing plan action.');
+    return await runPlanAction(argv[1], argv.slice(2), context);
+  }
   if (group === 'slice') {
     if (argv.length < 2) throw new UsageError('Missing slice action.');
     return await runSliceAction(argv[1], argv.slice(2), context);

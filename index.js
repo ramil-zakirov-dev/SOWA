@@ -2,9 +2,9 @@
  * SOWA (Superpowers OpenCode Workflow Agents) — OpenCode V2 plugin.
  *
  * Pure ESM JavaScript with zero runtime dependencies.
- * Registers six workflow subagents via `ctx.agent.transform`, seven slice
- * lifecycle tools and the direct `sowa_compact` tool via `ctx.tool.transform`,
- * session hooks on `context`, `compaction`, and `generate` that guard bound
+ * Registers six workflow subagents via `ctx.agent.transform`, eight slice
+ * lifecycle and plan-acceptance tools and the direct `sowa_compact` tool via
+ * `ctx.tool.transform`, session hooks on `context`, `compaction`, and `generate` that guard bound
  * slice sessions and inject the workflow bootstrap while keeping prefix caching
  * aligned, and a separate `prompt` hook plus filtered event subscription for
  * compaction automation.
@@ -28,6 +28,7 @@ import {
 } from './scripts/subagents/shell-timeout.mjs';
 import { SliceError } from './scripts/slice/errors.mjs';
 import * as gitModule from './scripts/slice/git.mjs';
+import { loadConfig as loadSliceConfig } from './scripts/slice/config.mjs';
 import * as lifecycleModule from './scripts/slice/lifecycle.mjs';
 import * as stateModule from './scripts/slice/state.mjs';
 
@@ -804,6 +805,110 @@ const sliceIdInputSchema = () => ({
   additionalProperties: false,
 });
 
+const formatAcceptedPlanResult = (result) => {
+  const lines = [`Plan accepted: slice ${result.sliceId}`];
+  lines.push('Mode: direct (worktree isolation disabled)');
+  if (isNonEmptyString(result.docsCommit)) {
+    lines.push(`Docs commit: ${result.docsCommit}`);
+  }
+  if (isNonEmptyString(result.specPath)) lines.push(`Spec: ${result.specPath}`);
+  if (isNonEmptyString(result.planPath)) lines.push(`Plan: ${result.planPath}`);
+  if (result.alreadyCommitted === true) lines.push('Docs already committed');
+  return lines.join('\n');
+};
+
+const createPlanAcceptToolDefinition = ({ ctx, deps }) => ({
+  name: 'sowa_plan_accept',
+  description:
+    'Accept the saved slice plan into work before the first task: path-scoped commit the spec and plan markdown; when worktree isolation is enabled also start the isolated slice worktree and move this session into it.',
+  options: { codemode: false },
+  input: {
+    type: 'object',
+    properties: {
+      spec: {
+        type: 'string',
+        minLength: 1,
+        description: 'Path to the spec file relative to the main checkout, or absolute',
+      },
+      plan: {
+        type: 'string',
+        minLength: 1,
+        description: 'Path to the plan file relative to the main checkout, or absolute',
+      },
+      sliceId: {
+        type: 'string',
+        minLength: 1,
+        description: 'Optional explicit slice id; the canonical id is returned',
+      },
+    },
+    required: ['spec', 'plan'],
+    additionalProperties: false,
+  },
+  async execute(input, context) {
+    try {
+      assertToolInputObject(input, 'sowa_plan_accept');
+      const spec = requireToolString(input, 'spec', 'sowa_plan_accept');
+      const plan = requireToolString(input, 'plan', 'sowa_plan_accept');
+      const sliceId = optionalToolString(input, 'sliceId', 'sowa_plan_accept');
+      const sessionId = requireToolSessionId(context, 'sowa_plan_accept');
+      const projectRoot = await resolveToolProjectRoot(
+        ctx,
+        context,
+        deps,
+        'sowa_plan_accept',
+      );
+      let mainRoot;
+      try {
+        mainRoot = await resolveToolMainRoot(
+          ctx,
+          context,
+          deps,
+          'sowa_plan_accept',
+          projectRoot,
+        );
+      } catch (err) {
+        if (!fs.existsSync(path.join(projectRoot, '.git'))) {
+          const loaded = loadSliceConfig(projectRoot, {
+            env: isPlainObject(deps.env) ? deps.env : process.env,
+          });
+          if (isPlainObject(loaded) && isPlainObject(loaded.worktree) &&
+              loaded.worktree.enabled === true) {
+            throw err;
+          }
+          return {
+            content: `Plan markdown not committed: project "${projectRoot}" is not a git repository and worktree isolation is disabled.`,
+          };
+        }
+        throw err;
+      }
+      const request = {
+        mainRoot,
+        inputRoot: projectRoot,
+        specPath: path.resolve(mainRoot, spec),
+        planPath: path.resolve(mainRoot, plan),
+        sessionId,
+        session: createToolSessionController(ctx, deps),
+        ...lifecycleExtrasFromDeps(deps),
+      };
+      if (sliceId !== undefined) request.sliceId = sliceId;
+      const acceptPlanFn = resolveLifecycleFunction(deps, 'acceptPlan');
+      const result = await Promise.resolve(acceptPlanFn(request));
+      if (!isPlainObject(result)) {
+        throw new Error('sowa_plan_accept did not return a result');
+      }
+      if (result.mode === 'direct') {
+        return { content: formatAcceptedPlanResult(result) };
+      }
+      if (!isNonEmptyString(result.sliceId)) {
+        throw new Error('sowa_plan_accept did not return a canonical slice id');
+      }
+      return { content: formatSliceRecordResult('started', result.sliceId, result) };
+    } catch (err) {
+      throw wrapSliceToolError(err, 'sowa_plan_accept');
+    }
+  },
+});
+
 const createStartToolDefinition = ({ ctx, deps }) => ({
   name: 'sowa_slice_start',
   description:
@@ -1009,6 +1114,7 @@ const createStatusToolDefinition = ({ ctx, deps }) => ({
 });
 
 const buildSliceToolDefinitions = ({ ctx, deps }) => [
+  createPlanAcceptToolDefinition({ ctx, deps }),
   createStartToolDefinition({ ctx, deps }),
   createSliceActionToolDefinition({
     ctx,

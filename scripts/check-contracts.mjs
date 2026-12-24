@@ -49,6 +49,8 @@ const WORKFLOW_COMPACTION_TOKENS = [
 
 const WORKFLOW_ISOLATION_TOKENS = [
   '{{SOWA_CLI}}',
+  'sowa_plan_accept',
+  'plan accept',
   'sowa_slice_start',
   'sowa_slice_resume',
   'sowa_slice_close',
