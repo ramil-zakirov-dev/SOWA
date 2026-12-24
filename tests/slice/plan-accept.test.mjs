@@ -181,6 +181,43 @@ test('acceptPlan works without a config file and is idempotent when docs are alr
   assert.deepEqual(getDirty(repo), []);
 });
 
+test('acceptPlan handles mixed committed and new docs without staging unrelated changes', async (t) => {
+  const repo = initRepo(t, { config: disabledConfig() });
+  const stateHome = enabledStateHome(t);
+  writeFile(repo, SPEC_PATH, 'spec committed\n');
+  commitAll(repo, 'track spec');
+  writeFile(repo, PLAN_PATH, 'plan new\n');
+  writeFile(repo, 'scratch.txt', 'unrelated\n');
+
+  const result = await acceptPlan({
+    mainRoot: repo,
+    specPath: SPEC_PATH,
+    planPath: PLAN_PATH,
+    env: process.env,
+    stateHome,
+  });
+
+  assert.equal(result.mode, 'direct');
+  assert.equal(result.alreadyCommitted, undefined);
+  assert.equal(result.docsCommit, getHead(repo));
+  const committed = gitOut(repo, [
+    'diff-tree',
+    '--no-commit-id',
+    '--name-only',
+    '-r',
+    result.docsCommit,
+  ])
+    .split(/\r?\n/)
+    .filter(Boolean);
+  assert.deepEqual(committed, [PLAN_PATH]);
+  assert.deepEqual(
+    getDirty(repo)
+      .map((entry) => entry.path)
+      .sort(),
+    ['scratch.txt'],
+  );
+});
+
 test('acceptPlan delegates to the isolated slice lifecycle when worktree isolation is enabled', async (t) => {
   const repo = initRepo(t, {
     config: {
@@ -231,6 +268,53 @@ test('acceptPlan delegates to the isolated slice lifecycle when worktree isolati
     [PLAN_PATH, SPEC_PATH],
   );
   assert.deepEqual(getDirty(repo), []);
+});
+
+test('acceptPlan rejects tracked or modified docs in isolated mode without worktree mutation', async (t) => {
+  const repo = initRepo(t, {
+    config: {
+      worktree: { enabled: true, copy: [] },
+      sandbox: { enabled: false },
+    },
+  });
+  const stateHome = enabledStateHome(t);
+  writeFile(repo, SPEC_PATH, 'spec tracked\n');
+  writeFile(repo, PLAN_PATH, 'plan tracked\n');
+  commitAll(repo, 'track slice docs');
+  const trackedHead = getHead(repo);
+
+  for (const mutate of [
+    () => {},
+    () => writeFile(repo, PLAN_PATH, 'plan tracked modified\n'),
+  ]) {
+    mutate();
+    await assert.rejects(
+      () =>
+        acceptPlan({
+          mainRoot: repo,
+          specPath: SPEC_PATH,
+          planPath: PLAN_PATH,
+          env: process.env,
+          stateHome,
+        }),
+      (err) =>
+        err instanceof SliceError &&
+        (err.code === 'DOCS_TRACKED_AT_HEAD' || err.code === 'MAIN_WORKTREE_DIRTY'),
+    );
+    assert.equal(getHead(repo), trackedHead);
+    assert.equal(
+      fs.existsSync(path.join(repo, '.worktrees', '2026-12-24-plan-accept')),
+      false,
+    );
+    assert.notEqual(
+      runGit(
+        repo,
+        ['show-ref', '--verify', '--quiet', 'refs/heads/feat/2026-12-24-plan-accept'],
+        { allowFailure: true },
+      ).status,
+      0,
+    );
+  }
 });
 
 test('acceptPlan rejects missing docs paths without creating a commit', async (t) => {
