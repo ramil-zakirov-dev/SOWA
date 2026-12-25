@@ -75,6 +75,32 @@ about current contracts, schemas, and module boundaries directly in code
 - Record slice order and dependencies. Waves are dependency metadata only;
   execution is strictly sequential.
 
+## Value Over Ceremony Gate
+
+- Do not propose a stage or slice until three points hold: a verified premise
+  (code/contract facts verified in the repository, or production/user facts
+  explicitly confirmed by the owner — never an entry from an old roadmap or
+  plan); the observable behavior change or concrete cost/risk removed; and what
+  breaks, stays manual/costly, or remains undelivered if skipped.
+- Check every code premise directly in the repository (`file:line`) before
+  framing. If the codebase already works differently, do not frame the slice —
+  recommend cancellation with the reason in your report. If a material premise
+  relies on unconfirmed production or user behavior (especially from legacy
+  plans/docs), treat it as unverified and surface it under `Blocking decisions`.
+- Evidence dumps, reports, registries, policies, sign-offs, and approvals are
+  never standalone slice outcomes unless mandated by an explicit external or
+  regulatory requirement. Otherwise keep them only as part of a real behavior
+  change, proportional to risk (heavy shadow/sign-off only for irreversible
+  production transitions or external obligations), and never duplicating what
+  is already proven.
+- Dead-code removal, doc cleanup, and registry closure without a behavior
+  change are tech-debt items, never standalone slices (fold into `Stage
+  Non-Goals` or note as follow-up hygiene).
+- If subtracting ceremony leaves a stage or slice with no observable product or
+  operational outcome, recommend cancellation with the reason instead of
+  framing it.
+
+
 ## What to Check and Record
 
 - **Seams & contracts:** only boundaries touched by 2+ slices (schemas, types,

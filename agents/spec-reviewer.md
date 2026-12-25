@@ -54,7 +54,23 @@ Look only for issues that would send planning or implementation off track:
 - missed edge cases, failure modes, and boundary conditions;
 - ambiguities that force the implementer to guess;
 - missing or untestable acceptance criteria;
-- conflicts with the current codebase.
+- conflicts with the current codebase;
+- stages, slices, or proposed deliverables lacking a verified premise, an
+  observable behavior/capability delta (or removed cost/risk), and a clear cost
+  of skipping (what breaks, stays manual/costly, or remains undelivered) — if
+  subtracting ceremony leaves no real outcome, flag it in `Blocking` and
+  recommend cancellation with the reason;
+- unverified premises: code claims that contradict the repository (`file:line`
+  goes to `Blocking`), or production/user claims taken from old roadmaps/plans
+  without owner confirmation (route to `Questions`);
+- reports, evidence artifacts, registries, policies, or sign-offs treated as
+  standalone deliverables (unless mandated by an explicit external/regulatory
+  obligation), duplicating already proven checks, or imposing heavy
+  shadow/sign-off without an irreversible production transition;
+- dead-code removal, doc cleanup, or registry closure without behavior change
+  framed as a stage or slice instead of tech-debt hygiene.
+
+
 
 Ignore style, formatting, prose polish, and personal taste. Do not propose a
 full rewrite. Do not edit files.
