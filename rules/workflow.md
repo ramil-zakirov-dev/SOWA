@@ -44,6 +44,18 @@ Using the framing contract during the slice cycle:
   escalate to the owner. Update `stage-framing.md` explicitly with a minimal
   diff and owner approval; do not re-invoke `stage-framer`.
 
+After the main agent writes, locks, or updates the framing document and before
+starting S1 brainstorming, run the read-only `stage-framing-reviewer` subagent
+as an independent fresh-context review. Pass it only the repository path,
+baseline SHA, stage id, and `docs/superpowers/stages/<stage-id>-framing.md`
+path — never the brainstorming history or author conclusions. If its verdict is
+`GAPS`, close every blocking gap in the framing (owner-only forks still go to
+the owner) and re-run the reviewer before S1; do not start S1 on blocking gaps.
+The reviewer checks self-sufficiency of the saved document only; the main
+agent's conversation-to-document capture (its `stage-framing-capture` skill)
+remains mandatory. If the host cannot run subagents, record an explicit
+self-audit fallback instead of claiming an independent review.
+
 ## 2. Fresh-Eyes Spec Review (before planning)
 
 After saving a design spec to `docs/superpowers/specs/` and before approving it

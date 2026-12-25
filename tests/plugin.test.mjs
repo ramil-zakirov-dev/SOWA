@@ -21,7 +21,7 @@ test('default export matches OpenCode V2 plugin shape', () => {
   assert.equal(typeof plugin.setup, 'function');
 });
 
-test('loads all 6 canonical subagents without hardcoded model', () => {
+test('loads all 7 canonical subagents without hardcoded model', () => {
   const agents = loadAgents();
   const ids = agents.map((a) => a.id);
   assert.deepEqual(ids, [
@@ -30,6 +30,7 @@ test('loads all 6 canonical subagents without hardcoded model', () => {
     'slice-verifier',
     'spec-reviewer',
     'stage-framer',
+    'stage-framing-reviewer',
     'task-verifier',
   ]);
   for (const agent of agents) {
@@ -121,7 +122,7 @@ test('setup registers agents, all bootstrap session hooks, and the prompt hook',
 
   await setup(ctx, { logger: { error: () => {}, warn: () => {} }, useChildCache: false });
 
-  assert.equal(registeredAgents.length, 6);
+  assert.equal(registeredAgents.length, 7);
   assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
 });
 
@@ -245,7 +246,7 @@ test('setup without ctx.tool.transform warns and still registers agents and hook
     useChildCache: false,
   });
 
-  assert.equal(registeredAgents.length, 6);
+  assert.equal(registeredAgents.length, 7);
   assert.deepEqual(hooks, [...SESSION_HOOK_NAMES, 'prompt']);
   assert.ok(warnings.some((args) => String(args[0]).includes('tool.transform')));
 });
@@ -276,7 +277,7 @@ test('setup registers slice tools alongside agents and hooks', async () => {
     useChildCache: false,
   });
 
-  assert.equal(registeredAgents.length, 6);
+  assert.equal(registeredAgents.length, 7);
   assert.deepEqual(registeredTools, [
     'sowa_plan_accept',
     'sowa_slice_start',
@@ -319,7 +320,7 @@ test('setup isolates slice tool registration failures', async () => {
     }),
   );
 
-  assert.equal(registeredAgents.length, 6);
+  assert.equal(registeredAgents.length, 7);
   assert.deepEqual(hooks, [...SESSION_HOOK_NAMES, 'prompt']);
   assert.ok(errors.some((args) => String(args[0]).includes('slice tool registration failed')));
 });

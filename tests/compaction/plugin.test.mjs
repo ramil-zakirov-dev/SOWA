@@ -395,7 +395,7 @@ test('registerCompactionTool warns and returns unregistered without ctx.tool.tra
 
 test('setup without ctx.tool.transform still registers agents and hooks and returns cleanup', async (t) => {
   const h = await createHarness(t, { noTool: true, noEvent: true });
-  assert.equal(h.registeredAgents.length, 6);
+  assert.equal(h.registeredAgents.length, 7);
   assert.deepEqual([...h.hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
   assert.equal(typeof h.cleanup, 'function');
 });
@@ -407,7 +407,7 @@ test('setup silently ignores V1-shaped contexts', async () => {
 
 test('setup registers sowa_compact alongside slice tools and all hooks', async (t) => {
   const h = await createHarness(t, {});
-  assert.equal(h.registeredAgents.length, 6);
+  assert.equal(h.registeredAgents.length, 7);
   assert.ok(h.tools.has('sowa_slice_start'));
   assert.ok(h.tools.has('sowa_compact'));
   assert.equal(typeof h.cleanup, 'function');

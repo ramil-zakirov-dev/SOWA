@@ -16,6 +16,7 @@ const ROOT = path.resolve(__dirname, '..');
 
 const EXPECTED_AGENTS = {
   'stage-framer': ['## Verdict', '## Codebase seams', '## Blocking decisions', '## Proposed framing', '## Evidence'],
+  'stage-framing-reviewer': ['## Verdict', '## Fresh-context read', '## Gaps', '## Evidence'],
   'spec-reviewer': ['## Blocking', '## Minor', '## Questions'],
   'pipeline-auditor': ['## Verdict', '## Pipeline', '## Gaps', '## Proposed section', '## Questions'],
   'plan-executor': ['## Changed', '## Verification', '## Deviations', '## Blockers'],
@@ -70,8 +71,6 @@ const AGENT_ISOLATION_TOKENS = {
   'task-verifier': ['{{SOWA_CLI}}', 'slice exec'],
   'slice-verifier': ['{{SOWA_CLI}}', 'slice exec'],
 };
-
-const EXPECTED_SKILLS = ['sowa-config'];
 
 export const SKILL_REQUIRED_TOKENS = [
   '{{SOWA_CLI}}',
@@ -215,6 +214,38 @@ export const SKILL_FORBIDDEN_PHRASES = {
     ...COMPOSE_DOC_FORBIDDEN_PHRASES,
   ],
 };
+
+export const STAGE_FRAMING_CAPTURE_REQUIRED_TOKENS = [
+  'docs/superpowers/stages/<stage-id>-framing.md',
+  'stage-framer',
+  'fresh-context',
+  'fresh-context reviewer',
+  'stage-framing-reviewer',
+  'conversation',
+  'owner-delegated',
+  'rejected',
+  'non-goals',
+  'Revision Log',
+  'Not verified',
+  'seams',
+];
+
+const SKILL_CONTRACTS = {
+  'sowa-config': {
+    requiredTokens: SKILL_REQUIRED_TOKENS,
+    referenceFiles: SKILL_REFERENCE_FILES,
+    referenceRequiredTokens: SKILL_REFERENCE_REQUIRED_TOKENS,
+    forbiddenPhrases: SKILL_FORBIDDEN_PHRASES,
+  },
+  'stage-framing-capture': {
+    requiredTokens: STAGE_FRAMING_CAPTURE_REQUIRED_TOKENS,
+    referenceFiles: [],
+    referenceRequiredTokens: {},
+    forbiddenPhrases: {},
+  },
+};
+
+const EXPECTED_SKILLS = Object.keys(SKILL_CONTRACTS).sort();
 
 const normalizeWhitespace = (text) => text.replace(/\s+/g, ' ').trim();
 
@@ -374,6 +405,7 @@ export function checkContracts({ root = ROOT } = {}) {
 
     const hygieneChecked = new Set();
     for (const id of EXPECTED_SKILLS) {
+      const contract = SKILL_CONTRACTS[id];
       const skillPath = path.join(skillsDir, id, 'SKILL.md');
       if (!fs.existsSync(skillPath)) continue;
       const relPath = `skills/${id}/SKILL.md`;
@@ -387,13 +419,13 @@ export function checkContracts({ root = ROOT } = {}) {
         errors.push(`${relPath}: ${err.message}`);
       }
 
-      for (const token of SKILL_REQUIRED_TOKENS) {
+      for (const token of contract.requiredTokens) {
         if (!raw.includes(token)) {
           errors.push(`${relPath}: missing required token "${token}"`);
         }
       }
 
-      for (const [relFile, phrases] of Object.entries(SKILL_FORBIDDEN_PHRASES)) {
+      for (const [relFile, phrases] of Object.entries(contract.forbiddenPhrases)) {
         const filePath = path.join(skillsDir, id, ...relFile.split('/'));
         if (!fs.existsSync(filePath)) continue;
         const content = normalizeWhitespace(
@@ -406,7 +438,7 @@ export function checkContracts({ root = ROOT } = {}) {
         }
       }
 
-      for (const ref of SKILL_REFERENCE_FILES) {
+      for (const ref of contract.referenceFiles) {
         const refPath = path.join(skillsDir, id, ...ref.split('/'));
         let stat = null;
         try {
@@ -419,7 +451,7 @@ export function checkContracts({ root = ROOT } = {}) {
           continue;
         }
         const refRaw = fs.readFileSync(refPath, 'utf8');
-        for (const token of SKILL_REFERENCE_REQUIRED_TOKENS[ref] ?? []) {
+        for (const token of contract.referenceRequiredTokens[ref] ?? []) {
           if (!refRaw.includes(token)) {
             errors.push(`skills/${id}/${ref}: missing required token "${token}"`);
           }

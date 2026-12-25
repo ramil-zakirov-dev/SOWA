@@ -97,7 +97,7 @@ const customPolicyConfig = {
 
 test('loadAgents injects the shell timeout rule into all default agents', () => {
   const agents = loadAgents();
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
 
   const headingsByAgent = {
     'pipeline-auditor': ['## Report', '## Verdict'],
@@ -105,6 +105,12 @@ test('loadAgents injects the shell timeout rule into all default agents', () => 
     'slice-verifier': ['## Report', '## Verdict', '## Not verified'],
     'spec-reviewer': ['## Blocking', '## Minor', '## Questions'],
     'stage-framer': ['## Report', '## Verdict'],
+    'stage-framing-reviewer': [
+      '## Verdict',
+      '## Fresh-context read',
+      '## Gaps',
+      '## Evidence',
+    ],
     'task-verifier': ['## Report', '## Verdict', '## Blocking'],
   };
 
@@ -211,7 +217,7 @@ test('setup loads the shell timeout policy from ctx.location.directory', async (
   const cleanup = await setup(ctx, { logger, useChildCache: false });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   for (const agent of agents) {
     assert.ok(agent.prompt.includes(SHELL_TIMEOUT_RULE_MARKER));
     for (const token of ['1800000', '600000', '900000', '1200000']) {
@@ -258,7 +264,7 @@ test('setup prefers options.projectRoot over ctx.location.directory', async (t) 
   });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   for (const agent of agents) {
     assert.ok(agent.prompt.includes('project-root-rule'));
     assert.ok(agent.prompt.includes('1800000'));
@@ -292,7 +298,7 @@ test('setup treats a missing options.projectRoot as authoritative and falls back
   });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   for (const agent of agents) {
     assert.ok(agent.prompt.includes(SHELL_TIMEOUT_RULE_MARKER));
     assert.ok(agent.prompt.includes('3600000'));
@@ -329,7 +335,7 @@ test('setup uses defaults without warning when no project directory is available
   }
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   for (const agent of agents) {
     assert.ok(agent.prompt.includes(SHELL_TIMEOUT_RULE_MARKER));
     assert.ok(agent.prompt.includes('3600000'));
@@ -359,7 +365,7 @@ test('setup warns and uses the default rule on invalid subagents config while co
   const cleanup = await setup(ctx, { logger, useChildCache: false });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   for (const agent of agents) {
     assert.ok(agent.prompt.includes(SHELL_TIMEOUT_RULE_MARKER));
     assert.ok(agent.prompt.includes('3600000'));

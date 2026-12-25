@@ -541,7 +541,7 @@ test('setup registers agents, tools, hooks, and skills and disposes them on clea
   };
   t.after(runCleanup);
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   assert.ok(tools.includes('sowa_slice_start'));
   assert.ok(tools.includes('sowa_compact'));
   assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
@@ -567,7 +567,7 @@ test('setup with a missing skills directory still registers agents, tools, and h
   });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   assert.ok(tools.includes('sowa_slice_start'));
   assert.ok(tools.includes('sowa_compact'));
   assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
@@ -584,7 +584,7 @@ test('setup warns and continues when ctx.skill lacks a callable transform', asyn
   const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   assert.ok(tools.includes('sowa_slice_start'));
   assert.ok(tools.includes('sowa_compact'));
   assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
@@ -607,7 +607,7 @@ test('setup isolates skill registration rejection and continues setup', async (t
   const cleanup = await setup(ctx, { logger, skillsDir, useChildCache: false });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   assert.ok(tools.includes('sowa_slice_start'));
   assert.ok(tools.includes('sowa_compact'));
   assert.deepEqual([...hooks.keys()], [...SESSION_HOOK_NAMES, 'prompt']);
@@ -669,42 +669,67 @@ test('setup cleanup handles rejected async skill disposal without unhandled reje
   assert.equal(unhandled.length, 0);
 });
 
-test('loadSkills with defaults loads the repository sowa-config skill', () => {
+test('loadSkills with defaults loads the repository skills', () => {
   const skills = loadSkills();
-  assert.equal(skills.length, 1);
-  const [skill] = skills;
-  assert.equal(skill.id, 'sowa-config');
-  assert.ok(skill.name.trim().length > 0);
-  assert.ok(skill.description.trim().length > 0);
-  assert.ok(path.isAbsolute(skill.path));
-  assert.equal(fs.existsSync(skill.path), true);
-  assert.ok(skill.path.endsWith(path.join('skills', 'sowa-config', 'SKILL.md')));
-  assert.match(skill.content, /node ".+scripts[\\/]slice\.mjs" config validate/);
-  assert.equal(skill.content.includes('{{SOWA_CLI}}'), false);
+  assert.equal(skills.length, 2);
+  assert.deepEqual(
+    skills.map((skill) => skill.id),
+    ['sowa-config', 'stage-framing-capture'],
+  );
+  const [sowaConfig, capture] = skills;
+  assert.equal(sowaConfig.id, 'sowa-config');
+  assert.ok(sowaConfig.name.trim().length > 0);
+  assert.ok(sowaConfig.description.trim().length > 0);
+  assert.ok(path.isAbsolute(sowaConfig.path));
+  assert.equal(fs.existsSync(sowaConfig.path), true);
+  assert.ok(sowaConfig.path.endsWith(path.join('skills', 'sowa-config', 'SKILL.md')));
+  assert.match(sowaConfig.content, /node ".+scripts[\\/]slice\.mjs" config validate/);
+  assert.equal(sowaConfig.content.includes('{{SOWA_CLI}}'), false);
   for (const ref of ['references/schema.md', 'references/assessment.md']) {
-    const refPath = path.resolve(path.dirname(skill.path), ...ref.split('/'));
+    const refPath = path.resolve(path.dirname(sowaConfig.path), ...ref.split('/'));
     assert.equal(fs.existsSync(refPath), true, `${ref} must exist`);
     assert.equal(fs.statSync(refPath).isFile(), true, `${ref} must be a file`);
   }
+  assert.equal(capture.id, 'stage-framing-capture');
+  assert.ok(capture.name.trim().length > 0);
+  assert.ok(capture.description.trim().length > 0);
+  assert.ok(path.isAbsolute(capture.path));
+  assert.equal(fs.existsSync(capture.path), true);
+  assert.ok(
+    capture.path.endsWith(path.join('skills', 'stage-framing-capture', 'SKILL.md')),
+  );
+  assert.match(capture.content, /fresh-context/);
+  assert.equal(capture.content.includes('{{SOWA_CLI}}'), false);
 });
 
-test('setup registers the repository sowa-config skill by default', async (t) => {
+test('setup registers the repository skills by default', async (t) => {
   const { ctx, agents, tools, skills } = createSetupContext();
   const { logger, errors } = makeLogger();
   const cleanup = await setup(ctx, { logger, useChildCache: false });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   assert.ok(tools.includes('sowa_slice_start'));
   assert.ok(tools.includes('sowa_compact'));
-  assert.equal(skills.length, 1);
-  assert.equal(skills[0].id, 'sowa-config');
-  assert.ok(skills[0].name.trim().length > 0);
-  assert.ok(skills[0].description.trim().length > 0);
-  assert.ok(path.isAbsolute(skills[0].path));
-  assert.equal(fs.existsSync(skills[0].path), true);
-  assert.match(skills[0].content, /node ".+scripts[\\/]slice\.mjs" config validate/);
-  assert.equal(skills[0].content.includes('{{SOWA_CLI}}'), false);
+  assert.equal(skills.length, 2);
+  assert.deepEqual(
+    skills.map((skill) => skill.id),
+    ['sowa-config', 'stage-framing-capture'],
+  );
+  const sowaConfig = skills.find((skill) => skill.id === 'sowa-config');
+  const capture = skills.find((skill) => skill.id === 'stage-framing-capture');
+  assert.ok(sowaConfig.name.trim().length > 0);
+  assert.ok(sowaConfig.description.trim().length > 0);
+  assert.ok(path.isAbsolute(sowaConfig.path));
+  assert.equal(fs.existsSync(sowaConfig.path), true);
+  assert.match(sowaConfig.content, /node ".+scripts[\\/]slice\.mjs" config validate/);
+  assert.equal(sowaConfig.content.includes('{{SOWA_CLI}}'), false);
+  assert.ok(capture.name.trim().length > 0);
+  assert.ok(capture.description.trim().length > 0);
+  assert.ok(path.isAbsolute(capture.path));
+  assert.equal(fs.existsSync(capture.path), true);
+  assert.match(capture.content, /fresh-context/);
+  assert.equal(capture.content.includes('{{SOWA_CLI}}'), false);
   assert.equal(errors.length, 0);
 });
 
@@ -860,7 +885,7 @@ test('setup warns and continues when the skills watcher cannot start', async (t)
   });
   t.after(() => cleanup());
 
-  assert.equal(agents.length, 6);
+  assert.equal(agents.length, 7);
   assert.equal(host.current().length, 1);
   assert.ok(
     warnings.some((line) =>

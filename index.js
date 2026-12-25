@@ -2,7 +2,7 @@
  * SOWA (Superpowers OpenCode Workflow Agents) — OpenCode V2 plugin.
  *
  * Pure ESM JavaScript with zero runtime dependencies.
- * Registers six workflow subagents via `ctx.agent.transform`, eight slice
+ * Registers seven workflow subagents via `ctx.agent.transform`, eight slice
  * lifecycle and plan-acceptance tools and the direct `sowa_compact` tool via
  * `ctx.tool.transform`, session hooks on `context`, `compaction`, and `generate` that guard bound
  * slice sessions and inject the workflow bootstrap while keeping prefix caching

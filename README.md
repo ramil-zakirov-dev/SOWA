@@ -11,6 +11,7 @@ Pure ESM JavaScript with zero runtime dependencies.
 | Agent | Role | Permissions |
 | :--- | :--- | :--- |
 | `stage-framer` | Frames a multi-slice stage boundary (seams, one-way doors, slice map) | Read-only + shell (`.env` denied) |
+| `stage-framing-reviewer` | Fresh-context review of a saved stage framing document (missing context, ambiguities, stale claims) | Read-only + shell (`.env` denied) |
 | `spec-reviewer` | Fresh-eyes architectural review of design specs before planning | Read-only (no shell, `.env` denied) |
 | `pipeline-auditor` | Audits permanent **repo-level** checks in `AGENTS.md` (`no changes` / `in-place update` / `initial section`) | Read-only + shell (`.env` denied) |
 | `plan-executor` | Executes exactly one task from an approved plan and reports evidence | Edit + shell (no subagents) |
@@ -54,13 +55,15 @@ For local development, point OpenCode V2 at this repository directory
 
 ## Configuring a Project with the `sowa-config` Skill
 
-The plugin registers a `sowa-config` skill through `ctx.skill.transform`. Hosts
+The plugin registers its bundled skills through `ctx.skill.transform`. Hosts
 without the skill API log a warning and skip skill registration without
 affecting agents, tools, or hooks.
 
-The skill covers the whole `.sowa/config.json` (worktree isolation, WSL Podman
-sandbox, compaction policy, auto-start execution, and subagent shell timeout
-policy). It assesses the project read-only against a `full-enablement target`,
+### `sowa-config`
+
+The `sowa-config` skill covers the whole `.sowa/config.json` (worktree isolation,
+WSL Podman sandbox, compaction policy, auto-start execution, and subagent shell
+timeout policy). It assesses the project read-only against a `full-enablement target`,
 classifies gaps into repository-change gaps, external/machine prerequisites,
 and objective platform limitations, and proposes an `enablement spec` when
 repository changes are required. The skill keeps the sandbox enabled when WSL
@@ -100,6 +103,29 @@ Supporting references are
 registration, advertisement, skill loading, and reference resolution are
 verified manually and remain `Not verified` in automated tests; unit tests mock
 `ctx.skill.transform`.
+
+### `stage-framing-capture`
+
+The `stage-framing-capture` skill loads when the main agent writes, locks,
+updates, or hands off `docs/superpowers/stages/<stage-id>-framing.md` after
+milestone brainstorming — the owner confirms or delegates stage decisions,
+answers `NEEDS_DECISIONS`, requests a framing fix, or a fresh agent is about to
+start S1 from a saved document. It runs a context-loss audit: extracts the
+architecture-relevant facts, invariants, decisions, rejected alternatives,
+risks and open questions from the conversation, verifies code and baseline
+premises against the repository, and maps each item into the framing so a
+fresh-context reader can proceed without the chat. When the host supports
+read-only subagents, the fresh-context test runs through SOWA's
+`stage-framing-reviewer` subagent, which sees only the framing path, baseline
+and repository (never the brainstorm history); otherwise the agent performs a
+documented self-audit. The workflow rule gates S1 on its verdict.
+
+The skill distinguishes owner-confirmed decisions from owner-delegated
+architect calls, keeps `Draft`/`Locked` status honest, records explicit
+non-goals and stop rules, marks `Not verified` facts and uncommitted drafts by
+their real status, requires owner approval for mid-stage scope changes with a
+`Revision Log` entry, and forbids transcript dumps or metadata-only workarounds.
+It is self-contained in `skills/stage-framing-capture/SKILL.md`.
 
 The plugin also registers an argument-less `/sowa-init` slash command through
 `ctx.command.transform`. Invoking it accepts no arguments and submits a fixed prompt
