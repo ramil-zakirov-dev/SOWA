@@ -61,74 +61,59 @@ self-audit fallback instead of claiming an independent review.
 After saving a design spec to `docs/superpowers/specs/` and before invoking
 `superpowers:writing-plans`:
 
-1. **Initial review (`R1`).** Invoke `spec-reviewer`. If unavailable, stop (or,
+1. **Initial review (`R1`).** Invoke `spec-reviewer`; if unavailable, stop (or,
    only when explicitly permitted, use `general` with a strict no-edit rule).
    Pass only the spec path, optional `stage-framing.md` path, and repo context
-   — never pass brainstorming history or your own conclusions.
-2. The reviewer looks only for issues that would send the plan or
-   implementation off track: contradictions, unverified assumptions, missed edge
-   cases, conflicts with current code/contracts, ambiguity that forces guessing,
-   and missing acceptance criteria. Style feedback is out of scope.
-3. **Round-qualified IDs and 3-way triage.** Assign `R<round>/<id>` to every
-   finding (`R1/B1`, `R1/M2`, `R2/B1`) before triaging. Load the
-   `spec-review-triage` skill whenever any `Blocking` or `Questions` item is
-   present (strictly non-normative `Minor`-only edits may be applied directly).
-   Classify every finding into exactly one class:
-   - `already_answered` — already resolved in the spec, `stage-framing.md`, or
-     verified repo contracts (`file:line`). Record the reference; do not edit
-     for this item.
-   - `self_resolvable` — technical/engineering gap, edge case, contract
-     mismatch, ambiguity, or minor fix solvable without changing the agreed
-     goal, requirements, acceptance criteria, or `stage-framing.md`
-     boundaries (includes technical `## Blocking` items). Verify repo facts
-     (`file:line`), update the spec in place if needed, and record chosen,
-     rejected, rationale, and evidence in `## Auto-Resolved / Architect Calls`
-     inside the spec (never labeled `owner-confirmed`).
-   - `owner_blocker` — stop and present **only** these items to the owner in
-     one message, most important first (with recommendation, consequence, and
-     options including revising/cancelling an impossible premise). Mandatory
-     for: objective contradiction/impossibility in the task statement;
-     weakening, deferring, or dropping accepted requirements, ACs, or material
-     edge cases; conflicts with `stage-framing.md` or `Non-Goals`; unstated
-     product/business/UX/cost/security choices; irreversible `one-way doors`;
-     or unverified external/runtime/production claims (`## Questions`).
-4. **Prompt-level anti-drift rules** (not runtime enforcement): narrowing
-   scope, softening an AC, or dropping an edge case is always `owner_blocker`.
-   Uncertainty after checking the repo defaults to `owner_blocker`. Unverified
-   `Minor`-only edits that skip a delta check are strictly limited to clarity,
-   wording, typo, or formatting fixes that do not change normative behavior;
-   promote any normative `Minor` fix to `self_resolvable` `Blocking`-equivalent
-   (delta re-check + `## Auto-Resolved / Architect Calls`) or `owner_blocker`.
-5. **Mandatory bounded delta re-check (`R2`, `R3`).** If `owner_blocker` count
-   is > 0, pause immediately — do not run speculative delta rounds on blocked
-   areas (reference the spec path in the escalation). Otherwise, if **any**
-   `Blocking` finding (or promoted normative `Minor`) was closed or dismissed
-   as `self_resolvable` **or** `already_answered` — with or without a spec edit
-   — run a delta re-check (an intentional safety-over-tokens trade-off against
-   self-rationalized dismissals):
-   - Continue the **same** `spec-reviewer` subagent session
-     (`Delta Re-check Mode`, independent of brainstorming history though not of
-     its own prior findings or the caller-authored delta). Pass only factual
-     items: `R<round>/<id>`, original finding text/summary without softening,
-     triage class, and factual basis (cited spec/`file:line` or changed
-     sections). Never pass brainstorming history or persuasive arguments.
-   - If the host lacks session continuation or continuing returns an error,
-     fall back to a fresh `spec-reviewer` call explicitly scoped to the prior
-     `R<round>/<id>` findings, original text, triage classes, and changed
-     sections, and disclose the fallback. Do not guess context warmth.
-   - Triage any new `Blocking` findings from `R2`/`R3` with the same rules.
-     Allow at most **2** follow-up rounds (`R1` + `R2` + `R3` = 3 reviewer
-     turns max). Any `Blocking` remaining after `R3`, or any oscillation,
-     stops the loop and escalates to the owner with round-by-round history.
-6. **Direct continuation when clean.** When `spec-reviewer` returns
-   `nothing important left` (or only non-normative `Minor` edits closed as
-   architect calls) and zero `owner_blocker` items remain, this explicitly
-   overrides `superpowers:brainstorming`'s external `User Review Gate` and
-   written-spec `<HARD-GATE>` approval pause: proceed directly to
-   `pipeline-auditor` and `writing-plans`. `## Auto-Resolved / Architect Calls`
-   stays inside the spec as transparency, not owner approval (do not modify
-   Section 5's strict `plan_ready` report). Note that the review window depends
-   on the project's execution policy: `plan_ready` is the next human pause only
+   — never brainstorming history or own conclusions. Reviewer scope: issues
+   that would send planning/implementation off track (contradictions,
+   unverified assumptions, missed edge cases, contract conflicts, ambiguity,
+   missing acceptance criteria); style is out of scope.
+2. **Round-qualified IDs and 3-way triage.** Assign `R<round>/<id>` to every
+   finding and load `spec-review-triage` whenever any `Blocking` or `Questions`
+   item is present. Classify every finding as exactly one class per that skill:
+   `already_answered` (already resolved in spec/`stage-framing.md`/verified
+   repo contracts: cite `file:line`, do not edit for it, and record `Blocking`
+   dismissals in `## Auto-Resolved / Architect Calls`), `self_resolvable`
+   (technical gap, edge case, contract mismatch, or ambiguity solvable without
+   changing agreed goal, requirements, ACs, or framing boundaries: verify
+   `file:line`, edit spec if needed, record in
+   `## Auto-Resolved / Architect Calls`, never `owner-confirmed`), or
+   `owner_blocker` (requires a human decision: stop and present **only** these
+   items in one message, most important first, with recommendation,
+   consequence, and options including revising/cancelling an impossible
+   premise).
+3. **Prompt-level anti-drift rules** (not runtime enforcement): narrowing
+   scope, softening an AC, or dropping an edge case is always `owner_blocker`;
+   uncertainty after repo checks defaults to `owner_blocker`. Only strictly
+   non-normative `Minor`-only edits (clarity, wording, typos, formatting) may
+   skip triage and delta re-check; promote a normative `Minor` fix to
+   `self_resolvable` `Blocking`-equivalent or `owner_blocker`.
+4. **Mandatory bounded delta re-check (`R2`, `R3`).** With any `owner_blocker`,
+   pause immediately: escalate only those items, run no delta rounds, make no
+   speculative edits in blocked areas, report verified non-conflicting facts
+   separately, and wait for the owner's reply. Otherwise, every `Blocking`
+   closed or dismissed as `self_resolvable` **or** `already_answered` — with or
+   without a spec edit — requires a delta re-check:
+   - Continue the **same** `spec-reviewer` session in `Delta Re-check Mode`
+     (independent of brainstorming history, though not of its own prior
+     findings or the caller-authored delta) with factual items only:
+     `R<round>/<id>`, original finding text without softening, triage class,
+     and factual basis (cited spec/`file:line` or changed sections); never
+     brainstorming history or persuasion.
+   - If continuation is unsupported or errors, fall back to a fresh scoped
+     `spec-reviewer` for those findings, disclose it, and never guess context
+     warmth. Triage new `Blocking` from `R2`/`R3` the same way; cap at **2**
+     follow-up rounds (`R1` + `R2` + `R3`, 3 reviewer turns max). After `R3`
+     or on oscillation, stop and escalate unresolved items to the owner with
+     round-by-round history.
+5. **Direct continuation when clean.** When `spec-reviewer` returns `nothing
+   important left` (or only non-normative `Minor` edits closed as architect
+   calls) with zero `owner_blocker` items, explicitly override
+   `superpowers:brainstorming`'s external `User Review Gate` and written-spec
+   `<HARD-GATE>` approval pause: proceed directly to `pipeline-auditor` and
+   `writing-plans`. Keep `## Auto-Resolved / Architect Calls` inside the spec
+   as audit transparency, not owner approval, and do not modify Section 5's
+   strict `plan_ready` report. `plan_ready` is the next human pause only
    when execution waits for owner approval; when automatic execution is enabled,
    there is no human pause until an `owner_blocker`, task `Blockers`,
    verification failure, or post-hoc review.

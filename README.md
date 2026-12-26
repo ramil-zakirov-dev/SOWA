@@ -136,7 +136,9 @@ brainstorming stays owner-driven). It assigns round-qualified IDs
 `self_resolvable`, or `owner_blocker`. Technical `Blocking` findings solvable
 under the agreed goal, `stage-framing.md`, and verified repository contracts
 are updated in place and recorded inside the spec under
-`## Auto-Resolved / Architect Calls` (never labeled `owner-confirmed`).
+`## Auto-Resolved / Architect Calls`; `already_answered` dismissals of
+`Blocking` findings are recorded there as well (never labeled
+`owner-confirmed`).
 Anti-drift rules and the restriction that unverified `Minor`-only edits stay
 non-normative are prompt-level contracts, not runtime enforcement.
 

@@ -32,9 +32,10 @@ strictly after `spec-reviewer` runs.
   `already_answered` — with or without a spec edit — requires a follow-up delta
   round (an intentional safety-over-tokens trade-off against self-rationalized
   dismissals).
-- **Record autonomous calls honestly.** Log every `self_resolvable` resolution
-  in `## Auto-Resolved / Architect Calls` inside the spec. Never label an
-  autonomous call as `owner-confirmed`.
+- **Record autonomous outcomes honestly.** Log every `self_resolvable`
+  resolution and every `already_answered` dismissal of a `Blocking` finding in
+  `## Auto-Resolved / Architect Calls` inside the spec (class + cited
+  evidence). Never label an autonomous call as `owner-confirmed`.
 - **Keep delta messages factual.** Never send brainstorming history, chat
   summaries, or persuasive arguments urging approval.
 - **Enforce the cap.** Maximum 2 follow-up delta rounds (`R2`, `R3` — 3 reviewer
@@ -57,15 +58,16 @@ Before asking the owner or editing the spec, verify:
 
 | Class | Criteria | Action | Examples |
 | :--- | :--- | :--- | :--- |
-| `already_answered` | Already resolved verbatim in the spec, `stage-framing.md`, or verified repo contract (`file:line`). | No edit for this item; cite exact location. **If `Blocking`, still run delta re-check.** | Reviewer missed a rule already written in spec §3 or enforced in `scripts/check-contracts.mjs`. |
+| `already_answered` | Already resolved verbatim in the spec, `stage-framing.md`, or verified repo contract (`file:line`). | No edit for this item; cite exact location. Record `Blocking` dismissals in `## Auto-Resolved / Architect Calls` (class + evidence). **If `Blocking`, still run delta re-check.** | Reviewer missed a rule already written in spec §3 or enforced in `scripts/check-contracts.mjs`. |
 | `self_resolvable` | Technical gap, missed edge case, contract mismatch, or ambiguity solvable without changing the agreed goal, requirements, ACs, or framing boundaries. | Verify `file:line`, edit spec in place if needed, add `## Auto-Resolved / Architect Calls` entry. **If `Blocking`, run delta re-check.** | Missing error-code reuse matching existing module convention; unspecified fallback order when existing code defines one. |
-| `owner_blocker` | Objective task contradiction/impossibility; weakening/deferring/dropping accepted requirements, ACs, or edge cases; conflict with `stage-framing.md` or `Non-Goals`; unstated product/business/UX/cost/security choice; irreversible `one-way door`; unverified external/prod claim (`## Questions`). | Stop immediately. Do not run speculative delta rounds on blocked areas. Escalate only `owner_blocker` items to the owner. | Task asks for X but existing external API makes X impossible without cancelling a requirement; breaking wire format; unknown production SLA. |
+| `owner_blocker` | Objective task contradiction/impossibility; weakening/deferring/dropping accepted requirements, ACs, or edge cases; conflict with `stage-framing.md` or `Non-Goals`; unstated product/business/UX/cost/security choice; irreversible `one-way door`; unverified external/prod claim (`## Questions`). | Stop immediately. Escalate only `owner_blocker` items to the owner; run no delta rounds and make no speculative edits in blocked areas. Report verified non-conflicting facts separately and wait for the owner's reply. | Task asks for X but existing external API makes X impossible without cancelling a requirement; breaking wire format; unknown production SLA. |
 
 ## Audit-Trail Format (inside the spec)
 
 ```markdown
 ## Auto-Resolved / Architect Calls
 
+- **`R1/B1` (`already_answered`):** *Evidence:* `<spec section>` / `<file:line>` — no normative change.
 - **`R1/B2` (`self_resolvable`, verified in `R2`):** *Chosen:* <option>. *Rejected:* <alternative>. *Why:* <1-2 sentences>. *Evidence:* `<file:line>` / `<framing section>`.
 ```
 
@@ -112,11 +114,14 @@ Spec review blocked on `<spec-path>` (<round>; <reason: owner_blocker | R3 cap |
 ```
 
 Keep verified non-conflicting facts separated from open `owner_blocker` items.
+On mixed batches, pause for the owner immediately: run no delta rounds and make
+no speculative edits in blocked areas, report verified non-conflicting facts
+separately, and wait for the owner's reply.
 
 ## Done Gate
 
 - [ ] Every finding assigned `R<round>/<id>` and classified as `already_answered`, `self_resolvable`, or `owner_blocker`.
 - [ ] Zero silent scope cuts, softened ACs, or normative `Minor`-only edits without delta re-check.
-- [ ] Every `self_resolvable` call recorded in `## Auto-Resolved / Architect Calls` (never labeled `owner-confirmed`).
+- [ ] Every `self_resolvable` resolution and every `already_answered` `Blocking` dismissal recorded in `## Auto-Resolved / Architect Calls` (never labeled `owner-confirmed`).
 - [ ] Every closed/dismissed `Blocking` re-evaluated in `R2`/`R3` (same-session continuation or disclosed scoped fallback), with no brainstorming history or persuasion sent.
 - [ ] If clean and zero `owner_blocker` remain, proceed directly to `pipeline-auditor` and `writing-plans` (without modifying Section 5's `plan_ready` report).
