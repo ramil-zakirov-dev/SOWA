@@ -60,20 +60,23 @@ applies strictly after `spec-reviewer` returns findings.
 - Update `agents/spec-reviewer.md` with a compact `Delta Re-check Mode` while
   preserving its exact three required report headings (`## Blocking`,
   `## Minor`, `## Questions`).
-- Explicitly shift the first post-brainstorm owner review window to
-  `plan_ready` (when zero `owner_blocker` items remain) by overriding
-  `superpowers:brainstorming`'s external `User Review Gate` / written-spec
-  `<HARD-GATE>` approval clause in `rules/workflow.md`, proceeding straight to
-  `pipeline-auditor` and `writing-plans`. The `## Auto-Resolved / Architect
-  Calls` trail is transparency for auditing, not owner approval.
+- Explicitly clarify the post-brainstorm owner review window when zero
+  `owner_blocker` items remain: override `superpowers:brainstorming`'s
+  external `User Review Gate` / written-spec `<HARD-GATE>` approval clause in
+  `rules/workflow.md`, proceeding straight to `pipeline-auditor` and
+  `writing-plans`. When `execution.auto_start: false`, the next human pause is
+  `plan_ready`; when `execution.auto_start: true`, there is no human pause
+  after a clean `spec-reviewer` run until execution stops on `owner_blocker`,
+  `Blockers`, verification failure, or post-hoc review. The
+  `## Auto-Resolved / Architect Calls` trail lives inside the spec as
+  transparency for auditing, not owner approval.
 - Bundle the triage checklist, examples, audit-trail format, delta follow-up
   template, and escalation format in a new self-contained skill
   `skills/spec-review-triage/SKILL.md`, keeping the always-injected
   `rules/workflow.md` bootstrap compact.
 - Enforce the new contracts in `scripts/check-contracts.mjs`, update affected
   tests (including tests asserting the bundled skill count), and document the
-  skill, live-host `Not verified` boundary, and a lightweight manual
-  next-slice calibration check in `README.md`.
+  skill and live-host `Not verified` boundary in `README.md`.
 
 ## Non-Goals
 
@@ -143,9 +146,12 @@ this revision):
     removing repetitive owner pushback turns and full-repo re-review token cost.
   - Cost of skipping: owners keep manually triaging technical findings or
     paying for full fresh `spec-reviewer` passes after every small spec edit.
-  - Limitation acknowledged: contract token tests verify wording presence, not
-    LLM triage quality; behavioral effectiveness requires manual observation
-    on the next real slice (see Verification Plan).
+  - Limitation acknowledged: anti-drift rules, triage classification, and the
+    restriction against normative `Minor`-only edits are **prompt-level
+    contracts** guarded by wording/token tests, not runtime enforcement;
+    contract tests verify wording presence, not LLM triage quality (behavioral
+    effectiveness requires manual observation on the next real slice — see
+    Verification Plan).
 
 ## Design
 
@@ -167,7 +173,10 @@ exactly one category:
    Action: do not edit for this item; record the short reference. **If the
    item was in `## Blocking`, it still triggers a mandatory delta re-check
    round** so the reviewer re-evaluates the dismissal rather than letting the
-   spec author unilaterally dismiss its own blocker.
+   spec author unilaterally dismiss its own blocker. This is an intentional
+   safety-over-tokens trade-off: an extra short reviewer turn even on obvious
+   verbatim hits is accepted in exchange for lowering the risk of
+   self-rationalized dismissals.
 2. **`self_resolvable`** — a technical/engineering gap, missed edge case,
    contract mismatch, ambiguity, or minor fix that can be resolved cleanly
    without changing the agreed goal, requirements, acceptance criteria, or
@@ -198,7 +207,7 @@ exactly one category:
    revising or cancelling the conflicting requirement when the premise is
    impossible).
 
-**Hard anti-drift rules:**
+**Hard anti-drift rules (prompt-level discipline, not runtime enforcement):**
 - If resolving a finding would narrow scope, soften an acceptance criterion,
   or omit an edge case, classify it as `owner_blocker`. Uncertainty after
   checking the repo defaults to `owner_blocker`, not guessing.
@@ -276,15 +285,23 @@ Once `spec-reviewer` returns `nothing important left` (or only non-normative
   `brainstorming/SKILL.md`) when `owner_blocker` count is 0 and the review
   loop completes clean — mirroring how `rules/workflow.md` Section 5 overrides
   `Execution Handoff` in `superpowers:writing-plans`.
-- **Deliberate shift of approval window:** This moves the first
-  post-brainstorm owner review window to `plan_ready` (or earlier only if an
-  `owner_blocker` or cap escalation triggers). The `## Auto-Resolved /
-  Architect Calls` section in the spec is **transparency for auditing, not an
-  owner approval**.
-- Proceed directly to `pipeline-auditor` and `writing-plans`, where the
-  existing `plan_ready` stop gate (`sowa_compact`) still applies. Briefly
-  report the count/link to `## Auto-Resolved / Architect Calls` at that gate
-  (or at any `owner_blocker` escalation).
+- **Deliberate shift of approval window (depends on `execution.auto_start`):**
+  - When `execution.auto_start: false` (default), the first post-brainstorm
+    owner review window moves to `plan_ready` (or earlier only if an
+    `owner_blocker` or cap escalation triggers).
+  - When `execution.auto_start: true`, there is **no** human pause at
+    `plan_ready` either — execution starts automatically after compaction (or
+    immediately on 1–2 task skipped plans). After a clean `spec-reviewer` run,
+    the owner is interrupted only by an `owner_blocker`, task `Blockers`, or
+    verification failure, or reviews decisions post-hoc.
+  - The `## Auto-Resolved / Architect Calls` section in the spec is
+    **transparency for auditing, not an owner approval**.
+- Proceed directly to `pipeline-auditor` and `writing-plans`. Leave
+  `rules/workflow.md` Section 5 (`plan_ready` report format) **untouched**:
+  `## Auto-Resolved / Architect Calls` stays inside the spec so it never
+  conflicts with Section 5's strict report (`saved plan path`, `task count`,
+  `recommended route`). Mention the spec path on `owner_blocker` escalations,
+  where Section 5 does not apply.
 
 Note on mixed outcome: if a batch contains both `self_resolvable`/
 `already_answered` items and `owner_blocker` items, do not run follow-up delta
@@ -375,8 +392,10 @@ always-injected bootstrap stays lean while making every contract unambiguous:
 - Explicitly override the external `superpowers:brainstorming`
   `User Review Gate` / written-spec `<HARD-GATE>` approval pause when the
   review loop finishes clean with zero `owner_blocker` items: proceed directly
-  to `pipeline-auditor` / `writing-plans`, shifting the owner review window to
-  `plan_ready`.
+  to `pipeline-auditor` / `writing-plans` (note that `plan_ready` is the next
+  owner pause only when `execution.auto_start: false`; with
+  `execution.auto_start: true` there is no pause until a blocker or post-hoc
+  review). Do not modify `rules/workflow.md` Section 5.
 
 ### 7. Contract Guards, Tests, and README
 
@@ -404,13 +423,14 @@ always-injected bootstrap stays lean while making every contract unambiguous:
     to `3` and sorted skill ID list to include `'spec-review-triage'`.
 - `README.md`:
   - Add `### spec-review-triage` describing the 3-way triage,
-    `Auto-Resolved / Architect Calls` trail, mandatory delta re-check for
+    `Auto-Resolved / Architect Calls` trail (inside the spec; Section 5
+    unchanged), mandatory delta re-check for
     `self_resolvable`/`already_answered` `Blocking` findings (with honest
-    `independent of brainstorming history` note and max 2 follow-ups `R2`/`R3`),
-    explicit shift of the first post-brainstorm owner review window to
-    `plan_ready`, and `Not verified` boundaries (live OpenCode V2 session
-    continuation, skill loading, and real-world triage quality, including the
-    manual next-slice check below).
+    `independent of brainstorming history`, prompt-level contract, and max 2
+    follow-ups `R2`/`R3` notes), `execution.auto_start: false` vs `true`
+    review-window behavior, and `Not verified` boundaries (live OpenCode V2
+    session continuation, skill loading, and real-world triage quality). Keep
+    one-off next-slice calibration checks out of `README.md`.
 
 ## Error Handling and Edge Cases
 
