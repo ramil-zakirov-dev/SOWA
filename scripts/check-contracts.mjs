@@ -230,12 +230,59 @@ export const STAGE_FRAMING_CAPTURE_REQUIRED_TOKENS = [
   'seams',
 ];
 
+export const SPEC_REVIEW_TRIAGE_REQUIRED_TOKENS = [
+  'spec-reviewer',
+  'R<round>/<id>',
+  'already_answered',
+  'self_resolvable',
+  'owner_blocker',
+  'Auto-Resolved / Architect Calls',
+  'independent of brainstorming history',
+  'prompt-level',
+  'Minor',
+  'fallback',
+  'nothing important left',
+  'pipeline-auditor',
+];
+
+export const WORKFLOW_SPEC_REVIEW_TOKENS = [
+  'spec-review-triage',
+  'R<round>/<id>',
+  'already_answered',
+  'self_resolvable',
+  'owner_blocker',
+  'Auto-Resolved / Architect Calls',
+  'Delta Re-check Mode',
+  'independent of brainstorming history',
+  'superpowers:brainstorming',
+  'User Review Gate',
+  'HARD-GATE',
+  'when execution waits for owner approval',
+  'when automatic execution is enabled',
+];
+
+export const AGENT_SPEC_REVIEW_TOKENS = [
+  'Delta Re-check Mode',
+  'R<round>/<id>',
+  'Re-evaluate',
+  'already_answered',
+  'self_resolvable',
+  'independent of brainstorming history',
+  'nothing important left',
+];
+
 const SKILL_CONTRACTS = {
   'sowa-config': {
     requiredTokens: SKILL_REQUIRED_TOKENS,
     referenceFiles: SKILL_REFERENCE_FILES,
     referenceRequiredTokens: SKILL_REFERENCE_REQUIRED_TOKENS,
     forbiddenPhrases: SKILL_FORBIDDEN_PHRASES,
+  },
+  'spec-review-triage': {
+    requiredTokens: SPEC_REVIEW_TRIAGE_REQUIRED_TOKENS,
+    referenceFiles: [],
+    referenceRequiredTokens: {},
+    forbiddenPhrases: {},
   },
   'stage-framing-capture': {
     requiredTokens: STAGE_FRAMING_CAPTURE_REQUIRED_TOKENS,
@@ -341,6 +388,14 @@ export function checkContracts({ root = ROOT } = {}) {
           errors.push(`agents/${id}.md: missing required isolation token "${token}"`);
         }
       }
+
+      if (id === 'spec-reviewer') {
+        for (const token of AGENT_SPEC_REVIEW_TOKENS) {
+          if (!agent.prompt.includes(token)) {
+            errors.push(`agents/${id}.md: missing required spec-review token "${token}"`);
+          }
+        }
+      }
     }
   }
 
@@ -369,6 +424,11 @@ export function checkContracts({ root = ROOT } = {}) {
     for (const token of WORKFLOW_ISOLATION_TOKENS) {
       if (!workflow.includes(token)) {
         errors.push(`rules/workflow.md: missing required isolation token "${token}"`);
+      }
+    }
+    for (const token of WORKFLOW_SPEC_REVIEW_TOKENS) {
+      if (!workflow.includes(token)) {
+        errors.push(`rules/workflow.md: missing required spec-review token "${token}"`);
       }
     }
   }

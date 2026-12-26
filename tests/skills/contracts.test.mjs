@@ -6,11 +6,14 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  AGENT_SPEC_REVIEW_TOKENS,
   COMPOSE_DOC_FORBIDDEN_PHRASES,
   SKILL_FORBIDDEN_PHRASES,
   SKILL_REFERENCE_REQUIRED_TOKENS,
   SKILL_REQUIRED_TOKENS,
+  SPEC_REVIEW_TRIAGE_REQUIRED_TOKENS,
   STAGE_FRAMING_CAPTURE_REQUIRED_TOKENS,
+  WORKFLOW_SPEC_REVIEW_TOKENS,
   checkContracts,
 } from '../../scripts/check-contracts.mjs';
 
@@ -44,7 +47,7 @@ const replaceSkillToken = (fixture, relPath, token) => {
   fs.writeFileSync(target, raw.split(token).join(''), 'utf8');
 };
 
-test('checkContracts passes on the repository and CLI reports two skills', () => {
+test('checkContracts passes on the repository and CLI reports three skills', () => {
   assert.deepEqual(checkContracts(), []);
   assert.deepEqual(checkContracts({ root: REPO_ROOT }), []);
 
@@ -58,8 +61,79 @@ test('checkContracts passes on the repository and CLI reports two skills', () =>
   assert.match(result.stdout, /sowa check-contracts: ok/);
   assert.equal(
     result.stdout.trim(),
-    'sowa check-contracts: ok (7 agents, 2 skills, workflow.md)',
+    'sowa check-contracts: ok (7 agents, 3 skills, workflow.md)',
   );
+});
+
+test('checkContracts reports a missing spec-review-triage skill file', (t) => {
+  const fixture = makeFixtureRoot(t);
+  fs.rmSync(path.join(fixture, 'skills', 'spec-review-triage', 'SKILL.md'));
+
+  const errors = checkContracts({ root: fixture });
+  assert.ok(
+    errors.some(
+      (error) => error.includes('skills/spec-review-triage/SKILL.md: missing'),
+    ),
+    JSON.stringify(errors),
+  );
+});
+
+test('checkContracts reports missing spec-review-triage required tokens', (t) => {
+  for (const token of SPEC_REVIEW_TRIAGE_REQUIRED_TOKENS) {
+    const fixture = makeFixtureRoot(t);
+    replaceSkillToken(
+      fixture,
+      'skills/spec-review-triage/SKILL.md',
+      token,
+    );
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some(
+        (error) =>
+          error.includes('skills/spec-review-triage/SKILL.md') &&
+          error.includes('missing required token') &&
+          error.includes(token),
+      ),
+      `expected missing token error for ${token}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
+test('checkContracts reports missing workflow spec-review tokens', (t) => {
+  for (const token of WORKFLOW_SPEC_REVIEW_TOKENS) {
+    const fixture = makeFixtureRoot(t);
+    replaceSkillToken(fixture, 'rules/workflow.md', token);
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some(
+        (error) =>
+          error.includes('rules/workflow.md') &&
+          error.includes('missing required spec-review token') &&
+          error.includes(token),
+      ),
+      `expected missing workflow spec-review token error for ${token}, got: ${JSON.stringify(errors)}`,
+    );
+  }
+});
+
+test('checkContracts reports missing spec-reviewer delta tokens', (t) => {
+  for (const token of AGENT_SPEC_REVIEW_TOKENS) {
+    const fixture = makeFixtureRoot(t);
+    replaceSkillToken(fixture, 'agents/spec-reviewer.md', token);
+
+    const errors = checkContracts({ root: fixture });
+    assert.ok(
+      errors.some(
+        (error) =>
+          error.includes('agents/spec-reviewer.md') &&
+          error.includes('missing required spec-review token') &&
+          error.includes(token),
+      ),
+      `expected missing spec-reviewer token error for ${token}, got: ${JSON.stringify(errors)}`,
+    );
+  }
 });
 
 test('checkContracts reports a missing stage-framing-capture skill file', (t) => {
@@ -233,6 +307,7 @@ test('checkContracts reports forbidden patterns in skill markdown', (t) => {
     ['skills/sowa-config/SKILL.md', 'Contact C:\\Users\\demo for details.'],
     ['skills/sowa-config/references/assessment.md', 'Use opencode-go/model for this agent.'],
     ['skills/stage-framing-capture/SKILL.md', 'Contact C:\\Users\\demo for details.'],
+    ['skills/spec-review-triage/SKILL.md', 'Contact C:\\Users\\demo for details.'],
   ]) {
     const fixture = makeFixtureRoot(t);
     const target = path.join(fixture, ...relPath.split('/'));
@@ -351,7 +426,17 @@ test('README documents the sowa-config skill and validation command', () => {
   const readme = readRepoFile('README.md');
   for (const token of [
     'sowa-config',
+    'spec-review-triage',
     'stage-framing-capture',
+    'already_answered',
+    'self_resolvable',
+    'owner_blocker',
+    'Auto-Resolved / Architect Calls',
+    'independent of brainstorming history',
+    'R<round>/<id>',
+    'User Review Gate',
+    'execution.auto_start: false',
+    'execution.auto_start: true',
     'fresh-context',
     'Revision Log',
     'owner-delegated',

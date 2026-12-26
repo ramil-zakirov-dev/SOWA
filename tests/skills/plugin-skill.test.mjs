@@ -671,12 +671,12 @@ test('setup cleanup handles rejected async skill disposal without unhandled reje
 
 test('loadSkills with defaults loads the repository skills', () => {
   const skills = loadSkills();
-  assert.equal(skills.length, 2);
+  assert.equal(skills.length, 3);
   assert.deepEqual(
     skills.map((skill) => skill.id),
-    ['sowa-config', 'stage-framing-capture'],
+    ['sowa-config', 'spec-review-triage', 'stage-framing-capture'],
   );
-  const [sowaConfig, capture] = skills;
+  const [sowaConfig, triage, capture] = skills;
   assert.equal(sowaConfig.id, 'sowa-config');
   assert.ok(sowaConfig.name.trim().length > 0);
   assert.ok(sowaConfig.description.trim().length > 0);
@@ -690,6 +690,16 @@ test('loadSkills with defaults loads the repository skills', () => {
     assert.equal(fs.existsSync(refPath), true, `${ref} must exist`);
     assert.equal(fs.statSync(refPath).isFile(), true, `${ref} must be a file`);
   }
+  assert.equal(triage.id, 'spec-review-triage');
+  assert.ok(triage.name.trim().length > 0);
+  assert.ok(triage.description.trim().length > 0);
+  assert.ok(path.isAbsolute(triage.path));
+  assert.equal(fs.existsSync(triage.path), true);
+  assert.ok(
+    triage.path.endsWith(path.join('skills', 'spec-review-triage', 'SKILL.md')),
+  );
+  assert.match(triage.content, /owner_blocker/);
+  assert.equal(triage.content.includes('{{SOWA_CLI}}'), false);
   assert.equal(capture.id, 'stage-framing-capture');
   assert.ok(capture.name.trim().length > 0);
   assert.ok(capture.description.trim().length > 0);
@@ -711,12 +721,13 @@ test('setup registers the repository skills by default', async (t) => {
   assert.equal(agents.length, 7);
   assert.ok(tools.includes('sowa_slice_start'));
   assert.ok(tools.includes('sowa_compact'));
-  assert.equal(skills.length, 2);
+  assert.equal(skills.length, 3);
   assert.deepEqual(
     skills.map((skill) => skill.id),
-    ['sowa-config', 'stage-framing-capture'],
+    ['sowa-config', 'spec-review-triage', 'stage-framing-capture'],
   );
   const sowaConfig = skills.find((skill) => skill.id === 'sowa-config');
+  const triage = skills.find((skill) => skill.id === 'spec-review-triage');
   const capture = skills.find((skill) => skill.id === 'stage-framing-capture');
   assert.ok(sowaConfig.name.trim().length > 0);
   assert.ok(sowaConfig.description.trim().length > 0);
@@ -724,6 +735,15 @@ test('setup registers the repository skills by default', async (t) => {
   assert.equal(fs.existsSync(sowaConfig.path), true);
   assert.match(sowaConfig.content, /node ".+scripts[\\/]slice\.mjs" config validate/);
   assert.equal(sowaConfig.content.includes('{{SOWA_CLI}}'), false);
+  assert.ok(triage.name.trim().length > 0);
+  assert.ok(triage.description.trim().length > 0);
+  assert.ok(path.isAbsolute(triage.path));
+  assert.equal(fs.existsSync(triage.path), true);
+  assert.ok(
+    triage.path.endsWith(path.join('skills', 'spec-review-triage', 'SKILL.md')),
+  );
+  assert.match(triage.content, /owner_blocker/);
+  assert.equal(triage.content.includes('{{SOWA_CLI}}'), false);
   assert.ok(capture.name.trim().length > 0);
   assert.ok(capture.description.trim().length > 0);
   assert.ok(path.isAbsolute(capture.path));

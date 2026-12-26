@@ -127,6 +127,39 @@ their real status, requires owner approval for mid-stage scope changes with a
 `Revision Log` entry, and forbids transcript dumps or metadata-only workarounds.
 It is self-contained in `skills/stage-framing-capture/SKILL.md`.
 
+### `spec-review-triage`
+
+The `spec-review-triage` skill loads when `spec-reviewer` returns `Blocking`
+or `Questions` findings on a design spec after brainstorming (pre-spec
+brainstorming stays owner-driven). It assigns round-qualified IDs
+(`R<round>/<id>`) and classifies every finding as `already_answered`,
+`self_resolvable`, or `owner_blocker`. Technical `Blocking` findings solvable
+under the agreed goal, `stage-framing.md`, and verified repository contracts
+are updated in place and recorded inside the spec under
+`## Auto-Resolved / Architect Calls` (never labeled `owner-confirmed`).
+Anti-drift rules and the restriction that unverified `Minor`-only edits stay
+non-normative are prompt-level contracts, not runtime enforcement.
+
+Every `Blocking` finding closed or dismissed as `self_resolvable` or
+`already_answered` (with or without a spec edit) triggers a bounded delta
+re-check (`R2`/`R3`, max 2 follow-ups) in the same `spec-reviewer` session
+using `Delta Re-check Mode` with factual pointers only (original finding text,
+triage class, and cited evidence or changed sections). Reusing the session
+keeps it independent of brainstorming history, though not of its own prior
+findings or the caller-authored delta. If session continuation is unavailable
+or returns an error, the caller falls back to a fresh scoped `spec-reviewer`
+invocation and discloses it. When zero `owner_blocker` items remain and the
+review loop completes clean, `rules/workflow.md` overrides
+`superpowers:brainstorming`'s external `User Review Gate` / written-spec
+`<HARD-GATE>` pause and proceeds directly to `pipeline-auditor` and
+`writing-plans` without modifying Section 5's `plan_ready` report:
+`plan_ready` is the next human pause only when `execution.auto_start: false`;
+with `execution.auto_start: true` there is no pause until an `owner_blocker`,
+task `Blockers`, verification failure, or post-hoc review. It is
+self-contained in `skills/spec-review-triage/SKILL.md`. Live OpenCode V2 skill
+loading, subagent session continuation, and real-world triage quality are
+verified manually and remain `Not verified` in automated tests.
+
 The plugin also registers an argument-less `/sowa-init` slash command through
 `ctx.command.transform`. Invoking it accepts no arguments and submits a fixed prompt
 (invocation argument text is ignored) with the `sowa-config` skill

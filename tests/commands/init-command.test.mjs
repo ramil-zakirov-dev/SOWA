@@ -532,9 +532,10 @@ const runSetup = async (
 test('setup registers sowa-init and execute submits the fixed prompt with sowa-config attached', async (t) => {
   const h = await runSetup(t);
 
-  assert.equal(h.skills.length, 2);
+  assert.equal(h.skills.length, 3);
   assert.deepEqual(h.skills.map((skill) => skill.id), [
     'sowa-config',
+    'spec-review-triage',
     'stage-framing-capture',
   ]);
   assert.ok(h.skills.some((skill) => skill.id === SOWA_INIT_SKILL_ID));
@@ -647,7 +648,7 @@ test('setup warns and skips sowa-init when skill registration fails while other 
 test('setup warns and skips sowa-init when ctx.command.transform is unavailable while other registrations continue', async (t) => {
   const h = await runSetup(t, { context: { noCommand: true } });
 
-  assert.equal(h.skills.length, 2);
+  assert.equal(h.skills.length, 3);
   assert.ok(
     h.warnings.includes(
       '[sowa] ctx.command.transform is unavailable; skipping sowa-init command registration',
@@ -662,7 +663,7 @@ test('setup warns and skips sowa-init when ctx.command.transform is unavailable 
 test('setup warns and skips sowa-init when ctx.session.prompt is unavailable without calling command transform', async (t) => {
   const h = await runSetup(t, { context: { omitPrompt: true } });
 
-  assert.equal(h.skills.length, 2);
+  assert.equal(h.skills.length, 3);
   assert.equal(h.commandTransformCalls(), 0);
   assert.ok(
     h.warnings.includes(
