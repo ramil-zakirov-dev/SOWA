@@ -67,7 +67,7 @@ Before asking the owner or editing the spec, verify:
 ```markdown
 ## Auto-Resolved / Architect Calls
 
-- **`R1/B1` (`already_answered`):** *Evidence:* `<spec section>` / `<file:line>` — no normative change.
+- **`R1/B1` (`already_answered`, verified in `R2`):** *Evidence:* `<spec section>` / `<file:line>` — no normative change.
 - **`R1/B2` (`self_resolvable`, verified in `R2`):** *Chosen:* <option>. *Rejected:* <alternative>. *Why:* <1-2 sentences>. *Evidence:* `<file:line>` / `<framing section>`.
 ```
 

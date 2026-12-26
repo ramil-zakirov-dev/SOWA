@@ -81,7 +81,11 @@ After saving a design spec to `docs/superpowers/specs/` and before invoking
    `owner_blocker` (requires a human decision: stop and present **only** these
    items in one message, most important first, with recommendation,
    consequence, and options including revising/cancelling an impossible
-   premise).
+   premise; reference the spec path. Mandatory for objective task
+   impossibility, weakening/deferring/dropping accepted requirements, ACs, or
+   material edge cases, `stage-framing.md`/`Non-Goals` conflicts, unstated
+   product/business/UX/cost/security choices, irreversible `one-way doors`, or
+   unverified external/runtime/production claims (`## Questions`)).
 3. **Prompt-level anti-drift rules** (not runtime enforcement): narrowing
    scope, softening an AC, or dropping an edge case is always `owner_blocker`;
    uncertainty after repo checks defaults to `owner_blocker`. Only strictly
